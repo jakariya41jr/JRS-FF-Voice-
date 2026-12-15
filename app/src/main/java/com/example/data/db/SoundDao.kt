@@ -26,6 +26,9 @@ interface SoundDao {
     @Query("UPDATE sound_cards SET isPinned = :pinned WHERE id = :id")
     suspend fun setPinned(id: Long, pinned: Boolean)
 
+    @Query("UPDATE sound_cards SET thumbnailPath = :thumbnailPath WHERE id = :id")
+    suspend fun updateThumbnail(id: Long, thumbnailPath: String?)
+
     @Query("DELETE FROM sound_cards WHERE id = :id")
     suspend fun deleteCardById(id: Long)
 }

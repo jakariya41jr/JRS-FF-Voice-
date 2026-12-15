@@ -9,9 +9,12 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.LayerDrawable
 import android.os.Build
 import android.os.IBinder
 import android.provider.Settings
@@ -39,6 +42,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
+import java.io.File
 import kotlin.math.abs
 
 class FloatingOverlayService : Service() {
@@ -62,8 +66,6 @@ class FloatingOverlayService : Service() {
 
     private var latestCards: List<SoundCardEntity> = emptyList()
     private var latestPlayingId: Long? = null
-    private var latestMyVoice = false
-    private var latestRouteState = AudioRouteState.IDLE_MIC_BLOCKED
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -144,7 +146,7 @@ class FloatingOverlayService : Service() {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
             setPadding(dp(10), dp(10), dp(10), dp(10))
-            layoutParams = FrameLayout.LayoutParams(dp(280), FrameLayout.LayoutParams.WRAP_CONTENT)
+            layoutParams = FrameLayout.LayoutParams(dp(286), FrameLayout.LayoutParams.WRAP_CONTENT)
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#F21E242B"))
                 cornerRadius = dp(18).toFloat()
@@ -321,7 +323,7 @@ class FloatingOverlayService : Service() {
         val gridScroll = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(170)
+                dp(176)
             )
             isVerticalScrollBarEnabled = false
         }
@@ -362,7 +364,6 @@ class FloatingOverlayService : Service() {
             y = dp(180)
         }
 
-        // Draggable touch listener for minimized bubble (tap to expand, drag to move)
         var startX = 0
         var startY = 0
         var downRawX = 0f
@@ -400,7 +401,6 @@ class FloatingOverlayService : Service() {
             }
         }
 
-        // Drag handle on expanded panel header
         headerRow.setOnTouchListener { _, event ->
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
@@ -453,8 +453,6 @@ class FloatingOverlayService : Service() {
             }.collect { snap ->
                 latestCards = snap.cards
                 latestPlayingId = snap.playingId
-                latestMyVoice = snap.myVoice
-                latestRouteState = snap.routeState
 
                 updateBubbleAndHeader(snap.routeState, snap.playingTitle, snap.myVoice)
                 renderSoundGrid()
@@ -600,9 +598,10 @@ class FloatingOverlayService : Service() {
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 paint.isFakeBoldText = true
                 setTextColor(if (isPlaying) Color.WHITE else Color.parseColor("#F8FAFC"))
-                minimumHeight = dp(50)
+                minimumHeight = dp(52)
                 setPadding(dp(8), dp(8), dp(8), dp(8))
-                background = GradientDrawable().apply {
+
+                val baseBg = GradientDrawable().apply {
                     setColor(
                         if (isPlaying) Color.parseColor("#8B5CF6")
                         else Color.parseColor("#262B33")
@@ -613,6 +612,23 @@ class FloatingOverlayService : Service() {
                         if (isPlaying) Color.parseColor("#F59E0B") else Color.parseColor("#333B46")
                     )
                 }
+
+                // Subtle thumbnail tint layer if cover image exists
+                val thumbPath = card.thumbnailPath
+                if (!thumbPath.isNullOrBlank() && File(thumbPath).exists()) {
+                    val bmp = runCatching { BitmapFactory.decodeFile(thumbPath) }.getOrNull()
+                    if (bmp != null) {
+                        val imgDrawable = BitmapDrawable(resources, bmp).apply {
+                            alpha = if (isPlaying) 75 else 55
+                        }
+                        background = LayerDrawable(arrayOf(baseBg, imgDrawable))
+                    } else {
+                        background = baseBg
+                    }
+                } else {
+                    background = baseBg
+                }
+
                 layoutParams = GridLayout.LayoutParams().apply {
                     width = 0
                     columnSpec = GridLayout.spec(col, 1f)

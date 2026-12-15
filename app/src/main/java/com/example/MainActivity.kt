@@ -11,6 +11,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.WindowInsets
@@ -33,10 +34,12 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.db.SoundCardEntity
 import com.example.overlay.FloatingOverlayService
 import com.example.system.RootAccessState
 import com.example.ui.MainViewModel
 import com.example.ui.screens.DashboardScreen
+import com.example.ui.screens.SettingsScreen
 import com.example.ui.theme.JrsFfVoiceTheme
 
 class MainActivity : ComponentActivity() {
@@ -65,9 +68,15 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
     val playingCardTitle by viewModel.playingCardTitle.collectAsStateWithLifecycle()
     val playbackProgress by viewModel.playbackProgress.collectAsStateWithLifecycle()
     val volume by viewModel.volume.collectAsStateWithLifecycle()
+    val normalizeVolume by viewModel.normalizeVolume.collectAsStateWithLifecycle()
+    val rootHalGuard by viewModel.rootHalGuard.collectAsStateWithLifecycle()
+    val isImporting by viewModel.isImporting.collectAsStateWithLifecycle()
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
     val pinnedOnly by viewModel.pinnedOnly.collectAsStateWithLifecycle()
     val cards by viewModel.filteredCards.collectAsStateWithLifecycle()
+
+    var showSettings by remember { mutableStateOf(false) }
+    var thumbnailTargetCard by remember { mutableStateOf<SoundCardEntity?>(null) }
 
     var hasOverlayPermission by remember {
         mutableStateOf(
@@ -92,11 +101,29 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
         }
     }
 
-    val audioPickerLauncher = rememberLauncherForActivityResult(
+    val multiAudioPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris: List<Uri> ->
+        if (uris.isNotEmpty()) {
+            viewModel.importMultipleAudio(uris)
+        }
+    }
+
+    val videoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri != null) {
-            viewModel.importAudioUri(uri)
+            viewModel.importVideoAudio(uri)
+        }
+    }
+
+    val thumbnailPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri: Uri? ->
+        val card = thumbnailTargetCard
+        thumbnailTargetCard = null
+        if (card != null && uri != null) {
+            viewModel.updateCardThumbnail(card, uri)
         }
     }
 
@@ -161,39 +188,72 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
             snackbarHost = { SnackbarHost(hostState = snackbarHostState) }
         ) { innerPadding ->
-            DashboardScreen(
-                rootState = rootState,
-                hasOverlayPermission = hasOverlayPermission,
-                isOverlayRunning = isOverlayRunning,
-                myVoiceEnabled = myVoiceEnabled,
-                routeState = routeState,
-                playingCardId = playingCardId,
-                playingCardTitle = playingCardTitle,
-                playbackProgress = playbackProgress,
-                volume = volume,
-                searchQuery = searchQuery,
-                pinnedOnly = pinnedOnly,
-                cards = cards,
-                onRetryRoot = viewModel::checkRootOnLaunch,
-                onOpenDeveloperLink = ::openDeveloperWebsite,
-                onRequestOverlayPermission = ::requestOverlayPermission,
-                onToggleOverlay = ::toggleFloatingPanel,
-                onMyVoiceChange = viewModel::setMyVoiceEnabled,
-                onStopAll = viewModel::stopAll,
-                onVolumeChange = viewModel::updateVolume,
-                onLoadAudioClick = {
-                    audioPickerLauncher.launch(
-                        arrayOf("audio/mpeg", "audio/ogg", "audio/wav", "audio/x-wav", "audio/*")
-                    )
-                },
-                onSearchChange = viewModel::setSearchQuery,
-                onPinnedFilterChange = viewModel::setPinnedOnly,
-                onPlayStopCard = viewModel::playOrStopCard,
-                onTogglePinCard = viewModel::togglePinned,
-                onRenameCard = viewModel::renameCard,
-                onDeleteCard = viewModel::deleteCard,
-                modifier = Modifier.padding(innerPadding)
-            )
+            if (showSettings) {
+                SettingsScreen(
+                    rootState = rootState,
+                    hasOverlayPermission = hasOverlayPermission,
+                    isOverlayRunning = isOverlayRunning,
+                    rootHalGuard = rootHalGuard,
+                    normalizeVolume = normalizeVolume,
+                    onBack = { showSettings = false },
+                    onCheckRoot = viewModel::checkRootOnLaunch,
+                    onRequestOverlayPermission = ::requestOverlayPermission,
+                    onToggleOverlay = ::toggleFloatingPanel,
+                    onRootHalGuardChange = viewModel::setRootHalGuard,
+                    onNormalizeVolumeChange = viewModel::setNormalizeVolume,
+                    onOpenDeveloperLink = ::openDeveloperWebsite,
+                    modifier = Modifier.padding(innerPadding)
+                )
+            } else {
+                DashboardScreen(
+                    rootState = rootState,
+                    hasOverlayPermission = hasOverlayPermission,
+                    isOverlayRunning = isOverlayRunning,
+                    myVoiceEnabled = myVoiceEnabled,
+                    routeState = routeState,
+                    playingCardId = playingCardId,
+                    playingCardTitle = playingCardTitle,
+                    playbackProgress = playbackProgress,
+                    volume = volume,
+                    normalizeVolume = normalizeVolume,
+                    isImporting = isImporting,
+                    searchQuery = searchQuery,
+                    pinnedOnly = pinnedOnly,
+                    cards = cards,
+                    onRetryRoot = viewModel::checkRootOnLaunch,
+                    onOpenDeveloperLink = ::openDeveloperWebsite,
+                    onOpenSettings = { showSettings = true },
+                    onRequestOverlayPermission = ::requestOverlayPermission,
+                    onToggleOverlay = ::toggleFloatingPanel,
+                    onMyVoiceChange = viewModel::setMyVoiceEnabled,
+                    onStopAll = viewModel::stopAll,
+                    onVolumeChange = viewModel::updateVolume,
+                    onImportAudioFilesClick = {
+                        multiAudioPickerLauncher.launch(
+                            arrayOf("audio/mpeg", "audio/ogg", "audio/wav", "audio/x-wav", "audio/*")
+                        )
+                    },
+                    onExtractVideoAudioClick = {
+                        videoPickerLauncher.launch(arrayOf("video/*"))
+                    },
+                    onSearchChange = viewModel::setSearchQuery,
+                    onPinnedFilterChange = viewModel::setPinnedOnly,
+                    onPlayStopCard = viewModel::playOrStopCard,
+                    onTogglePinCard = viewModel::togglePinned,
+                    onPickCardThumbnail = { card ->
+                        thumbnailTargetCard = card
+                        thumbnailPickerLauncher.launch(
+                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                        )
+                    },
+                    onClearCardThumbnail = { card ->
+                        viewModel.updateCardThumbnail(card, null)
+                    },
+                    onRenameCard = viewModel::renameCard,
+                    onDeleteCard = viewModel::deleteCard,
+                    modifier = Modifier.padding(innerPadding)
+                )
+            }
         }
     }
 }

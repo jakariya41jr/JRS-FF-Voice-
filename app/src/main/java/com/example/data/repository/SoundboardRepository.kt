@@ -44,6 +44,7 @@ class SoundboardRepository(
                         filePath = rushFile.absolutePath,
                         format = "WAV",
                         durationMs = rushDur,
+                        normalizedGainDb = mediaImporter.measureNormalizedGainDb(rushFile),
                         isPinned = true
                     ),
                     SoundCardEntity(
@@ -51,6 +52,7 @@ class SoundboardRepository(
                         filePath = dropFile.absolutePath,
                         format = "WAV",
                         durationMs = dropDur,
+                        normalizedGainDb = mediaImporter.measureNormalizedGainDb(dropFile),
                         isPinned = true
                     ),
                     SoundCardEntity(
@@ -58,6 +60,7 @@ class SoundboardRepository(
                         filePath = alertFile.absolutePath,
                         format = "WAV",
                         durationMs = alertDur,
+                        normalizedGainDb = mediaImporter.measureNormalizedGainDb(alertFile),
                         isPinned = true
                     )
                 )
@@ -66,17 +69,55 @@ class SoundboardRepository(
         }
     }
 
-    suspend fun importAudioUri(uri: Uri): Boolean {
-        val imported = mediaImporter.importAudioUri(uri) ?: return false
+    suspend fun importMultipleAudioUris(uris: List<Uri>): Int {
+        var addedCount = 0
+        uris.forEach { uri ->
+            val imported = mediaImporter.importAudioUri(uri)
+            if (imported != null) {
+                soundDao.insertCard(
+                    SoundCardEntity(
+                        title = imported.title,
+                        filePath = imported.filePath,
+                        format = imported.format,
+                        durationMs = imported.durationMs,
+                        normalizedGainDb = imported.normalizedGainDb,
+                        isPinned = false
+                    )
+                )
+                addedCount++
+            }
+        }
+        return addedCount
+    }
+
+    suspend fun importAudioFromVideoUri(uri: Uri): Boolean {
+        val imported = mediaImporter.extractAudioFromVideoUri(uri) ?: return false
         soundDao.insertCard(
             SoundCardEntity(
                 title = imported.title,
                 filePath = imported.filePath,
                 format = imported.format,
                 durationMs = imported.durationMs,
+                normalizedGainDb = imported.normalizedGainDb,
                 isPinned = false
             )
         )
+        return true
+    }
+
+    suspend fun setCardThumbnail(card: SoundCardEntity, imageUri: Uri?): Boolean {
+        val newPath = if (imageUri != null) {
+            mediaImporter.importThumbnailUri(imageUri) ?: return false
+        } else {
+            null
+        }
+        if (!card.thumbnailPath.isNullOrBlank()) {
+            try {
+                File(card.thumbnailPath).delete()
+            } catch (_: Throwable) {
+            }
+        }
+        soundDao.updateThumbnail(card.id, newPath)
         return true
     }
 
@@ -98,6 +139,12 @@ class SoundboardRepository(
         try {
             File(card.filePath).delete()
         } catch (_: Throwable) {
+        }
+        if (!card.thumbnailPath.isNullOrBlank()) {
+            try {
+                File(card.thumbnailPath).delete()
+            } catch (_: Throwable) {
+            }
         }
         soundDao.deleteCardById(card.id)
     }

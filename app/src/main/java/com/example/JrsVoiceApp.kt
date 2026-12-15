@@ -9,7 +9,7 @@ import com.example.system.RootChecker
 
 class AppContainer(app: Application) {
     val prefs = AppPreferences(app)
-    val rootChecker = RootChecker()
+    val rootChecker = RootChecker(prefs)
     val database = AppDatabase.getInstance(app)
     val soundEngine = SoundEngine(app, prefs, rootChecker)
     val repository = SoundboardRepository(app, database, prefs, soundEngine)

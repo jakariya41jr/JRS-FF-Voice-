@@ -1,0 +1,389 @@
+package com.example.ui.screens
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Equalizer
+import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.Public
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Security
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import com.example.system.RootAccessState
+import com.example.ui.theme.AmberHighlight
+import com.example.ui.theme.CyanVoice
+import com.example.ui.theme.EmeraldActive
+import com.example.ui.theme.MutedBorder
+import com.example.ui.theme.MutedCard
+import com.example.ui.theme.MutedSurface
+import com.example.ui.theme.MutedText
+import com.example.ui.theme.SoftRedStop
+
+@Composable
+fun SettingsScreen(
+    rootState: RootAccessState,
+    hasOverlayPermission: Boolean,
+    isOverlayRunning: Boolean,
+    rootHalGuard: Boolean,
+    normalizeVolume: Boolean,
+    onBack: () -> Unit,
+    onCheckRoot: () -> Unit,
+    onRequestOverlayPermission: () -> Unit,
+    onToggleOverlay: () -> Unit,
+    onRootHalGuardChange: (Boolean) -> Unit,
+    onNormalizeVolumeChange: (Boolean) -> Unit,
+    onOpenDeveloperLink: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    BackHandler(onBack = onBack)
+
+    val isRootGranted = rootState == RootAccessState.GRANTED
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+    ) {
+        // Settings Top Bar
+        Surface(
+            color = MutedSurface,
+            border = BorderStroke(1.dp, MutedBorder),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+                    .padding(horizontal = 8.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(
+                    onClick = onBack,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("settings_back_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = "Back",
+                        tint = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "Settings",
+                    style = MaterialTheme.typography.titleLarge,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .navigationBarsPadding()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            // Dedicated Root Permission Section
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = MutedSurface,
+                border = BorderStroke(1.dp, MutedBorder),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Filled.Security,
+                                contentDescription = "Root Permission",
+                                tint = if (isRootGranted) EmeraldActive else SoftRedStop
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Root Permission (su)", style = MaterialTheme.typography.titleMedium)
+                        }
+
+                        val (statusLabel, statusColor) = when (rootState) {
+                            RootAccessState.GRANTED -> "GRANTED" to EmeraldActive
+                            RootAccessState.CHECKING -> "CHECKING" to AmberHighlight
+                            RootAccessState.DENIED -> "DENIED" to SoftRedStop
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = statusColor.copy(alpha = 0.16f),
+                            border = BorderStroke(1.dp, statusColor)
+                        ) {
+                            Text(
+                                text = statusLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = statusColor,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = if (isRootGranted) {
+                            "Superuser (su) access is active. Overlay panel and Free Fire audio routing are unlocked."
+                        } else {
+                            "Root access is required. Grant superuser permission to unlock Floating Overlay and Free Fire audio routing."
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MutedText
+                    )
+
+                    Button(
+                        onClick = onCheckRoot,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (isRootGranted) MutedCard else SoftRedStop,
+                            contentColor = if (isRootGranted) CyanVoice else Color.White
+                        ),
+                        border = BorderStroke(1.dp, if (isRootGranted) MutedBorder else SoftRedStop),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("settings_recheck_root_button")
+                    ) {
+                        Icon(Icons.Filled.Refresh, contentDescription = "Re-check Root")
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Check / Request Root Access")
+                    }
+
+                    // Root-dependent HAL Mic Guard Option
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MutedCard,
+                        border = BorderStroke(1.dp, MutedBorder),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Root HAL Mic Guard",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = if (isRootGranted) MaterialTheme.colorScheme.onSurface else MutedText
+                                )
+                                Text(
+                                    text = "Enforce su vendor mic-mute guard when My Voice is OFF",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MutedText
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Switch(
+                                checked = rootHalGuard,
+                                onCheckedChange = onRootHalGuardChange,
+                                enabled = isRootGranted,
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = Color(0xFF061318),
+                                    checkedTrackColor = CyanVoice
+                                ),
+                                modifier = Modifier.testTag("settings_root_hal_switch")
+                            )
+                        }
+                    }
+
+                    // Root-dependent Overlay Panel Control
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MutedCard,
+                        border = BorderStroke(1.dp, MutedBorder),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = Icons.Filled.Layers,
+                                    contentDescription = "Floating Overlay",
+                                    tint = if (isRootGranted) CyanVoice else MutedText
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "Floating Overlay Panel",
+                                    style = MaterialTheme.typography.titleMedium
+                                )
+                            }
+                            if (!hasOverlayPermission) {
+                                OutlinedButton(
+                                    onClick = onRequestOverlayPermission,
+                                    enabled = isRootGranted,
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp)
+                                ) {
+                                    Text("Grant Overlay Permission")
+                                }
+                            } else {
+                                Button(
+                                    onClick = onToggleOverlay,
+                                    enabled = isRootGranted,
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = if (isOverlayRunning) EmeraldActive else CyanVoice,
+                                        contentColor = Color(0xFF061318)
+                                    ),
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp)
+                                        .testTag("settings_overlay_toggle_button")
+                                ) {
+                                    Text(
+                                        text = if (isOverlayRunning) "Stop Overlay" else "Start Floating Panel",
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Steady Volume Normalization & Peak Limiter Section
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = MutedSurface,
+                border = BorderStroke(1.dp, MutedBorder),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Equalizer,
+                            contentDescription = "Steady Volume Limiter",
+                            tint = EmeraldActive
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column {
+                            Text(
+                                text = "Steady Volume & Limiter",
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                            Text(
+                                text = "Normalizes clip loudness and caps peaks to prevent sudden volume spikes",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MutedText
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Switch(
+                        checked = normalizeVolume,
+                        onCheckedChange = onNormalizeVolumeChange,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color(0xFF051A12),
+                            checkedTrackColor = EmeraldActive
+                        ),
+                        modifier = Modifier.testTag("settings_normalize_switch")
+                    )
+                }
+            }
+
+            // Developer Attribution Card (Clean icon button with zero visible URL text)
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = MutedSurface,
+                border = BorderStroke(1.dp, MutedBorder),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "JRS FF Voice",
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                        Text(
+                            text = "Developer: Md Jakariya Hasan",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MutedText
+                        )
+                    }
+                    IconButton(
+                        onClick = onOpenDeveloperLink,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .background(MutedCard)
+                            .testTag("settings_developer_icon_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Public,
+                            contentDescription = "Md Jakariya Hasan",
+                            tint = CyanVoice
+                        )
+                    }
+                }
+            }
+        }
+    }
+}

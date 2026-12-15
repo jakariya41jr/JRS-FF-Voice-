@@ -33,12 +33,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val routeState = soundEngine.routeState
     val isOverlayRunning = soundEngine.isOverlayRunning
     val volume: StateFlow<Float> = prefs.volume
+    val normalizeVolume: StateFlow<Boolean> = prefs.normalizeVolume
+    val rootHalGuard: StateFlow<Boolean> = prefs.rootHalGuard
 
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
 
     private val _pinnedOnly = MutableStateFlow(false)
     val pinnedOnly: StateFlow<Boolean> = _pinnedOnly.asStateFlow()
+
+    private val _isImporting = MutableStateFlow(false)
+    val isImporting: StateFlow<Boolean> = _isImporting.asStateFlow()
 
     private val _uiMessages = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val uiMessages: SharedFlow<String> = _uiMessages.asSharedFlow()
@@ -96,6 +101,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         soundEngine.updateVolume(vol)
     }
 
+    fun setNormalizeVolume(enabled: Boolean) {
+        soundEngine.setNormalizeVolume(enabled)
+    }
+
+    fun setRootHalGuard(enabled: Boolean) {
+        if (!rootChecker.isRootGranted) {
+            _uiMessages.tryEmit("Root access via su is required.")
+            return
+        }
+        prefs.setRootHalGuard(enabled)
+        viewModelScope.launch {
+            if (enabled) {
+                rootChecker.applyMicBlockState(blockMic = !myVoiceEnabled.value)
+            } else {
+                rootChecker.resetAudioRoutingCleanly()
+            }
+        }
+    }
+
     fun setMyVoiceEnabled(enabled: Boolean) {
         if (!rootChecker.isRootGranted) {
             _uiMessages.tryEmit("Root access via su is required to route live voice.")
@@ -137,10 +161,43 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun importAudioUri(uri: Uri) {
+    fun importMultipleAudio(uris: List<Uri>) {
+        if (uris.isEmpty()) return
         viewModelScope.launch {
-            val ok = repository.importAudioUri(uri)
-            _uiMessages.tryEmit(if (ok) "Audio clip added to library." else "Failed to load audio file.")
+            _isImporting.value = true
+            try {
+                val count = repository.importMultipleAudioUris(uris)
+                _uiMessages.tryEmit(
+                    if (count > 0) "Added $count audio clip(s) to library."
+                    else "Failed to load selected audio file(s)."
+                )
+            } finally {
+                _isImporting.value = false
+            }
+        }
+    }
+
+    fun importVideoAudio(uri: Uri) {
+        viewModelScope.launch {
+            _isImporting.value = true
+            try {
+                val ok = repository.importAudioFromVideoUri(uri)
+                _uiMessages.tryEmit(
+                    if (ok) "Extracted audio from video clip."
+                    else "Could not extract audio from video."
+                )
+            } finally {
+                _isImporting.value = false
+            }
+        }
+    }
+
+    fun updateCardThumbnail(card: SoundCardEntity, imageUri: Uri?) {
+        viewModelScope.launch {
+            val ok = repository.setCardThumbnail(card, imageUri)
+            if (imageUri != null && !ok) {
+                _uiMessages.tryEmit("Failed to set cover image.")
+            }
         }
     }
 }

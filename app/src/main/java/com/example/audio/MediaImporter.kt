@@ -1,24 +1,40 @@
 package com.example.audio
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
+import android.media.MediaMuxer
 import android.net.Uri
 import android.provider.OpenableColumns
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import kotlin.math.abs
+import kotlin.math.log10
+import kotlin.math.max
+import kotlin.math.sqrt
 
 data class ImportedSound(
     val title: String,
     val filePath: String,
     val format: String,
-    val durationMs: Long
+    val durationMs: Long,
+    val normalizedGainDb: Float
 )
 
 class MediaImporter(private val context: Context) {
     private val soundsDir: File
         get() = File(context.filesDir, "sounds").apply { mkdirs() }
+
+    private val thumbsDir: File
+        get() = File(context.filesDir, "thumbs").apply { mkdirs() }
 
     suspend fun importAudioUri(uri: Uri): ImportedSound? = withContext(Dispatchers.IO) {
         val displayName = queryDisplayName(uri) ?: "clip_${System.currentTimeMillis()}.wav"
@@ -33,30 +49,158 @@ class MediaImporter(private val context: Context) {
         }
 
         val cleanTitle = displayName.substringBeforeLast('.').ifBlank { "Audio Clip" }.take(38)
-        val outFile = File(soundsDir, "ff_${System.currentTimeMillis()}.$ext")
+        val outFile = File(soundsDir, "ff_${System.currentTimeMillis()}_${(100..999).random()}.$ext")
 
-        val copied = try {
-            context.contentResolver.openInputStream(uri)?.use { input ->
-                FileOutputStream(outFile).use { output ->
-                    input.copyTo(output)
-                }
-            } != null
-        } catch (_: Throwable) {
-            outFile.delete()
-            false
-        }
-
+        val copied = copyUriToFile(uri, outFile)
         if (!copied || !outFile.exists() || outFile.length() == 0L) {
             return@withContext null
         }
 
         val durationMs = readDurationMs(outFile)
+        val gainDb = measureNormalizedGainDb(outFile)
         ImportedSound(
             title = cleanTitle,
             filePath = outFile.absolutePath,
             format = ext.uppercase(),
-            durationMs = durationMs
+            durationMs = durationMs,
+            normalizedGainDb = gainDb
         )
+    }
+
+    suspend fun extractAudioFromVideoUri(uri: Uri): ImportedSound? = withContext(Dispatchers.IO) {
+        val displayName = queryDisplayName(uri) ?: "video_${System.currentTimeMillis()}.mp4"
+        val cleanTitle = displayName.substringBeforeLast('.').ifBlank { "Video Clip" }.take(38)
+        val stamp = "${System.currentTimeMillis()}_${(100..999).random()}"
+        val m4aOut = File(soundsDir, "vid_$stamp.m4a")
+
+        val extracted = remuxAudioTrack(uri, m4aOut)
+        val finalFile = if (extracted && m4aOut.exists() && m4aOut.length() > 0L) {
+            m4aOut
+        } else {
+            m4aOut.delete()
+            val fallback = File(soundsDir, "vid_$stamp.mp4")
+            if (copyUriToFile(uri, fallback)) fallback else return@withContext null
+        }
+
+        val durationMs = readDurationMs(finalFile)
+        val gainDb = measureNormalizedGainDb(finalFile)
+        ImportedSound(
+            title = cleanTitle,
+            filePath = finalFile.absolutePath,
+            format = finalFile.extension.uppercase().ifBlank { "M4A" },
+            durationMs = durationMs,
+            normalizedGainDb = gainDb
+        )
+    }
+
+    suspend fun importThumbnailUri(uri: Uri): String? = withContext(Dispatchers.IO) {
+        try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                BitmapFactory.decodeStream(input, null, bounds)
+            }
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@withContext null
+
+            val maxDim = 256
+            var sampleSize = 1
+            while (bounds.outWidth / sampleSize > maxDim * 2 || bounds.outHeight / sampleSize > maxDim * 2) {
+                sampleSize *= 2
+            }
+
+            val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+            val decoded = context.contentResolver.openInputStream(uri)?.use { input ->
+                BitmapFactory.decodeStream(input, null, decodeOpts)
+            } ?: return@withContext null
+
+            val scale = minOf(
+                maxDim.toFloat() / decoded.width.toFloat(),
+                maxDim.toFloat() / decoded.height.toFloat(),
+                1f
+            )
+            val targetW = (decoded.width * scale).toInt().coerceAtLeast(1)
+            val targetH = (decoded.height * scale).toInt().coerceAtLeast(1)
+            val finalBitmap = if (scale < 1f) {
+                Bitmap.createScaledBitmap(decoded, targetW, targetH, true).also {
+                    if (it !== decoded) decoded.recycle()
+                }
+            } else {
+                decoded
+            }
+
+            val outFile = File(thumbsDir, "thumb_${System.currentTimeMillis()}_${(100..999).random()}.jpg")
+            FileOutputStream(outFile).use { fos ->
+                finalBitmap.compress(Bitmap.CompressFormat.JPEG, 86, fos)
+            }
+            finalBitmap.recycle()
+            outFile.absolutePath
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun remuxAudioTrack(uri: Uri, outFile: File): Boolean {
+        val extractor = MediaExtractor()
+        var muxer: MediaMuxer? = null
+        return try {
+            extractor.setDataSource(context, uri, null)
+            var audioTrackIndex = -1
+            var audioFormat: MediaFormat? = null
+            for (i in 0 until extractor.trackCount) {
+                val format = extractor.getTrackFormat(i)
+                val mime = format.getString(MediaFormat.KEY_MIME).orEmpty()
+                if (mime.startsWith("audio/")) {
+                    audioTrackIndex = i
+                    audioFormat = format
+                    break
+                }
+            }
+            if (audioTrackIndex == -1 || audioFormat == null) return false
+
+            extractor.selectTrack(audioTrackIndex)
+            muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            val muxTrack = muxer.addTrack(audioFormat)
+            muxer.start()
+
+            val buffer = ByteBuffer.allocate(512 * 1024)
+            val info = MediaCodec.BufferInfo()
+            while (true) {
+                val size = extractor.readSampleData(buffer, 0)
+                if (size < 0) break
+                info.offset = 0
+                info.size = size
+                info.presentationTimeUs = extractor.sampleTime
+                info.flags = extractor.sampleFlags
+                muxer.writeSampleData(muxTrack, buffer, info)
+                extractor.advance()
+            }
+            true
+        } catch (_: Throwable) {
+            outFile.delete()
+            false
+        } finally {
+            try {
+                muxer?.stop()
+                muxer?.release()
+            } catch (_: Throwable) {
+            }
+            try {
+                extractor.release()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun copyUriToFile(uri: Uri, target: File): Boolean {
+        return try {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(target).use { output ->
+                    input.copyTo(output)
+                }
+            } != null
+        } catch (_: Throwable) {
+            target.delete()
+            false
+        }
     }
 
     private fun queryDisplayName(uri: Uri): String? {
@@ -83,6 +227,109 @@ class MediaImporter(private val context: Context) {
         } finally {
             try {
                 retriever.release()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    /**
+     * Measures RMS loudness & peak level (sampling up to ~120 decoded frames) and computes a
+     * steady target gain in dB (-14 dBFS RMS target, capped so peaks remain below -1 dBFS).
+     */
+    fun measureNormalizedGainDb(file: File): Float {
+        val extractor = MediaExtractor()
+        var codec: MediaCodec? = null
+        return try {
+            extractor.setDataSource(file.absolutePath)
+            var audioIdx = -1
+            var format: MediaFormat? = null
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+                if (mime.startsWith("audio/")) {
+                    audioIdx = i
+                    format = fmt
+                    break
+                }
+            }
+            if (audioIdx == -1 || format == null) return 0f
+
+            val mime = format.getString(MediaFormat.KEY_MIME) ?: return 0f
+            extractor.selectTrack(audioIdx)
+            codec = MediaCodec.createDecoderByType(mime)
+            codec.configure(format, null, null, 0)
+            codec.start()
+
+            val info = MediaCodec.BufferInfo()
+            var sawInputEos = false
+            var sawOutputEos = false
+            var sumSq = 0.0
+            var sampleCount = 0L
+            var peakNorm = 0.0
+            var decodedFrames = 0
+
+            while (!sawOutputEos && decodedFrames < 120) {
+                if (!sawInputEos) {
+                    val inIdx = codec.dequeueInputBuffer(5000)
+                    if (inIdx >= 0) {
+                        val inBuf = codec.getInputBuffer(inIdx)
+                        if (inBuf != null) {
+                            val size = extractor.readSampleData(inBuf, 0)
+                            if (size < 0) {
+                                codec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                sawInputEos = true
+                            } else {
+                                codec.queueInputBuffer(inIdx, 0, size, extractor.sampleTime, 0)
+                                extractor.advance()
+                            }
+                        }
+                    }
+                }
+
+                val outIdx = codec.dequeueOutputBuffer(info, 5000)
+                if (outIdx >= 0) {
+                    val outBuf = codec.getOutputBuffer(outIdx)
+                    if (outBuf != null && info.size > 0) {
+                        outBuf.position(info.offset)
+                        outBuf.limit(info.offset + info.size)
+                        val shorts = outBuf.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+                        while (shorts.hasRemaining()) {
+                            val s = shorts.get().toDouble() / 32768.0
+                            sumSq += s * s
+                            sampleCount++
+                            peakNorm = max(peakNorm, abs(s))
+                        }
+                        decodedFrames++
+                    }
+                    codec.releaseOutputBuffer(outIdx, false)
+                    if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                        sawOutputEos = true
+                    }
+                } else if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER && sawInputEos) {
+                    break
+                }
+            }
+
+            if (sampleCount == 0L || sumSq <= 1e-9) return 0f
+            val rms = sqrt(sumSq / sampleCount)
+            val rmsDb = (20.0 * log10(rms.coerceAtLeast(1e-5))).toFloat()
+            val peakDb = (20.0 * log10(peakNorm.coerceAtLeast(1e-5))).toFloat()
+
+            val targetRmsDb = -14.0f
+            val desiredGain = targetRmsDb - rmsDb
+            // Soft peak limiter headroom guard: keep peak <= -1.0 dBFS before limiter stage
+            val maxSafeGain = (-1.0f - peakDb).coerceAtLeast(-6.0f)
+            desiredGain.coerceIn(-9.0f, minOf(9.0f, maxSafeGain + 2.0f))
+        } catch (_: Throwable) {
+            0f
+        } finally {
+            try {
+                codec?.stop()
+                codec?.release()
+            } catch (_: Throwable) {
+            }
+            try {
+                extractor.release()
             } catch (_: Throwable) {
             }
         }

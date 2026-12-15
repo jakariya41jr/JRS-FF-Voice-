@@ -1,6 +1,8 @@
 package com.example.ui.screens
 
+import android.graphics.BitmapFactory
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -25,10 +27,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Equalizer
 import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.HideImage
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
@@ -39,12 +45,15 @@ import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.VideoFile
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
@@ -66,12 +75,16 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -88,6 +101,9 @@ import com.example.ui.theme.MutedSurface
 import com.example.ui.theme.MutedText
 import com.example.ui.theme.SoftRedStop
 import com.example.ui.theme.VioletPlaying
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
 import kotlin.math.roundToInt
 
 @Composable
@@ -101,21 +117,27 @@ fun DashboardScreen(
     playingCardTitle: String?,
     playbackProgress: Float,
     volume: Float,
+    normalizeVolume: Boolean,
+    isImporting: Boolean,
     searchQuery: String,
     pinnedOnly: Boolean,
     cards: List<SoundCardEntity>,
     onRetryRoot: () -> Unit,
     onOpenDeveloperLink: () -> Unit,
+    onOpenSettings: () -> Unit,
     onRequestOverlayPermission: () -> Unit,
     onToggleOverlay: () -> Unit,
     onMyVoiceChange: (Boolean) -> Unit,
     onStopAll: () -> Unit,
     onVolumeChange: (Float) -> Unit,
-    onLoadAudioClick: () -> Unit,
+    onImportAudioFilesClick: () -> Unit,
+    onExtractVideoAudioClick: () -> Unit,
     onSearchChange: (String) -> Unit,
     onPinnedFilterChange: (Boolean) -> Unit,
     onPlayStopCard: (SoundCardEntity) -> Unit,
     onTogglePinCard: (SoundCardEntity) -> Unit,
+    onPickCardThumbnail: (SoundCardEntity) -> Unit,
+    onClearCardThumbnail: (SoundCardEntity) -> Unit,
     onRenameCard: (Long, String) -> Unit,
     onDeleteCard: (SoundCardEntity) -> Unit,
     modifier: Modifier = Modifier
@@ -123,17 +145,19 @@ fun DashboardScreen(
     val isRootGranted = rootState == RootAccessState.GRANTED
     var renamingCard by remember { mutableStateOf<SoundCardEntity?>(null) }
     var renameInput by remember { mutableStateOf("") }
+    var showAddAudioDialog by remember { mutableStateOf(false) }
 
     Column(
         modifier = modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
     ) {
-        // Top Bar: App Title ("JRS FF Voice"), Root Status Badge, Developer Credit ("Md Jakariya Hasan"), Clean Icon Button
+        // Top Bar: App Title ("JRS FF Voice"), Root Status Badge, Developer Credit ("Md Jakariya Hasan"), Website Icon, Settings Icon
         TopBarSection(
             rootState = rootState,
             onRetryRoot = onRetryRoot,
-            onOpenDeveloperLink = onOpenDeveloperLink
+            onOpenDeveloperLink = onOpenDeveloperLink,
+            onOpenSettings = onOpenSettings
         )
 
         LazyColumn(
@@ -143,7 +167,6 @@ fun DashboardScreen(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Root-Required Alert (Blocks overlay & routing actions when root is missing)
             if (!isRootGranted) {
                 item {
                     RootRequiredBanner(
@@ -174,14 +197,16 @@ fun DashboardScreen(
                 )
             }
 
-            // Sound Library Header + Load Audio + Volume + Search + Filter
+            // Sound Library Header: Add Audio, Steady Volume Slider, Search, Filter
             item {
                 SoundLibraryHeader(
                     volume = volume,
+                    normalizeVolume = normalizeVolume,
+                    isImporting = isImporting,
                     searchQuery = searchQuery,
                     pinnedOnly = pinnedOnly,
                     onVolumeChange = onVolumeChange,
-                    onLoadAudioClick = onLoadAudioClick,
+                    onAddAudioClick = { showAddAudioDialog = true },
                     onSearchChange = onSearchChange,
                     onPinnedFilterChange = onPinnedFilterChange
                 )
@@ -189,7 +214,7 @@ fun DashboardScreen(
 
             if (cards.isEmpty()) {
                 item {
-                    EmptyLibraryCard(onLoadAudioClick = onLoadAudioClick)
+                    EmptyLibraryCard(onAddAudioClick = { showAddAudioDialog = true })
                 }
             } else {
                 items(cards, key = { it.id }) { card ->
@@ -200,6 +225,8 @@ fun DashboardScreen(
                         isRootGranted = isRootGranted,
                         onPlayStop = { onPlayStopCard(card) },
                         onTogglePin = { onTogglePinCard(card) },
+                        onSetCoverClick = { onPickCardThumbnail(card) },
+                        onRemoveCoverClick = { onClearCardThumbnail(card) },
                         onRenameClick = {
                             renamingCard = card
                             renameInput = card.title
@@ -209,6 +236,20 @@ fun DashboardScreen(
                 }
             }
         }
+    }
+
+    if (showAddAudioDialog) {
+        AddAudioDialog(
+            onDismiss = { showAddAudioDialog = false },
+            onImportAudioFiles = {
+                showAddAudioDialog = false
+                onImportAudioFilesClick()
+            },
+            onExtractFromVideo = {
+                showAddAudioDialog = false
+                onExtractVideoAudioClick()
+            }
+        )
     }
 
     val target = renamingCard
@@ -249,7 +290,8 @@ fun DashboardScreen(
 private fun TopBarSection(
     rootState: RootAccessState,
     onRetryRoot: () -> Unit,
-    onOpenDeveloperLink: () -> Unit
+    onOpenDeveloperLink: () -> Unit,
+    onOpenSettings: () -> Unit
 ) {
     Surface(
         color = MutedSurface,
@@ -310,20 +352,37 @@ private fun TopBarSection(
                 )
             }
 
-            // Clean icon button that opens developer link without ANY visible URL or description text
-            IconButton(
-                onClick = onOpenDeveloperLink,
-                modifier = Modifier
-                    .size(48.dp)
-                    .clip(CircleShape)
-                    .background(MutedCard)
-                    .testTag("developer_link_icon_button")
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Public,
-                    contentDescription = "Md Jakariya Hasan",
-                    tint = CyanVoice
-                )
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                // Clean icon button that opens developer link with zero visible URL text
+                IconButton(
+                    onClick = onOpenDeveloperLink,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .background(MutedCard)
+                        .testTag("developer_link_icon_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Public,
+                        contentDescription = "Md Jakariya Hasan",
+                        tint = CyanVoice
+                    )
+                }
+
+                IconButton(
+                    onClick = onOpenSettings,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .background(MutedCard)
+                        .testTag("open_settings_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Settings,
+                        contentDescription = "Settings",
+                        tint = MaterialTheme.colorScheme.onSurface
+                    )
+                }
             }
         }
     }
@@ -464,7 +523,6 @@ private fun ControlDeckCard(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Routing state status bar
             Surface(
                 shape = RoundedCornerShape(12.dp),
                 color = if (routeState == AudioRouteState.IDLE_MIC_BLOCKED) MutedCard else statusColor.copy(alpha = 0.16f),
@@ -510,7 +568,6 @@ private fun ControlDeckCard(
                 }
             }
 
-            // Dedicated "My Voice" Toggle Row (Default OFF)
             Surface(
                 shape = RoundedCornerShape(14.dp),
                 color = if (myVoiceEnabled) CyanVoice.copy(alpha = 0.14f) else MutedCard,
@@ -557,7 +614,6 @@ private fun ControlDeckCard(
                 }
             }
 
-            // Start Floating Panel / Stop Overlay + Stop All buttons
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -619,10 +675,12 @@ private fun ControlDeckCard(
 @Composable
 private fun SoundLibraryHeader(
     volume: Float,
+    normalizeVolume: Boolean,
+    isImporting: Boolean,
     searchQuery: String,
     pinnedOnly: Boolean,
     onVolumeChange: (Float) -> Unit,
-    onLoadAudioClick: () -> Unit,
+    onAddAudioClick: () -> Unit,
     onSearchChange: (String) -> Unit,
     onPinnedFilterChange: (Boolean) -> Unit
 ) {
@@ -641,12 +699,44 @@ private fun SoundLibraryHeader(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = "Sound Library",
-                    style = MaterialTheme.typography.titleMedium
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "Sound Library",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    if (normalizeVolume) {
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = EmeraldActive.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, EmeraldActive.copy(alpha = 0.55f))
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Equalizer,
+                                    contentDescription = "Steady Volume",
+                                    tint = EmeraldActive,
+                                    modifier = Modifier.size(12.dp)
+                                )
+                                Spacer(modifier = Modifier.width(3.dp))
+                                Text(
+                                    text = "Steady",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = EmeraldActive
+                                )
+                            }
+                        }
+                    }
+                }
+
                 Button(
-                    onClick = onLoadAudioClick,
+                    onClick = onAddAudioClick,
+                    enabled = !isImporting,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = VioletPlaying,
                         contentColor = Color.White
@@ -654,15 +744,22 @@ private fun SoundLibraryHeader(
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier
                         .heightIn(min = 48.dp)
-                        .testTag("load_audio_button")
+                        .testTag("add_audio_button")
                 ) {
-                    Icon(Icons.Filled.Add, contentDescription = "Load Audio", modifier = Modifier.size(18.dp))
+                    if (isImporting) {
+                        CircularProgressIndicator(
+                            color = Color.White,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    } else {
+                        Icon(Icons.Filled.Add, contentDescription = "Add Audio", modifier = Modifier.size(18.dp))
+                    }
                     Spacer(modifier = Modifier.width(4.dp))
-                    Text("Load Audio")
+                    Text("Add Audio")
                 }
             }
 
-            // Volume Control
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth()
@@ -693,7 +790,6 @@ private fun SoundLibraryHeader(
                 )
             }
 
-            // Search
             OutlinedTextField(
                 value = searchQuery,
                 onValueChange = onSearchChange,
@@ -721,7 +817,6 @@ private fun SoundLibraryHeader(
                     .testTag("sound_search_input")
             )
 
-            // Filter Chips: All vs Pinned
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FilterChip(
                     selected = !pinnedOnly,
@@ -756,10 +851,23 @@ private fun SoundLibraryRow(
     isRootGranted: Boolean,
     onPlayStop: () -> Unit,
     onTogglePin: () -> Unit,
+    onSetCoverClick: () -> Unit,
+    onRemoveCoverClick: () -> Unit,
     onRenameClick: () -> Unit,
     onDeleteClick: () -> Unit
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
+
+    val thumbBitmap by produceState<ImageBitmap?>(initialValue = null, card.thumbnailPath) {
+        val path = card.thumbnailPath
+        value = if (!path.isNullOrBlank() && File(path).exists()) {
+            withContext(Dispatchers.IO) {
+                runCatching { BitmapFactory.decodeFile(path)?.asImageBitmap() }.getOrNull()
+            }
+        } else {
+            null
+        }
+    }
 
     Surface(
         shape = RoundedCornerShape(16.dp),
@@ -779,18 +887,44 @@ private fun SoundLibraryRow(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                // Custom Cover Thumbnail or Visual Preview Badge with Play/Stop overlay
                 Box(
                     modifier = Modifier
-                        .size(44.dp)
-                        .clip(CircleShape)
+                        .size(48.dp)
+                        .clip(RoundedCornerShape(12.dp))
                         .background(if (isPlaying) VioletPlaying else MutedSurface),
                     contentAlignment = Alignment.Center
                 ) {
-                    Icon(
-                        imageVector = if (isPlaying) Icons.Filled.Stop else Icons.Filled.PlayArrow,
-                        contentDescription = if (isPlaying) "Stop" else "Play",
-                        tint = if (isPlaying) Color.White else if (isRootGranted) CyanVoice else MutedText
-                    )
+                    val bmp = thumbBitmap
+                    if (bmp != null) {
+                        Image(
+                            bitmap = bmp,
+                            contentDescription = card.title,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(
+                                    if (isPlaying) VioletPlaying.copy(alpha = 0.65f)
+                                    else Color.Black.copy(alpha = 0.35f)
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = if (isPlaying) Icons.Filled.Stop else Icons.Filled.PlayArrow,
+                                contentDescription = if (isPlaying) "Stop" else "Play",
+                                tint = Color.White
+                            )
+                        }
+                    } else {
+                        Icon(
+                            imageVector = if (isPlaying) Icons.Filled.Stop else Icons.Filled.PlayArrow,
+                            contentDescription = if (isPlaying) "Stop" else "Play",
+                            tint = if (isPlaying) Color.White else if (isRootGranted) CyanVoice else MutedText
+                        )
+                    }
                 }
 
                 Spacer(modifier = Modifier.width(12.dp))
@@ -840,6 +974,24 @@ private fun SoundLibraryRow(
                         onDismissRequest = { menuExpanded = false }
                     ) {
                         DropdownMenuItem(
+                            text = { Text("Set Cover Image") },
+                            leadingIcon = { Icon(Icons.Filled.Image, contentDescription = "Set Cover Image") },
+                            onClick = {
+                                menuExpanded = false
+                                onSetCoverClick()
+                            }
+                        )
+                        if (!card.thumbnailPath.isNullOrBlank()) {
+                            DropdownMenuItem(
+                                text = { Text("Remove Cover") },
+                                leadingIcon = { Icon(Icons.Filled.HideImage, contentDescription = "Remove Cover") },
+                                onClick = {
+                                    menuExpanded = false
+                                    onRemoveCoverClick()
+                                }
+                            )
+                        }
+                        DropdownMenuItem(
                             text = { Text("Rename") },
                             leadingIcon = { Icon(Icons.Filled.Edit, contentDescription = "Rename") },
                             onClick = {
@@ -878,7 +1030,91 @@ private fun SoundLibraryRow(
 }
 
 @Composable
-private fun EmptyLibraryCard(onLoadAudioClick: () -> Unit) {
+private fun AddAudioDialog(
+    onDismiss: () -> Unit,
+    onImportAudioFiles: () -> Unit,
+    onExtractFromVideo: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = MutedSurface,
+        title = { Text("Add Audio") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MutedCard,
+                    border = BorderStroke(1.dp, MutedBorder),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable(onClick = onImportAudioFiles)
+                        .testTag("import_multi_audio_option")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.AudioFile,
+                            contentDescription = "Import Audio Files",
+                            tint = CyanVoice
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column {
+                            Text("Import Audio Files", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                "Select one or multiple MP3 / OGG / WAV files",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MutedText
+                            )
+                        }
+                    }
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MutedCard,
+                    border = BorderStroke(1.dp, MutedBorder),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable(onClick = onExtractFromVideo)
+                        .testTag("extract_video_audio_option")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.VideoFile,
+                            contentDescription = "Extract Audio from Video",
+                            tint = VioletPlaying
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column {
+                            Text("Extract Audio from Video", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                "Pick a video file and save its audio track",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MutedText
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        }
+    )
+}
+
+@Composable
+private fun EmptyLibraryCard(onAddAudioClick: () -> Unit) {
     Surface(
         shape = RoundedCornerShape(18.dp),
         color = MutedCard,
@@ -897,18 +1133,18 @@ private fun EmptyLibraryCard(onLoadAudioClick: () -> Unit) {
                 style = MaterialTheme.typography.titleMedium
             )
             Text(
-                text = "Load MP3, OGG, or WAV audio files from your device.",
+                text = "Import single/multiple audio files or extract audio from video.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MutedText
             )
             OutlinedButton(
-                onClick = onLoadAudioClick,
+                onClick = onAddAudioClick,
                 shape = RoundedCornerShape(12.dp),
                 modifier = Modifier.heightIn(min = 48.dp)
             ) {
                 Icon(Icons.Filled.Add, contentDescription = null)
                 Spacer(modifier = Modifier.width(6.dp))
-                Text("Load Audio")
+                Text("Add Audio")
             }
         }
     }

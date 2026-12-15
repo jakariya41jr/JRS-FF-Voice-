@@ -1,5 +1,6 @@
 package com.example.system
 
+import com.example.data.prefs.AppPreferences
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -14,7 +15,7 @@ enum class RootAccessState {
     DENIED
 }
 
-class RootChecker {
+class RootChecker(private val prefs: AppPreferences? = null) {
     private val _rootState = MutableStateFlow(RootAccessState.CHECKING)
     val rootState: StateFlow<RootAccessState> = _rootState.asStateFlow()
 
@@ -31,9 +32,8 @@ class RootChecker {
     }
 
     suspend fun applyMicBlockState(blockMic: Boolean) = withContext(Dispatchers.IO) {
-        if (!isRootGranted) return@withContext
+        if (!isRootGranted || prefs?.rootHalGuard?.value == false) return@withContext
         val muteProp = if (blockMic) "1" else "0"
-        // Apply HAL-level mic mute guard cleanly on rooted devices that support audio/mic props or tinymix
         executeSuCommand(
             "setprop persist.vendor.audio.mic_block $muteProp 2>/dev/null; " +
                 "setprop vendor.audio.mic.mute $muteProp 2>/dev/null; true"
@@ -42,7 +42,7 @@ class RootChecker {
 
     suspend fun applySoundboardInjectionState(injecting: Boolean, keepLiveMicOn: Boolean) =
         withContext(Dispatchers.IO) {
-            if (!isRootGranted) return@withContext
+            if (!isRootGranted || prefs?.rootHalGuard?.value == false) return@withContext
             val injectFlag = if (injecting) "1" else "0"
             val micFlag = if (keepLiveMicOn) "0" else "1"
             executeSuCommand(
