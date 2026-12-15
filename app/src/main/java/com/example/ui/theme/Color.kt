@@ -2,41 +2,23 @@ package com.example.ui.theme
 
 import androidx.compose.ui.graphics.Color
 
-// Midnight Studio Dark Palette
-val ObsidianBg = Color(0xFF090D16)
-val SlateSurface = Color(0xFF111827)
-val SlateCard = Color(0xFF182235)
-val SlateElevated = Color(0xFF212D44)
-val SlateBorder = Color(0xFF2B3A55)
+// High-Contrast Dark Surfaces (OFF / Blocked / Idle)
+val DeepBg = Color(0xFF11151B)
+val MutedSurface = Color(0xFF1E242B)
+val MutedCard = Color(0xFF262B33)
+val MutedBorder = Color(0xFF333B46)
+val MutedText = Color(0xFF9AA4B2)
 
-// High-Contrast Light Palette
-val CloudBg = Color(0xFFF3F6FB)
-val CloudSurface = Color(0xFFFFFFFF)
-val CloudCard = Color(0xFFEAF0F8)
-val CloudBorder = Color(0xFFD0DCEB)
+// High-Contrast Light Text
+val HighContrastText = Color(0xFFF8FAFC)
 
-// Studio Accents
-val NeonCyan = Color(0xFF22D3EE)
-val DeepCyan = Color(0xFF0891B2)
-val ElectricIndigo = Color(0xFF6366F1)
-val CoralStop = Color(0xFFF43F5E)
-val EmeraldOk = Color(0xFF10B981)
-val AmberStar = Color(0xFFF59E0B)
-val VioletAccent = Color(0xFFA855F7)
+// ON / Live Voice State ("My Voice" ON)
+val CyanVoice = Color(0xFF00E5FF)
+val EmeraldActive = Color(0xFF10B981)
 
-val TextPrimaryDark = Color(0xFFF8FAFC)
-val TextSecondaryDark = Color(0xFF94A3B8)
-val TextPrimaryLight = Color(0xFF0F172A)
-val TextSecondaryLight = Color(0xFF475569)
+// Playing / Injecting State (Active Sound Clip)
+val VioletPlaying = Color(0xFF8B5CF6)
+val AmberHighlight = Color(0xFFF59E0B)
 
-// Pad Accent Colors for Sound Cards
-val PadAccents = listOf(
-    0xFF22D3EE, // Cyan
-    0xFF6366F1, // Indigo
-    0xFF10B981, // Emerald
-    0xFFF59E0B, // Amber
-    0xFFA855F7, // Violet
-    0xFFEC4899, // Pink
-    0xFF3B82F6, // Blue
-    0xFFF97316  // Orange
-)
+// Stop / Alert State
+val SoftRedStop = Color(0xFFEF4444)

@@ -20,14 +20,18 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowManager
-import android.widget.HorizontalScrollView
+import android.widget.FrameLayout
+import android.widget.GridLayout
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import androidx.core.app.NotificationCompat
+import com.example.JrsVoiceApp
 import com.example.MainActivity
 import com.example.R
-import com.example.VoxDeckApp
+import com.example.audio.AudioRouteState
 import com.example.data.db.SoundCardEntity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -35,18 +39,31 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 
 class FloatingOverlayService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var windowManager: WindowManager
-    private var overlayView: View? = null
-    private var layoutParams: WindowManager.LayoutParams? = null
-    private var isCollapsed = false
 
-    private var padsContainer: LinearLayout? = null
-    private var bodyContainer: LinearLayout? = null
-    private var collapseBtn: TextView? = null
+    private var rootContainer: FrameLayout? = null
+    private var bubbleView: TextView? = null
+    private var expandedPanel: LinearLayout? = null
+    private var layoutParams: WindowManager.LayoutParams? = null
+
+    private var isExpanded = false
+    private var showPinnedTab = true
+
+    private var statusLabel: TextView? = null
+    private var myVoiceBtn: TextView? = null
+    private var pinnedTabBtn: TextView? = null
+    private var allTabBtn: TextView? = null
+    private var soundGrid: GridLayout? = null
+
+    private var latestCards: List<SoundCardEntity> = emptyList()
+    private var latestPlayingId: Long? = null
+    private var latestMyVoice = false
+    private var latestRouteState = AudioRouteState.IDLE_MIC_BLOCKED
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -63,9 +80,15 @@ class FloatingOverlayService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_STOP_ALL_AUDIO -> {
-                (application as VoxDeckApp).container.soundEngine.stopAll()
+                (application as JrsVoiceApp).container.soundEngine.stopAll()
                 return START_STICKY
             }
+        }
+
+        val container = (application as JrsVoiceApp).container
+        if (!container.rootChecker.isRootGranted) {
+            stopSelf()
+            return START_NOT_STICKY
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
@@ -84,131 +107,241 @@ class FloatingOverlayService : Service() {
             startForeground(NOTIFICATION_ID, notification)
         }
 
-        val container = (application as VoxDeckApp).container
         container.soundEngine.setOverlayRunning(true)
 
-        if (overlayView == null) {
+        if (rootContainer == null) {
             attachOverlayWindow()
-            observeCards()
+            observeOverlayState()
         }
         return START_STICKY
     }
 
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
     @SuppressLint("ClickableViewAccessibility")
     private fun attachOverlayWindow() {
-        val density = resources.displayMetrics.density
-        fun dp(v: Int): Int = (v * density).toInt()
+        val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
+        val root = FrameLayout(this)
 
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(10), dp(8), dp(10), dp(10))
+        // 1. Minimized Floating Bubble (Draggable edge icon)
+        val bubble = TextView(this).apply {
+            text = "JRS"
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            paint.isFakeBoldText = true
+            setTextColor(Color.parseColor("#9AA4B2"))
+            layoutParams = FrameLayout.LayoutParams(dp(54), dp(54))
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#EC0D1321"))
-                cornerRadius = dp(18).toFloat()
-                setStroke(dp(1), Color.parseColor("#6622D3EE"))
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#1E242B"))
+                setStroke(dp(2), Color.parseColor("#9AA4B2"))
             }
         }
+        bubbleView = bubble
 
-        // Draggable Header
-        val header = LinearLayout(this).apply {
+        // 2. Expanded Compact Panel
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            layoutParams = FrameLayout.LayoutParams(dp(280), FrameLayout.LayoutParams.WRAP_CONTENT)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#F21E242B"))
+                cornerRadius = dp(18).toFloat()
+                setStroke(dp(1), Color.parseColor("#333B46"))
+            }
+        }
+        expandedPanel = panel
+
+        // Header row: Drag handle, active sound/status label, Minimize button, Close button
+        val headerRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(4), dp(2), dp(2), dp(6))
+            setPadding(dp(2), 0, dp(2), dp(8))
         }
 
-        val titleView = TextView(this).apply {
-            text = "VoxDeck"
-            setTextColor(Color.parseColor("#22D3EE"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+        val dragHandle = TextView(this).apply {
+            text = "⋮⋮"
+            setTextColor(Color.parseColor("#9AA4B2"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             paint.isFakeBoldText = true
+            setPadding(dp(6), dp(4), dp(8), dp(4))
+        }
+
+        val statusTv = TextView(this).apply {
+            text = "Mic Blocked"
+            setTextColor(Color.parseColor("#9AA4B2"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            paint.isFakeBoldText = true
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
+        statusLabel = statusTv
 
-        val toggleBtn = TextView(this).apply {
+        val minimizeBtn = TextView(this).apply {
             text = "—"
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             gravity = Gravity.CENTER
-            minimumWidth = dp(34)
-            minimumHeight = dp(34)
-            setPadding(dp(8), dp(4), dp(8), dp(4))
+            setTextColor(Color.parseColor("#F8FAFC"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            minimumWidth = dp(36)
+            minimumHeight = dp(36)
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#1E293B"))
+                setColor(Color.parseColor("#262B33"))
                 cornerRadius = dp(10).toFloat()
             }
             setOnClickListener {
-                isCollapsed = !isCollapsed
-                bodyContainer?.visibility = if (isCollapsed) View.GONE else View.VISIBLE
-                text = if (isCollapsed) "+" else "—"
+                setExpandedMode(false)
             }
         }
-        collapseBtn = toggleBtn
 
-        val closeBtn = TextView(this).apply {
-            text = "✕"
-            setTextColor(Color.parseColor("#FCA5A5"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            gravity = Gravity.CENTER
-            minimumWidth = dp(34)
-            minimumHeight = dp(34)
-            setPadding(dp(8), dp(4), dp(8), dp(4))
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#3B1624"))
-                cornerRadius = dp(10).toFloat()
-            }
-            setOnClickListener { stopSelf() }
-        }
-
-        val spacer = View(this).apply {
+        val closeSpacer = View(this).apply {
             layoutParams = LinearLayout.LayoutParams(dp(6), dp(1))
         }
 
-        header.addView(titleView)
-        header.addView(toggleBtn)
-        header.addView(spacer)
-        header.addView(closeBtn)
-
-        // Body Container
-        val body = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-        bodyContainer = body
-
-        val scroll = HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            layoutParams = LinearLayout.LayoutParams(
-                dp(250),
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-        }
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(2), 0, dp(8))
-        }
-        padsContainer = row
-        scroll.addView(row)
-
-        val stopAllBtn = TextView(this).apply {
-            text = "■ ALL STOP"
+        val closeBtn = TextView(this).apply {
+            text = "✕"
+            gravity = Gravity.CENTER
             setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            minimumWidth = dp(36)
+            minimumHeight = dp(36)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#EF4444"))
+                cornerRadius = dp(10).toFloat()
+            }
+            setOnClickListener {
+                (application as JrsVoiceApp).container.soundEngine.stopAll()
+                stopSelf()
+            }
+        }
+
+        headerRow.addView(dragHandle)
+        headerRow.addView(statusTv)
+        headerRow.addView(minimizeBtn)
+        headerRow.addView(closeSpacer)
+        headerRow.addView(closeBtn)
+
+        // Voice & Stop row: Prominent "My Voice" toggle button + "Stop" button
+        val voiceStopRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(8))
+        }
+
+        val voiceToggle = TextView(this).apply {
+            text = "My Voice: OFF"
+            gravity = Gravity.CENTER
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             paint.isFakeBoldText = true
-            gravity = Gravity.CENTER
-            setPadding(dp(12), dp(9), dp(12), dp(9))
+            setTextColor(Color.parseColor("#9AA4B2"))
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.35f)
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#F43F5E"))
+                setColor(Color.parseColor("#262B33"))
+                cornerRadius = dp(12).toFloat()
+                setStroke(dp(1), Color.parseColor("#333B46"))
+            }
+            setOnClickListener {
+                (application as JrsVoiceApp).container.soundEngine.toggleMyVoice()
+            }
+        }
+        myVoiceBtn = voiceToggle
+
+        val rowGap = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(8), dp(1))
+        }
+
+        val stopBtn = TextView(this).apply {
+            text = "STOP"
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            paint.isFakeBoldText = true
+            setTextColor(Color.WHITE)
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.85f)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#EF4444"))
                 cornerRadius = dp(12).toFloat()
             }
             setOnClickListener {
-                (application as VoxDeckApp).container.soundEngine.stopAll()
+                (application as JrsVoiceApp).container.soundEngine.stopAll()
             }
         }
 
-        body.addView(scroll)
-        body.addView(stopAllBtn)
+        voiceStopRow.addView(voiceToggle)
+        voiceStopRow.addView(rowGap)
+        voiceStopRow.addView(stopBtn)
 
-        root.addView(header)
-        root.addView(body)
+        // Tab Row: Pinned vs All Sounds
+        val tabRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 0, 0, dp(8))
+        }
+
+        val pinnedTab = TextView(this).apply {
+            text = "Pinned"
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            paint.isFakeBoldText = true
+            setPadding(dp(8), dp(7), dp(8), dp(7))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener {
+                showPinnedTab = true
+                updateTabAppearance()
+                renderSoundGrid()
+            }
+        }
+        pinnedTabBtn = pinnedTab
+
+        val tabSpacer = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(6), dp(1))
+        }
+
+        val allTab = TextView(this).apply {
+            text = "All Sounds"
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            paint.isFakeBoldText = true
+            setPadding(dp(8), dp(7), dp(8), dp(7))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener {
+                showPinnedTab = false
+                updateTabAppearance()
+                renderSoundGrid()
+            }
+        }
+        allTabBtn = allTab
+
+        tabRow.addView(pinnedTab)
+        tabRow.addView(tabSpacer)
+        tabRow.addView(allTab)
+
+        // Quick Sound Grid inside ScrollView
+        val gridScroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(170)
+            )
+            isVerticalScrollBarEnabled = false
+        }
+        val grid = GridLayout(this).apply {
+            columnCount = 2
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        soundGrid = grid
+        gridScroll.addView(grid)
+
+        panel.addView(headerRow)
+        panel.addView(voiceStopRow)
+        panel.addView(tabRow)
+        panel.addView(gridScroll)
+
+        root.addView(bubble)
+        root.addView(panel)
 
         val windowType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -225,27 +358,61 @@ class FloatingOverlayService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = dp(20)
-            y = dp(160)
+            x = dp(18)
+            y = dp(180)
         }
 
-        var initialX = 0
-        var initialY = 0
-        var initialTouchX = 0f
-        var initialTouchY = 0f
+        // Draggable touch listener for minimized bubble (tap to expand, drag to move)
+        var startX = 0
+        var startY = 0
+        var downRawX = 0f
+        var downRawY = 0f
+        var moved = false
 
-        header.setOnTouchListener { _, event ->
+        bubble.setOnTouchListener { _, event ->
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
-                    initialX = params.x
-                    initialY = params.y
-                    initialTouchX = event.rawX
-                    initialTouchY = event.rawY
+                    startX = params.x
+                    startY = params.y
+                    downRawX = event.rawX
+                    downRawY = event.rawY
+                    moved = false
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    params.x = initialX + (event.rawX - initialTouchX).toInt()
-                    params.y = initialY + (event.rawY - initialTouchY).toInt()
+                    val dx = (event.rawX - downRawX).toInt()
+                    val dy = (event.rawY - downRawY).toInt()
+                    if (abs(dx) > touchSlop || abs(dy) > touchSlop) {
+                        moved = true
+                    }
+                    params.x = startX + dx
+                    params.y = startY + dy
+                    windowManager.updateViewLayout(root, params)
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (!moved) {
+                        setExpandedMode(true)
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+
+        // Drag handle on expanded panel header
+        headerRow.setOnTouchListener { _, event ->
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    startX = params.x
+                    startY = params.y
+                    downRawX = event.rawX
+                    downRawY = event.rawY
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    params.x = startX + (event.rawX - downRawX).toInt()
+                    params.y = startY + (event.rawY - downRawY).toInt()
                     windowManager.updateViewLayout(root, params)
                     true
                 }
@@ -253,77 +420,214 @@ class FloatingOverlayService : Service() {
             }
         }
 
-        overlayView = root
+        rootContainer = root
         layoutParams = params
+        updateTabAppearance()
         windowManager.addView(root, params)
     }
 
-    private fun observeCards() {
-        val container = (application as VoxDeckApp).container
+    private fun setExpandedMode(expanded: Boolean) {
+        isExpanded = expanded
+        bubbleView?.visibility = if (expanded) View.GONE else View.VISIBLE
+        expandedPanel?.visibility = if (expanded) View.VISIBLE else View.GONE
+        val root = rootContainer
+        val params = layoutParams
+        if (root != null && params != null) {
+            windowManager.updateViewLayout(root, params)
+        }
+    }
+
+    private fun observeOverlayState() {
+        val container = (application as JrsVoiceApp).container
+        val engine = container.soundEngine
+
         scope.launch {
             combine(
                 container.repository.cards,
-                container.soundEngine.playingCardId,
-                container.repository.voiceProfiles
-            ) { cards, playingId, voices ->
-                Triple(cards.take(10), playingId, voices.firstOrNull())
-            }.collect { (cards, playingId, defaultVoice) ->
-                renderPadChips(cards, playingId) { card ->
-                    container.soundEngine.toggleCard(card, defaultVoice)
-                }
+                engine.playingCardId,
+                engine.playingCardTitle,
+                engine.myVoiceEnabled,
+                engine.routeState
+            ) { cards, playingId, playingTitle, myVoice, routeState ->
+                OverlaySnapshot(cards, playingId, playingTitle, myVoice, routeState)
+            }.collect { snap ->
+                latestCards = snap.cards
+                latestPlayingId = snap.playingId
+                latestMyVoice = snap.myVoice
+                latestRouteState = snap.routeState
+
+                updateBubbleAndHeader(snap.routeState, snap.playingTitle, snap.myVoice)
+                renderSoundGrid()
             }
         }
     }
 
-    private fun renderPadChips(
-        cards: List<SoundCardEntity>,
-        playingId: Long?,
-        onTap: (SoundCardEntity) -> Unit
-    ) {
-        val row = padsContainer ?: return
-        row.removeAllViews()
-        val density = resources.displayMetrics.density
-        fun dp(v: Int): Int = (v * density).toInt()
+    private data class OverlaySnapshot(
+        val cards: List<SoundCardEntity>,
+        val playingId: Long?,
+        val playingTitle: String?,
+        val myVoice: Boolean,
+        val routeState: AudioRouteState
+    )
 
-        if (cards.isEmpty()) {
-            val empty = TextView(this).apply {
-                text = "No cards"
-                setTextColor(Color.parseColor("#94A3B8"))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                setPadding(dp(8), dp(6), dp(8), dp(6))
+    private fun updateBubbleAndHeader(
+        routeState: AudioRouteState,
+        playingTitle: String?,
+        myVoice: Boolean
+    ) {
+        val bubble = bubbleView
+        val statusTv = statusLabel
+        val voiceBtn = myVoiceBtn
+
+        when (routeState) {
+            AudioRouteState.PLAYING_SOUNDBOARD -> {
+                bubble?.apply {
+                    text = "▶"
+                    setTextColor(Color.WHITE)
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(Color.parseColor("#8B5CF6"))
+                        setStroke(dp(2), Color.parseColor("#F59E0B"))
+                    }
+                }
+                statusTv?.apply {
+                    text = "Playing: ${playingTitle ?: "Audio"}"
+                    setTextColor(Color.parseColor("#F59E0B"))
+                }
             }
-            row.addView(empty)
+            AudioRouteState.MY_VOICE_ON -> {
+                bubble?.apply {
+                    text = "MIC"
+                    setTextColor(Color.parseColor("#061318"))
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(Color.parseColor("#00E5FF"))
+                        setStroke(dp(2), Color.parseColor("#10B981"))
+                    }
+                }
+                statusTv?.apply {
+                    text = "My Voice ON"
+                    setTextColor(Color.parseColor("#00E5FF"))
+                }
+            }
+            AudioRouteState.IDLE_MIC_BLOCKED -> {
+                bubble?.apply {
+                    text = "JRS"
+                    setTextColor(Color.parseColor("#9AA4B2"))
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(Color.parseColor("#1E242B"))
+                        setStroke(dp(2), Color.parseColor("#9AA4B2"))
+                    }
+                }
+                statusTv?.apply {
+                    text = "Mic Blocked"
+                    setTextColor(Color.parseColor("#9AA4B2"))
+                }
+            }
+        }
+
+        voiceBtn?.apply {
+            text = if (myVoice) "My Voice: ON" else "My Voice: OFF"
+            setTextColor(
+                if (myVoice) Color.parseColor("#061318") else Color.parseColor("#9AA4B2")
+            )
+            background = GradientDrawable().apply {
+                setColor(
+                    if (myVoice) Color.parseColor("#00E5FF") else Color.parseColor("#262B33")
+                )
+                cornerRadius = dp(12).toFloat()
+                setStroke(
+                    dp(1),
+                    if (myVoice) Color.parseColor("#10B981") else Color.parseColor("#333B46")
+                )
+            }
+        }
+    }
+
+    private fun updateTabAppearance() {
+        pinnedTabBtn?.apply {
+            setTextColor(if (showPinnedTab) Color.parseColor("#061318") else Color.parseColor("#9AA4B2"))
+            background = GradientDrawable().apply {
+                setColor(if (showPinnedTab) Color.parseColor("#00E5FF") else Color.parseColor("#262B33"))
+                cornerRadius = dp(10).toFloat()
+            }
+        }
+        allTabBtn?.apply {
+            setTextColor(if (!showPinnedTab) Color.parseColor("#061318") else Color.parseColor("#9AA4B2"))
+            background = GradientDrawable().apply {
+                setColor(if (!showPinnedTab) Color.parseColor("#00E5FF") else Color.parseColor("#262B33"))
+                cornerRadius = dp(10).toFloat()
+            }
+        }
+    }
+
+    private fun renderSoundGrid() {
+        val grid = soundGrid ?: return
+        grid.removeAllViews()
+
+        val list = if (showPinnedTab) {
+            latestCards.filter { it.isPinned }
+        } else {
+            latestCards
+        }
+
+        if (list.isEmpty()) {
+            val emptyTv = TextView(this).apply {
+                text = if (showPinnedTab) "No pinned sounds" else "No sounds loaded"
+                setTextColor(Color.parseColor("#9AA4B2"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                gravity = Gravity.CENTER
+                setPadding(dp(8), dp(18), dp(8), dp(18))
+                layoutParams = GridLayout.LayoutParams().apply {
+                    columnSpec = GridLayout.spec(0, 2, 1f)
+                    width = GridLayout.LayoutParams.MATCH_PARENT
+                }
+            }
+            grid.addView(emptyTv)
             return
         }
 
-        cards.forEach { card ->
-            val isPlaying = card.id == playingId
-            val chip = TextView(this).apply {
+        val engine = (application as JrsVoiceApp).container.soundEngine
+        list.forEachIndexed { index, card ->
+            val isPlaying = card.id == latestPlayingId
+            val col = index % 2
+            val btn = TextView(this).apply {
                 text = if (isPlaying) "▶ ${card.title}" else card.title
-                maxLines = 1
+                maxLines = 2
                 ellipsize = TextUtils.TruncateAt.END
-                maxWidth = dp(120)
-                setTextColor(if (isPlaying) Color.parseColor("#090D16") else Color.WHITE)
+                gravity = Gravity.CENTER
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                paint.isFakeBoldText = isPlaying
-                setPadding(dp(10), dp(8), dp(10), dp(8))
+                paint.isFakeBoldText = true
+                setTextColor(if (isPlaying) Color.WHITE else Color.parseColor("#F8FAFC"))
+                minimumHeight = dp(50)
+                setPadding(dp(8), dp(8), dp(8), dp(8))
                 background = GradientDrawable().apply {
                     setColor(
-                        if (isPlaying) Color.parseColor("#22D3EE")
-                        else Color.parseColor("#1E293B")
+                        if (isPlaying) Color.parseColor("#8B5CF6")
+                        else Color.parseColor("#262B33")
                     )
                     cornerRadius = dp(12).toFloat()
-                    setStroke(dp(1), Color.parseColor("#334155"))
+                    setStroke(
+                        dp(1),
+                        if (isPlaying) Color.parseColor("#F59E0B") else Color.parseColor("#333B46")
+                    )
                 }
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply {
-                    marginEnd = dp(6)
+                layoutParams = GridLayout.LayoutParams().apply {
+                    width = 0
+                    columnSpec = GridLayout.spec(col, 1f)
+                    setMargins(
+                        if (col == 0) 0 else dp(4),
+                        0,
+                        if (col == 1) 0 else dp(4),
+                        dp(8)
+                    )
                 }
-                setOnClickListener { onTap(card) }
+                setOnClickListener {
+                    engine.playOrStopCard(card)
+                }
             }
-            row.addView(chip)
+            grid.addView(btn)
         }
     }
 
@@ -350,13 +654,13 @@ class FloatingOverlayService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val stopAudioIntent = Intent(this, FloatingOverlayService::class.java).apply {
+        val stopAllIntent = Intent(this, FloatingOverlayService::class.java).apply {
             action = ACTION_STOP_ALL_AUDIO
         }
-        val stopAudioPending = PendingIntent.getService(
+        val stopAllPending = PendingIntent.getService(
             this,
             1,
-            stopAudioIntent,
+            stopAllIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
@@ -376,28 +680,30 @@ class FloatingOverlayService : Service() {
             .setContentText(getString(R.string.overlay_notification_text))
             .setContentIntent(openPending)
             .setOngoing(true)
-            .addAction(0, getString(R.string.action_stop_all), stopAudioPending)
+            .addAction(0, getString(R.string.action_stop_all), stopAllPending)
             .addAction(0, "Close", closeOverlayPending)
             .build()
     }
 
     override fun onDestroy() {
-        (application as VoxDeckApp).container.soundEngine.setOverlayRunning(false)
-        overlayView?.let { view ->
+        val container = (application as JrsVoiceApp).container
+        container.soundEngine.setOverlayRunning(false)
+        container.soundEngine.stopAll()
+        rootContainer?.let { view ->
             try {
                 windowManager.removeView(view)
             } catch (_: Throwable) {
             }
         }
-        overlayView = null
+        rootContainer = null
         scope.cancel()
         super.onDestroy()
     }
 
     companion object {
-        private const val CHANNEL_ID = "voxdeck_overlay_channel"
-        private const val NOTIFICATION_ID = 9001
-        const val ACTION_STOP_OVERLAY = "com.example.action.STOP_OVERLAY"
-        const val ACTION_STOP_ALL_AUDIO = "com.example.action.STOP_ALL_AUDIO"
+        private const val CHANNEL_ID = "jrs_ff_overlay_channel"
+        private const val NOTIFICATION_ID = 7701
+        const val ACTION_STOP_OVERLAY = "com.jrs.ffvoice.ACTION_STOP_OVERLAY"
+        const val ACTION_STOP_ALL_AUDIO = "com.jrs.ffvoice.ACTION_STOP_ALL_AUDIO"
     }
 }

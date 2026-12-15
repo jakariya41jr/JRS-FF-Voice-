@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "VoxDeck"
+rootProject.name = "JRS FF Voice"
 
 include(":app")

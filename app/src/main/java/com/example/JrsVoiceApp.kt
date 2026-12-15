@@ -5,17 +5,17 @@ import com.example.audio.SoundEngine
 import com.example.data.db.AppDatabase
 import com.example.data.prefs.AppPreferences
 import com.example.data.repository.SoundboardRepository
-import com.example.system.RootShizukuController
+import com.example.system.RootChecker
 
 class AppContainer(app: Application) {
     val prefs = AppPreferences(app)
+    val rootChecker = RootChecker()
     val database = AppDatabase.getInstance(app)
-    val soundEngine = SoundEngine(app, prefs)
+    val soundEngine = SoundEngine(app, prefs, rootChecker)
     val repository = SoundboardRepository(app, database, prefs, soundEngine)
-    val rootShizukuController = RootShizukuController(prefs)
 }
 
-class VoxDeckApp : Application() {
+class JrsVoiceApp : Application() {
     lateinit var container: AppContainer
         private set
 

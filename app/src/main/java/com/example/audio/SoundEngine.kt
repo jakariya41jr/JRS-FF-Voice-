@@ -4,71 +4,70 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioManager
 import android.media.MediaPlayer
-import android.os.Bundle
-import android.speech.tts.TextToSpeech
-import android.speech.tts.UtteranceProgressListener
 import com.example.data.db.SoundCardEntity
-import com.example.data.db.VoiceProfileEntity
 import com.example.data.prefs.AppPreferences
-import com.example.data.prefs.AudioRoutingMode
-import kotlinx.coroutines.CompletableDeferred
+import com.example.system.RootChecker
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import java.io.File
-import java.util.Locale
-import java.util.UUID
+
+enum class AudioRouteState {
+    IDLE_MIC_BLOCKED,
+    MY_VOICE_ON,
+    PLAYING_SOUNDBOARD
+}
 
 class SoundEngine(
-    private val context: Context,
-    private val prefs: AppPreferences
+    context: Context,
+    private val prefs: AppPreferences,
+    private val rootChecker: RootChecker
 ) {
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private var activePlayer: MediaPlayer? = null
+    private var progressJob: Job? = null
+
+    private val _myVoiceEnabled = MutableStateFlow(false)
+    val myVoiceEnabled: StateFlow<Boolean> = _myVoiceEnabled.asStateFlow()
+
     private val _playingCardId = MutableStateFlow<Long?>(null)
     val playingCardId: StateFlow<Long?> = _playingCardId.asStateFlow()
 
-    private val _isTtsSpeaking = MutableStateFlow(false)
-    val isTtsSpeaking: StateFlow<Boolean> = _isTtsSpeaking.asStateFlow()
+    private val _playingCardTitle = MutableStateFlow<String?>(null)
+    val playingCardTitle: StateFlow<String?> = _playingCardTitle.asStateFlow()
+
+    private val _playbackProgress = MutableStateFlow(0f)
+    val playbackProgress: StateFlow<Float> = _playbackProgress.asStateFlow()
+
+    private val _routeState = MutableStateFlow(AudioRouteState.IDLE_MIC_BLOCKED)
+    val routeState: StateFlow<AudioRouteState> = _routeState.asStateFlow()
 
     private val _isOverlayRunning = MutableStateFlow(false)
     val isOverlayRunning: StateFlow<Boolean> = _isOverlayRunning.asStateFlow()
 
-    private var tts: TextToSpeech? = null
-    private var ttsReady = false
-    private val pendingSynth = mutableMapOf<String, CompletableDeferred<Boolean>>()
-
     init {
-        initTts()
+        enforceDefaultMicBlock()
     }
 
-    private fun initTts() {
-        tts = TextToSpeech(context.applicationContext) { status ->
-            ttsReady = status == TextToSpeech.SUCCESS
-            tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                override fun onStart(utteranceId: String?) {
-                    _isTtsSpeaking.value = true
-                }
-
-                override fun onDone(utteranceId: String?) {
-                    _isTtsSpeaking.value = false
-                    utteranceId?.let { pendingSynth.remove(it)?.complete(true) }
-                }
-
-                @Deprecated("Deprecated in Java")
-                override fun onError(utteranceId: String?) {
-                    _isTtsSpeaking.value = false
-                    utteranceId?.let { pendingSynth.remove(it)?.complete(false) }
-                }
-
-                override fun onError(utteranceId: String?, errorCode: Int) {
-                    _isTtsSpeaking.value = false
-                    utteranceId?.let { pendingSynth.remove(it)?.complete(false) }
-                }
-            })
+    fun enforceDefaultMicBlock() {
+        _myVoiceEnabled.value = false
+        try {
+            audioManager.isMicrophoneMute = true
+            audioManager.mode = AudioManager.MODE_NORMAL
+        } catch (_: Throwable) {
+        }
+        updateRouteState()
+        engineScope.launch {
+            rootChecker.applyMicBlockState(blockMic = true)
         }
     }
 
@@ -85,194 +84,134 @@ class SoundEngine(
         }
     }
 
-    fun applyRoutingMode(mode: AudioRoutingMode) {
-        prefs.setRoutingMode(mode)
+    fun setMyVoiceEnabled(enabled: Boolean): Boolean {
+        if (!rootChecker.isRootGranted) {
+            _myVoiceEnabled.value = false
+            return false
+        }
+        _myVoiceEnabled.value = enabled
         try {
-            audioManager.mode = when (mode) {
-                AudioRoutingMode.VOICE_CALL_STREAM -> AudioManager.MODE_IN_COMMUNICATION
-                else -> AudioManager.MODE_NORMAL
+            audioManager.isMicrophoneMute = !enabled
+            if (_playingCardId.value == null) {
+                audioManager.mode = if (enabled) AudioManager.MODE_IN_COMMUNICATION else AudioManager.MODE_NORMAL
             }
         } catch (_: Throwable) {
         }
+        updateRouteState()
+        engineScope.launch {
+            rootChecker.applyMicBlockState(blockMic = !enabled)
+        }
+        return true
     }
 
-    fun toggleCard(card: SoundCardEntity, fallbackProfile: VoiceProfileEntity? = null) {
-        if (_playingCardId.value == card.id) {
-            stopAll()
-            return
+    fun toggleMyVoice(): Boolean {
+        return setMyVoiceEnabled(!_myVoiceEnabled.value)
+    }
+
+    fun playOrStopCard(card: SoundCardEntity): Boolean {
+        if (!rootChecker.isRootGranted) {
+            return false
         }
-        stopAll()
+        if (_playingCardId.value == card.id) {
+            stopPlaybackOnly()
+            return true
+        }
+        stopPlaybackOnly()
 
         val file = File(card.filePath)
-        if (card.filePath.isNotBlank() && file.exists() && file.length() > 0L) {
-            playFile(card.filePath, card.id)
-        } else if (!card.ttsText.isNullOrBlank()) {
-            val lang = fallbackProfile?.languageCode ?: "bn"
-            val gender = fallbackProfile?.gender ?: "FEMALE"
-            val pitch = fallbackProfile?.pitch ?: 1.0f
-            val speed = fallbackProfile?.speed ?: 1.0f
-            _playingCardId.value = card.id
-            speakOffline(
-                text = card.ttsText,
-                languageCode = lang,
-                gender = gender,
-                pitch = pitch,
-                speed = speed
-            )
+        if (!file.exists() || file.length() == 0L) {
+            return false
         }
-    }
-
-    fun playFile(path: String, cardId: Long? = null) {
-        stopAll()
-        val file = File(path)
-        if (!file.exists()) return
 
         val volume = prefs.volume.value.coerceIn(0f, 1f)
-        val usage = if (prefs.routingMode.value == AudioRoutingMode.VOICE_CALL_STREAM) {
-            AudioAttributes.USAGE_VOICE_COMMUNICATION
-        } else {
-            AudioAttributes.USAGE_MEDIA
-        }
-
         val player = MediaPlayer()
-        try {
+        return try {
+            // Route soundboard audio into the voice chat communication stream while active
+            audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+            // Keep direct live mic blocked unless "My Voice" toggle is explicitly ON
+            audioManager.isMicrophoneMute = !_myVoiceEnabled.value
+
             player.setAudioAttributes(
                 AudioAttributes.Builder()
-                    .setUsage(usage)
+                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build()
             )
             player.setDataSource(file.absolutePath)
             player.setVolume(volume, volume)
             player.setOnCompletionListener {
-                if (_playingCardId.value == cardId) {
-                    _playingCardId.value = null
-                }
-                releasePlayer(player)
+                finishPlaybackCleanup(player)
             }
             player.setOnErrorListener { mp, _, _ ->
-                if (_playingCardId.value == cardId) {
-                    _playingCardId.value = null
-                }
-                releasePlayer(mp)
+                finishPlaybackCleanup(mp)
                 true
             }
             player.prepare()
             activePlayer = player
-            _playingCardId.value = cardId
+            _playingCardId.value = card.id
+            _playingCardTitle.value = card.title
+            _playbackProgress.value = 0f
+            updateRouteState()
+
+            engineScope.launch {
+                rootChecker.applySoundboardInjectionState(
+                    injecting = true,
+                    keepLiveMicOn = _myVoiceEnabled.value
+                )
+            }
+
             player.start()
+            startProgressTicker(player)
+            true
         } catch (_: Throwable) {
-            _playingCardId.value = null
-            releasePlayer(player)
-        }
-    }
-
-    fun speakOffline(
-        text: String,
-        languageCode: String,
-        gender: String,
-        pitch: Float,
-        speed: Float
-    ) {
-        if (!ttsReady || tts == null || text.isBlank()) return
-        stopPlayerOnly()
-        configureTtsVoice(languageCode, gender, pitch, speed)
-        val params = Bundle().apply {
-            putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, prefs.volume.value.coerceIn(0f, 1f))
-        }
-        val utteranceId = UUID.randomUUID().toString()
-        _isTtsSpeaking.value = true
-        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
-    }
-
-    suspend fun synthesizeOfflineToFile(
-        text: String,
-        languageCode: String,
-        gender: String,
-        pitch: Float,
-        speed: Float,
-        outputFile: File
-    ): Boolean = withContext(Dispatchers.Main) {
-        if (!ttsReady || tts == null || text.isBlank()) return@withContext false
-        outputFile.parentFile?.mkdirs()
-        configureTtsVoice(languageCode, gender, pitch, speed)
-        val utteranceId = UUID.randomUUID().toString()
-        val deferred = CompletableDeferred<Boolean>()
-        pendingSynth[utteranceId] = deferred
-        val res = tts?.synthesizeToFile(text, Bundle(), outputFile, utteranceId)
-        if (res != TextToSpeech.SUCCESS) {
-            pendingSynth.remove(utteranceId)
-            return@withContext false
-        }
-        try {
-            deferred.await() && outputFile.exists() && outputFile.length() > 44L
-        } catch (_: Throwable) {
+            finishPlaybackCleanup(player)
             false
         }
     }
 
-    private fun configureTtsVoice(
-        languageCode: String,
-        gender: String,
-        pitch: Float,
-        speed: Float
-    ) {
-        val engine = tts ?: return
-        val targetLocale = when (languageCode.lowercase()) {
-            "bn" -> Locale("bn", "BD")
-            "hi" -> Locale("hi", "IN")
-            else -> Locale.US
-        }
-        val avail = engine.setLanguage(targetLocale)
-        if (avail == TextToSpeech.LANG_MISSING_DATA || avail == TextToSpeech.LANG_NOT_SUPPORTED) {
-            if (languageCode.lowercase() == "bn") {
-                engine.setLanguage(Locale("bn", "IN"))
+    private fun startProgressTicker(player: MediaPlayer) {
+        progressJob?.cancel()
+        progressJob = engineScope.launch {
+            while (isActive && activePlayer === player) {
+                try {
+                    if (player.isPlaying && player.duration > 0) {
+                        _playbackProgress.value =
+                            (player.currentPosition.toFloat() / player.duration.toFloat()).coerceIn(0f, 1f)
+                    }
+                } catch (_: Throwable) {
+                    break
+                }
+                delay(60L)
             }
         }
-
-        // Match matching voice by locale and gender hint if installed on device
-        try {
-            val voices = engine.voices.orEmpty()
-            val matchingLang = voices.filter {
-                it.locale.language.equals(targetLocale.language, ignoreCase = true)
-            }
-            val genderHint = if (gender == "MALE") listOf("male", "man", "bdm", "inm", "b-in", "d-in")
-            else listOf("female", "woman", "bdf", "inf", "a-in", "c-in")
-
-            val bestVoice = matchingLang.firstOrNull { v ->
-                val lower = v.name.lowercase()
-                genderHint.any { hint -> lower.contains(hint) }
-            } ?: matchingLang.firstOrNull()
-
-            if (bestVoice != null) {
-                engine.voice = bestVoice
-            }
-        } catch (_: Throwable) {
-        }
-
-        val genderPitchBias = if (gender == "MALE") 0.88f else 1.10f
-        val effectivePitch = (pitch * genderPitchBias).coerceIn(0.5f, 2.0f)
-        engine.setPitch(effectivePitch)
-        engine.setSpeechRate(speed.coerceIn(0.5f, 2.0f))
     }
 
-    fun stopAll() {
-        stopPlayerOnly()
-        try {
-            tts?.stop()
-        } catch (_: Throwable) {
-        }
-        _isTtsSpeaking.value = false
+    private fun finishPlaybackCleanup(player: MediaPlayer) {
+        progressJob?.cancel()
+        progressJob = null
+        releasePlayer(player)
         _playingCardId.value = null
+        _playingCardTitle.value = null
+        _playbackProgress.value = 0f
+
         try {
-            if (audioManager.mode == AudioManager.MODE_IN_COMMUNICATION) {
-                audioManager.mode = AudioManager.MODE_NORMAL
-            }
+            val keepMic = _myVoiceEnabled.value
+            audioManager.isMicrophoneMute = !keepMic
+            audioManager.mode = if (keepMic) AudioManager.MODE_IN_COMMUNICATION else AudioManager.MODE_NORMAL
         } catch (_: Throwable) {
+        }
+        updateRouteState()
+        engineScope.launch {
+            rootChecker.applySoundboardInjectionState(
+                injecting = false,
+                keepLiveMicOn = _myVoiceEnabled.value
+            )
         }
     }
 
-    private fun stopPlayerOnly() {
+    fun stopPlaybackOnly() {
+        progressJob?.cancel()
+        progressJob = null
         val player = activePlayer
         activePlayer = null
         if (player != null) {
@@ -281,6 +220,59 @@ class SoundEngine(
             } catch (_: Throwable) {
             }
             releasePlayer(player)
+        }
+        _playingCardId.value = null
+        _playingCardTitle.value = null
+        _playbackProgress.value = 0f
+
+        try {
+            val keepMic = _myVoiceEnabled.value
+            audioManager.isMicrophoneMute = !keepMic
+            audioManager.mode = if (keepMic) AudioManager.MODE_IN_COMMUNICATION else AudioManager.MODE_NORMAL
+        } catch (_: Throwable) {
+        }
+        updateRouteState()
+        engineScope.launch {
+            rootChecker.applySoundboardInjectionState(
+                injecting = false,
+                keepLiveMicOn = _myVoiceEnabled.value
+            )
+        }
+    }
+
+    fun stopAll() {
+        progressJob?.cancel()
+        progressJob = null
+        val player = activePlayer
+        activePlayer = null
+        if (player != null) {
+            try {
+                if (player.isPlaying) player.stop()
+            } catch (_: Throwable) {
+            }
+            releasePlayer(player)
+        }
+        _playingCardId.value = null
+        _playingCardTitle.value = null
+        _playbackProgress.value = 0f
+        _myVoiceEnabled.value = false
+
+        try {
+            audioManager.isMicrophoneMute = true
+            audioManager.mode = AudioManager.MODE_NORMAL
+        } catch (_: Throwable) {
+        }
+        updateRouteState()
+        engineScope.launch {
+            rootChecker.resetAudioRoutingCleanly()
+        }
+    }
+
+    private fun updateRouteState() {
+        _routeState.value = when {
+            _playingCardId.value != null -> AudioRouteState.PLAYING_SOUNDBOARD
+            _myVoiceEnabled.value -> AudioRouteState.MY_VOICE_ON
+            else -> AudioRouteState.IDLE_MIC_BLOCKED
         }
     }
 
@@ -292,14 +284,6 @@ class SoundEngine(
         }
         if (activePlayer === player) {
             activePlayer = null
-        }
-    }
-
-    fun shutdown() {
-        stopAll()
-        try {
-            tts?.shutdown()
-        } catch (_: Throwable) {
         }
     }
 }

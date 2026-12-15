@@ -68,7 +68,7 @@ jobs:
               -keyalg RSA \
               -keysize 2048 \
               -validity 10000 \
-              -dname "CN=VoxDeck,O=VoxDeck,C=US"
+              -dname "CN=JRS FF Voice,O=JRS,C=US"
           fi
 
       - name: Build Debug and Release APKs
@@ -85,14 +85,14 @@ jobs:
       - name: Upload Debug APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: VoxDeck-debug-apk
+          name: JRS-FF-Voice-debug-apk
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
 
       - name: Upload Release APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: VoxDeck-release-apk
+          name: JRS-FF-Voice-release-apk
           path: app/build/outputs/apk/release/*.apk
           if-no-files-found: error
 
@@ -111,7 +111,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.release_meta.outputs.tag }}
-          name: "VoxDeck APK Build #${{ github.run_number }}"
+          name: "JRS FF Voice APK Build #${{ github.run_number }}"
           files: |
             app/build/outputs/apk/debug/*.apk
             app/build/outputs/apk/release/*.apk

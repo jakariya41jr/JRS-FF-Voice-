@@ -1,22 +1,18 @@
 package com.example.audio
 
 import android.content.Context
-import android.media.MediaCodec
-import android.media.MediaExtractor
-import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
-import android.media.MediaMuxer
 import android.net.Uri
 import android.provider.OpenableColumns
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
-import java.nio.ByteBuffer
 
-data class ImportedAudioResult(
+data class ImportedSound(
     val title: String,
     val filePath: String,
+    val format: String,
     val durationMs: Long
 )
 
@@ -24,103 +20,43 @@ class MediaImporter(private val context: Context) {
     private val soundsDir: File
         get() = File(context.filesDir, "sounds").apply { mkdirs() }
 
-    suspend fun importFromUri(uri: Uri): ImportedAudioResult? = withContext(Dispatchers.IO) {
-        val resolver = context.contentResolver
-        val mimeType = resolver.getType(uri).orEmpty()
-        val displayName = queryDisplayName(uri) ?: "sound_${System.currentTimeMillis()}"
-        val baseTitle = displayName.substringBeforeLast('.').ifBlank { "Imported Sound" }
-        val stamp = System.currentTimeMillis()
-
-        val resultFile = if (mimeType.startsWith("video/")) {
-            val outFile = File(soundsDir, "imp_$stamp.m4a")
-            val extracted = extractAudioFromVideoUri(uri, outFile)
-            if (extracted) outFile else {
-                // Fallback direct copy if container audio track couldn't be remuxed
-                val fallback = File(soundsDir, "imp_$stamp.mp4")
-                if (copyUriToFile(uri, fallback)) fallback else null
-            }
-        } else {
-            val ext = displayName.substringAfterLast('.', "mp3").lowercase().take(5)
-            val safeExt = if (ext.all { it.isLetterOrDigit() }) ext else "mp3"
-            val outFile = File(soundsDir, "imp_$stamp.$safeExt")
-            if (copyUriToFile(uri, outFile)) outFile else null
+    suspend fun importAudioUri(uri: Uri): ImportedSound? = withContext(Dispatchers.IO) {
+        val displayName = queryDisplayName(uri) ?: "clip_${System.currentTimeMillis()}.wav"
+        val mimeType = context.contentResolver.getType(uri).orEmpty().lowercase()
+        val extFromName = displayName.substringAfterLast('.', "").lowercase()
+        val ext = when {
+            extFromName in setOf("mp3", "ogg", "wav", "m4a", "aac") -> extFromName
+            mimeType.contains("mpeg") -> "mp3"
+            mimeType.contains("ogg") -> "ogg"
+            mimeType.contains("wav") -> "wav"
+            else -> "mp3"
         }
 
-        if (resultFile == null || !resultFile.exists() || resultFile.length() == 0L) {
-            return@withContext null
-        }
+        val cleanTitle = displayName.substringBeforeLast('.').ifBlank { "Audio Clip" }.take(38)
+        val outFile = File(soundsDir, "ff_${System.currentTimeMillis()}.$ext")
 
-        val durationMs = readDurationMs(resultFile)
-        ImportedAudioResult(
-            title = baseTitle.take(40),
-            filePath = resultFile.absolutePath,
-            durationMs = durationMs
-        )
-    }
-
-    private fun extractAudioFromVideoUri(uri: Uri, outFile: File): Boolean {
-        val extractor = MediaExtractor()
-        var muxer: MediaMuxer? = null
-        return try {
-            extractor.setDataSource(context, uri, null)
-            var audioTrackIndex = -1
-            var audioFormat: MediaFormat? = null
-            for (i in 0 until extractor.trackCount) {
-                val format = extractor.getTrackFormat(i)
-                val mime = format.getString(MediaFormat.KEY_MIME).orEmpty()
-                if (mime.startsWith("audio/")) {
-                    audioTrackIndex = i
-                    audioFormat = format
-                    break
-                }
-            }
-            if (audioTrackIndex == -1 || audioFormat == null) return false
-
-            extractor.selectTrack(audioTrackIndex)
-            muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-            val muxTrack = muxer.addTrack(audioFormat)
-            muxer.start()
-
-            val buffer = ByteBuffer.allocate(512 * 1024)
-            val bufferInfo = MediaCodec.BufferInfo()
-            while (true) {
-                val sampleSize = extractor.readSampleData(buffer, 0)
-                if (sampleSize < 0) break
-                bufferInfo.offset = 0
-                bufferInfo.size = sampleSize
-                bufferInfo.presentationTimeUs = extractor.sampleTime
-                bufferInfo.flags = extractor.sampleFlags
-                muxer.writeSampleData(muxTrack, buffer, bufferInfo)
-                extractor.advance()
-            }
-            true
-        } catch (_: Throwable) {
-            outFile.delete()
-            false
-        } finally {
-            try {
-                muxer?.stop()
-                muxer?.release()
-            } catch (_: Throwable) {
-            }
-            try {
-                extractor.release()
-            } catch (_: Throwable) {
-            }
-        }
-    }
-
-    private fun copyUriToFile(uri: Uri, target: File): Boolean {
-        return try {
+        val copied = try {
             context.contentResolver.openInputStream(uri)?.use { input ->
-                FileOutputStream(target).use { output ->
+                FileOutputStream(outFile).use { output ->
                     input.copyTo(output)
                 }
             } != null
         } catch (_: Throwable) {
-            target.delete()
+            outFile.delete()
             false
         }
+
+        if (!copied || !outFile.exists() || outFile.length() == 0L) {
+            return@withContext null
+        }
+
+        val durationMs = readDurationMs(outFile)
+        ImportedSound(
+            title = cleanTitle,
+            filePath = outFile.absolutePath,
+            format = ext.uppercase(),
+            durationMs = durationMs
+        )
     }
 
     private fun queryDisplayName(uri: Uri): String? {
@@ -137,7 +73,7 @@ class MediaImporter(private val context: Context) {
         }
     }
 
-    fun readDurationMs(file: File): Long {
+    private fun readDurationMs(file: File): Long {
         val retriever = MediaMetadataRetriever()
         return try {
             retriever.setDataSource(file.absolutePath)

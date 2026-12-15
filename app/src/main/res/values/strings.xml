@@ -1,7 +1,7 @@
 <resources>
-    <string name="app_name">VoxDeck</string>
-    <string name="overlay_notification_channel">VoxDeck Overlay &amp; Playback</string>
-    <string name="overlay_notification_title">VoxDeck Soundboard Active</string>
-    <string name="overlay_notification_text">Floating soundpad overlay is running</string>
-    <string name="action_stop_all">All Stop</string>
+    <string name="app_name">JRS FF Voice</string>
+    <string name="overlay_notification_channel">JRS FF Voice Overlay</string>
+    <string name="overlay_notification_title">JRS FF Voice Active</string>
+    <string name="overlay_notification_text">Floating soundboard panel is active</string>
+    <string name="action_stop_all">Stop All</string>
 </resources>

@@ -6,13 +6,12 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 
 @Database(
-    entities = [SoundCardEntity::class, VoiceProfileEntity::class],
-    version = 1,
+    entities = [SoundCardEntity::class],
+    version = 2,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun soundDao(): SoundDao
-    abstract fun voiceProfileDao(): VoiceProfileDao
 
     companion object {
         @Volatile
@@ -23,8 +22,11 @@ abstract class AppDatabase : RoomDatabase() {
                 INSTANCE ?: Room.databaseBuilder(
                     context.applicationContext,
                     AppDatabase::class.java,
-                    "voxdeck_local.db"
-                ).build().also { INSTANCE = it }
+                    "jrs_ff_voice.db"
+                )
+                    .fallbackToDestructiveMigration(dropAllTables = true)
+                    .build()
+                    .also { INSTANCE = it }
             }
         }
     }
