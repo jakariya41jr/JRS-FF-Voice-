@@ -21,13 +21,18 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Equalizer
+import androidx.compose.material.icons.filled.FolderZip
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.Upload
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -36,6 +41,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -44,6 +50,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.backup.ParsedVoicePack
 import com.example.system.RootAccessState
 import com.example.ui.theme.AmberHighlight
 import com.example.ui.theme.CyanVoice
@@ -53,6 +60,7 @@ import com.example.ui.theme.MutedCard
 import com.example.ui.theme.MutedSurface
 import com.example.ui.theme.MutedText
 import com.example.ui.theme.SoftRedStop
+import com.example.ui.theme.VioletPlaying
 
 @Composable
 fun SettingsScreen(
@@ -61,12 +69,19 @@ fun SettingsScreen(
     isOverlayRunning: Boolean,
     rootHalGuard: Boolean,
     normalizeVolume: Boolean,
+    totalCardCount: Int,
+    isPackBusy: Boolean,
+    pendingVoicePack: ParsedVoicePack?,
     onBack: () -> Unit,
     onCheckRoot: () -> Unit,
     onRequestOverlayPermission: () -> Unit,
     onToggleOverlay: () -> Unit,
     onRootHalGuardChange: (Boolean) -> Unit,
     onNormalizeVolumeChange: (Boolean) -> Unit,
+    onExportVoicePackClick: () -> Unit,
+    onImportVoicePackClick: () -> Unit,
+    onConfirmMergePack: () -> Unit,
+    onDismissPendingPack: () -> Unit,
     onOpenDeveloperLink: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -121,7 +136,7 @@ fun SettingsScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // Dedicated Root Permission Section
+            // 1. Dedicated Root Permission Section
             Surface(
                 shape = RoundedCornerShape(18.dp),
                 color = MutedSurface,
@@ -195,7 +210,6 @@ fun SettingsScreen(
                         Text("Check / Request Root Access")
                     }
 
-                    // Root-dependent HAL Mic Guard Option
                     Surface(
                         shape = RoundedCornerShape(14.dp),
                         color = MutedCard,
@@ -235,7 +249,6 @@ fun SettingsScreen(
                         }
                     }
 
-                    // Root-dependent Overlay Panel Control
                     Surface(
                         shape = RoundedCornerShape(14.dp),
                         color = MutedCard,
@@ -294,7 +307,87 @@ fun SettingsScreen(
                 }
             }
 
-            // Steady Volume Normalization & Peak Limiter Section
+            // 2. Voice Pack Import & Export Section (.jrsff)
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = MutedSurface,
+                border = BorderStroke(1.dp, MutedBorder),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Filled.FolderZip,
+                            contentDescription = "Voice Pack",
+                            tint = VioletPlaying
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Voice Pack (.jrsff)", style = MaterialTheme.typography.titleMedium)
+                    }
+
+                    Text(
+                        text = "Export all $totalCardCount soundboard clip(s) with titles, pin state, and cover images, or import a pack to merge new voices without deleting existing ones.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MutedText
+                    )
+
+                    if (isPackBusy) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = CyanVoice
+                            )
+                            Text("Processing voice pack...", style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Button(
+                            onClick = onExportVoicePackClick,
+                            enabled = !isPackBusy && totalCardCount > 0,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = VioletPlaying,
+                                contentColor = Color.White
+                            ),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("export_voice_pack_button")
+                        ) {
+                            Icon(Icons.Filled.Upload, contentDescription = "Export Pack", modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Export Pack")
+                        }
+
+                        OutlinedButton(
+                            onClick = onImportVoicePackClick,
+                            enabled = !isPackBusy,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("import_voice_pack_button")
+                        ) {
+                            Icon(Icons.Filled.Download, contentDescription = "Import Pack", modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Import Pack")
+                        }
+                    }
+                }
+            }
+
+            // 3. Steady Volume Normalization & Peak Limiter Section
             Surface(
                 shape = RoundedCornerShape(18.dp),
                 color = MutedSurface,
@@ -343,7 +436,7 @@ fun SettingsScreen(
                 }
             }
 
-            // Developer Attribution Card (Clean icon button with zero visible URL text)
+            // 4. Developer Attribution Card (Clean icon button with zero visible URL text)
             Surface(
                 shape = RoundedCornerShape(18.dp),
                 color = MutedSurface,
@@ -385,5 +478,37 @@ fun SettingsScreen(
                 }
             }
         }
+    }
+
+    // Confirmation dialog showing count of voices found in selected pack
+    if (pendingVoicePack != null) {
+        val count = pendingVoicePack.items.size
+        AlertDialog(
+            onDismissRequest = onDismissPendingPack,
+            containerColor = MutedSurface,
+            title = { Text("Import Voice Pack") },
+            text = {
+                Text(
+                    "Found $count voice(s) in this pack. Add them to your library without deleting existing sounds?"
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = onConfirmMergePack,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = CyanVoice,
+                        contentColor = Color(0xFF061318)
+                    ),
+                    modifier = Modifier.testTag("confirm_import_pack_button")
+                ) {
+                    Text("Add $count Voice(s)", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = onDismissPendingPack) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 }

@@ -5,6 +5,8 @@ import android.net.Uri
 import com.example.audio.MediaImporter
 import com.example.audio.SoundEngine
 import com.example.audio.WavSynth
+import com.example.backup.ParsedVoicePack
+import com.example.backup.VoicePackManager
 import com.example.data.db.AppDatabase
 import com.example.data.db.SoundCardEntity
 import com.example.data.prefs.AppPreferences
@@ -21,6 +23,7 @@ class SoundboardRepository(
 ) {
     private val soundDao = db.soundDao()
     private val mediaImporter = MediaImporter(context)
+    private val voicePackManager = VoicePackManager(context)
 
     private val soundsDir: File
         get() = File(context.filesDir, "sounds").apply { mkdirs() }
@@ -147,5 +150,22 @@ class SoundboardRepository(
             }
         }
         soundDao.deleteCardById(card.id)
+    }
+
+    suspend fun exportVoicePack(targetUri: Uri): Int {
+        val allCards = soundDao.getAllCardsOnce()
+        return voicePackManager.exportPack(targetUri, allCards)
+    }
+
+    suspend fun inspectVoicePack(sourceUri: Uri): ParsedVoicePack? {
+        return voicePackManager.inspectPack(sourceUri)
+    }
+
+    suspend fun mergeVoicePack(parsed: ParsedVoicePack): Int {
+        val entities = voicePackManager.importParsedPack(parsed)
+        if (entities.isEmpty()) return 0
+        // Insert new rows without clearing existing library items
+        soundDao.insertCards(entities)
+        return entities.size
     }
 }

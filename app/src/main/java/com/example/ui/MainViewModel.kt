@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.JrsVoiceApp
+import com.example.backup.ParsedVoicePack
 import com.example.data.db.SoundCardEntity
 import com.example.system.RootAccessState
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -44,6 +45,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _isImporting = MutableStateFlow(false)
     val isImporting: StateFlow<Boolean> = _isImporting.asStateFlow()
+
+    private val _isPackBusy = MutableStateFlow(false)
+    val isPackBusy: StateFlow<Boolean> = _isPackBusy.asStateFlow()
+
+    private val _pendingVoicePack = MutableStateFlow<ParsedVoicePack?>(null)
+    val pendingVoicePack: StateFlow<ParsedVoicePack?> = _pendingVoicePack.asStateFlow()
 
     private val _uiMessages = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val uiMessages: SharedFlow<String> = _uiMessages.asSharedFlow()
@@ -199,5 +206,59 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _uiMessages.tryEmit("Failed to set cover image.")
             }
         }
+    }
+
+    // Voice Pack Export & Merge Import
+    fun exportVoicePack(targetUri: Uri) {
+        viewModelScope.launch {
+            _isPackBusy.value = true
+            try {
+                val exportedCount = repository.exportVoicePack(targetUri)
+                when {
+                    exportedCount > 0 -> _uiMessages.tryEmit("Exported $exportedCount voice(s) into pack.")
+                    exportedCount == 0 -> _uiMessages.tryEmit("No soundboard clips available to export.")
+                    else -> _uiMessages.tryEmit("Failed to export voice pack.")
+                }
+            } finally {
+                _isPackBusy.value = false
+            }
+        }
+    }
+
+    fun inspectVoicePack(sourceUri: Uri) {
+        viewModelScope.launch {
+            _isPackBusy.value = true
+            try {
+                val parsed = repository.inspectVoicePack(sourceUri)
+                if (parsed == null || parsed.items.isEmpty()) {
+                    _uiMessages.tryEmit("No valid voices found in selected pack file.")
+                } else {
+                    _pendingVoicePack.value = parsed
+                }
+            } finally {
+                _isPackBusy.value = false
+            }
+        }
+    }
+
+    fun confirmMergeVoicePack() {
+        val pack = _pendingVoicePack.value ?: return
+        _pendingVoicePack.value = null
+        viewModelScope.launch {
+            _isPackBusy.value = true
+            try {
+                val addedCount = repository.mergeVoicePack(pack)
+                _uiMessages.tryEmit(
+                    if (addedCount > 0) "Added $addedCount voice(s) to your library."
+                    else "Could not import voices from the selected pack."
+                )
+            } finally {
+                _isPackBusy.value = false
+            }
+        }
+    }
+
+    fun dismissPendingVoicePack() {
+        _pendingVoicePack.value = null
     }
 }

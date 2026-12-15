@@ -71,8 +71,11 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
     val normalizeVolume by viewModel.normalizeVolume.collectAsStateWithLifecycle()
     val rootHalGuard by viewModel.rootHalGuard.collectAsStateWithLifecycle()
     val isImporting by viewModel.isImporting.collectAsStateWithLifecycle()
+    val isPackBusy by viewModel.isPackBusy.collectAsStateWithLifecycle()
+    val pendingVoicePack by viewModel.pendingVoicePack.collectAsStateWithLifecycle()
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
     val pinnedOnly by viewModel.pinnedOnly.collectAsStateWithLifecycle()
+    val allCards by viewModel.allCards.collectAsStateWithLifecycle()
     val cards by viewModel.filteredCards.collectAsStateWithLifecycle()
 
     var showSettings by remember { mutableStateOf(false) }
@@ -124,6 +127,22 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
         thumbnailTargetCard = null
         if (card != null && uri != null) {
             viewModel.updateCardThumbnail(card, uri)
+        }
+    }
+
+    val exportPackLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri: Uri? ->
+        if (uri != null) {
+            viewModel.exportVoicePack(uri)
+        }
+    }
+
+    val importPackLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            viewModel.inspectVoicePack(uri)
         }
     }
 
@@ -195,12 +214,23 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
                     isOverlayRunning = isOverlayRunning,
                     rootHalGuard = rootHalGuard,
                     normalizeVolume = normalizeVolume,
+                    totalCardCount = allCards.size,
+                    isPackBusy = isPackBusy,
+                    pendingVoicePack = pendingVoicePack,
                     onBack = { showSettings = false },
                     onCheckRoot = viewModel::checkRootOnLaunch,
                     onRequestOverlayPermission = ::requestOverlayPermission,
                     onToggleOverlay = ::toggleFloatingPanel,
                     onRootHalGuardChange = viewModel::setRootHalGuard,
                     onNormalizeVolumeChange = viewModel::setNormalizeVolume,
+                    onExportVoicePackClick = {
+                        exportPackLauncher.launch("jrs_ff_voice_pack.jrsff")
+                    },
+                    onImportVoicePackClick = {
+                        importPackLauncher.launch(arrayOf("*/*"))
+                    },
+                    onConfirmMergePack = viewModel::confirmMergeVoicePack,
+                    onDismissPendingPack = viewModel::dismissPendingVoicePack,
                     onOpenDeveloperLink = ::openDeveloperWebsite,
                     modifier = Modifier.padding(innerPadding)
                 )
