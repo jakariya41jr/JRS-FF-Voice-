@@ -325,11 +325,11 @@ fun SettingsScreen(
                             tint = VioletPlaying
                         )
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("Voice Pack (.jrsff)", style = MaterialTheme.typography.titleMedium)
+                        Text("Voice Pack (.jrsff / .isfile)", style = MaterialTheme.typography.titleMedium)
                     }
 
                     Text(
-                        text = "Export all $totalCardCount soundboard clip(s) with titles, pin state, and cover images, or import a pack to merge new voices without deleting existing ones.",
+                        text = "Export all $totalCardCount soundboard clip(s) as a .jrsff pack, or import a .isfile / .jrsff / .zip pack to merge new voices without deleting existing ones.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MutedText
                     )

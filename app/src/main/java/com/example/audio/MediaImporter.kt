@@ -217,7 +217,7 @@ class MediaImporter(private val context: Context) {
         }
     }
 
-    private fun readDurationMs(file: File): Long {
+    fun readDurationMs(file: File): Long {
         val retriever = MediaMetadataRetriever()
         return try {
             retriever.setDataSource(file.absolutePath)

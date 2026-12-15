@@ -5,6 +5,7 @@ import android.net.Uri
 import com.example.audio.MediaImporter
 import com.example.audio.SoundEngine
 import com.example.audio.WavSynth
+import com.example.backup.PackInspectResult
 import com.example.backup.ParsedVoicePack
 import com.example.backup.VoicePackManager
 import com.example.data.db.AppDatabase
@@ -23,7 +24,7 @@ class SoundboardRepository(
 ) {
     private val soundDao = db.soundDao()
     private val mediaImporter = MediaImporter(context)
-    private val voicePackManager = VoicePackManager(context)
+    private val voicePackManager = VoicePackManager(context, mediaImporter)
 
     private val soundsDir: File
         get() = File(context.filesDir, "sounds").apply { mkdirs() }
@@ -157,7 +158,7 @@ class SoundboardRepository(
         return voicePackManager.exportPack(targetUri, allCards)
     }
 
-    suspend fun inspectVoicePack(sourceUri: Uri): ParsedVoicePack? {
+    suspend fun inspectVoicePack(sourceUri: Uri): PackInspectResult {
         return voicePackManager.inspectPack(sourceUri)
     }
 

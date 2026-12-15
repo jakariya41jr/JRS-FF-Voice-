@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.JrsVoiceApp
+import com.example.backup.PackInspectResult
 import com.example.backup.ParsedVoicePack
 import com.example.data.db.SoundCardEntity
 import com.example.system.RootAccessState
@@ -229,11 +230,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _isPackBusy.value = true
             try {
-                val parsed = repository.inspectVoicePack(sourceUri)
-                if (parsed == null || parsed.items.isEmpty()) {
-                    _uiMessages.tryEmit("No valid voices found in selected pack file.")
-                } else {
-                    _pendingVoicePack.value = parsed
+                when (val result = repository.inspectVoicePack(sourceUri)) {
+                    is PackInspectResult.Success -> {
+                        if (result.pack.items.isEmpty()) {
+                            _uiMessages.tryEmit("No valid voices found in selected pack file.")
+                        } else {
+                            _pendingVoicePack.value = result.pack
+                        }
+                    }
+                    is PackInspectResult.Error -> {
+                        _uiMessages.tryEmit(result.reason)
+                    }
                 }
             } finally {
                 _isPackBusy.value = false
