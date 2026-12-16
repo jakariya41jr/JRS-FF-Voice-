@@ -176,4 +176,44 @@ class ExampleUnitTest {
         val controls = com.example.system.RootAudioParser.parsePhysicalMicControls(tinymixDump)
         assertEquals(listOf("ADC1 Volume", "TX DEC0 Volume"), controls.map { it.name })
     }
+
+    @Test
+    fun `pcm resampler downmixes stereo and resamples cleanly to 48khz mono`() {
+        // Stereo 22050 Hz -> Mono 44100 Hz: 2 frames of (1000, 3000) and (5000, 7000)
+        val stereo = shortArrayOf(1000, 3000, 5000, 7000)
+        val resampled = com.example.audio.PcmResampler.toMonoAndResample(
+            samples = stereo,
+            sampleCount = stereo.size,
+            srcRate = 22050,
+            srcChannels = 2,
+            dstRate = 44100
+        )
+        assertEquals(4, resampled.size)
+        // Frame 0 average is (1000+3000)/2 = 2000; final frame average is (5000+7000)/2 = 6000
+        assertEquals(2000.toShort(), resampled.first())
+        assertEquals(6000.toShort(), resampled.last())
+
+        // 1:1 mono passthrough keeps exact samples
+        val monoIn = shortArrayOf(-1200, 450, 9999)
+        val passthrough = com.example.audio.PcmResampler.toMonoAndResample(
+            samples = monoIn,
+            sampleCount = monoIn.size,
+            srcRate = 48000,
+            srcChannels = 1,
+            dstRate = 48000
+        )
+        assertEquals(listOf<Short>(-1200, 450, 9999), passthrough.toList())
+    }
+
+    @Test
+    fun `su binary candidate list covers standard magisk kernelsu and apatch paths`() {
+        val paths = com.example.system.RootAudioParser.SU_CANDIDATE_PATHS
+        assertTrue(paths.contains("su"))
+        assertTrue(paths.contains("/system/bin/su"))
+        assertTrue(paths.contains("/system/xbin/su"))
+        assertTrue(paths.contains("/sbin/su"))
+        assertTrue(paths.contains("/data/adb/ksu/bin/su"))
+        assertTrue(paths.contains("/data/adb/ap/bin/su"))
+        assertTrue(paths.contains("/su/bin/su"))
+    }
 }

@@ -86,10 +86,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.audio.AudioRouteState
+import com.example.audio.InjectionMode
+import com.example.audio.InjectionStatus
 import com.example.data.db.SoundCardEntity
 import com.example.system.RootAccessState
-import com.example.system.RootAudioCapabilities
-import com.example.system.VoiceChatRouteMode
 import com.example.ui.components.SoundGridCard
 import com.example.ui.components.pressScale
 import com.example.ui.theme.AmberHighlight
@@ -106,7 +106,7 @@ import kotlin.math.roundToInt
 @Composable
 fun DashboardScreen(
     rootState: RootAccessState,
-    audioCapabilities: RootAudioCapabilities,
+    injectionStatus: InjectionStatus,
     hasOverlayPermission: Boolean,
     isOverlayRunning: Boolean,
     myVoiceEnabled: Boolean,
@@ -125,6 +125,7 @@ fun DashboardScreen(
     onOpenSettings: () -> Unit,
     onRequestOverlayPermission: () -> Unit,
     onToggleOverlay: () -> Unit,
+    onToggleInjection: () -> Unit,
     onMyVoiceChange: (Boolean) -> Unit,
     onStopAll: () -> Unit,
     onVolumeChange: (Float) -> Unit,
@@ -191,13 +192,14 @@ fun DashboardScreen(
 
                     ControlDeckCard(
                         isRootGranted = isRootGranted,
-                        audioCapabilities = audioCapabilities,
+                        injectionStatus = injectionStatus,
                         isOverlayRunning = isOverlayRunning,
                         myVoiceEnabled = myVoiceEnabled,
                         routeState = routeState,
                         playingCardTitle = playingCardTitle,
                         playbackProgress = playbackProgress,
                         onToggleOverlay = onToggleOverlay,
+                        onToggleInjection = onToggleInjection,
                         onMyVoiceChange = onMyVoiceChange,
                         onStopAll = onStopAll
                     )
@@ -530,16 +532,18 @@ private fun OverlayPermissionBanner(
 @Composable
 private fun ControlDeckCard(
     isRootGranted: Boolean,
-    audioCapabilities: RootAudioCapabilities,
+    injectionStatus: InjectionStatus,
     isOverlayRunning: Boolean,
     myVoiceEnabled: Boolean,
     routeState: AudioRouteState,
     playingCardTitle: String?,
     playbackProgress: Float,
     onToggleOverlay: () -> Unit,
+    onToggleInjection: () -> Unit,
     onMyVoiceChange: (Boolean) -> Unit,
     onStopAll: () -> Unit
 ) {
+    val injectionInteraction = remember { MutableInteractionSource() }
     val overlayInteraction = remember { MutableInteractionSource() }
     val stopInteraction = remember { MutableInteractionSource() }
 
@@ -562,6 +566,36 @@ private fun ControlDeckCard(
         targetValue = if (routeState == AudioRouteState.IDLE_MIC_BLOCKED) MutedBorder else targetStatusColor,
         animationSpec = tween(200),
         label = "status_border"
+    )
+
+    val injBadgeColor by animateColorAsState(
+        targetValue = when (injectionStatus.mode) {
+            InjectionMode.ACTIVE_AUDIOPOLICY, InjectionMode.ACTIVE_ALSA_LOOPBACK -> EmeraldActive
+            InjectionMode.STARTING -> AmberHighlight
+            InjectionMode.FAILED -> SoftRedStop
+            InjectionMode.OFF, InjectionMode.SPEAKER_FALLBACK -> MutedText
+        },
+        animationSpec = tween(180),
+        label = "inj_badge_color"
+    )
+    val injBtnBg by animateColorAsState(
+        targetValue = when (injectionStatus.mode) {
+            InjectionMode.ACTIVE_AUDIOPOLICY, InjectionMode.ACTIVE_ALSA_LOOPBACK -> EmeraldActive
+            InjectionMode.STARTING -> AmberHighlight
+            InjectionMode.FAILED -> SoftRedStop.copy(alpha = 0.22f)
+            InjectionMode.OFF, InjectionMode.SPEAKER_FALLBACK -> MutedCard
+        },
+        animationSpec = tween(180),
+        label = "inj_btn_bg"
+    )
+    val injBtnContent by animateColorAsState(
+        targetValue = when (injectionStatus.mode) {
+            InjectionMode.ACTIVE_AUDIOPOLICY, InjectionMode.ACTIVE_ALSA_LOOPBACK, InjectionMode.STARTING -> Color(0xFF051A12)
+            InjectionMode.FAILED -> SoftRedStop
+            InjectionMode.OFF, InjectionMode.SPEAKER_FALLBACK -> MaterialTheme.colorScheme.onSurface
+        },
+        animationSpec = tween(180),
+        label = "inj_btn_content"
     )
 
     val myVoiceBg by animateColorAsState(
@@ -588,21 +622,28 @@ private fun ControlDeckCard(
     val statusText = when (routeState) {
         AudioRouteState.PLAYING_SOUNDBOARD -> {
             val micSuffix = if (myVoiceEnabled) " + My Voice" else " (Mic Off)"
-            when (audioCapabilities.routeMode) {
-                VoiceChatRouteMode.ALSA_LOOPBACK -> "VC Loopback$micSuffix: ${playingCardTitle ?: "Sound"}"
-                VoiceChatRouteMode.HAL_INCALL_MIX -> "HAL Uplink$micSuffix: ${playingCardTitle ?: "Sound"}"
-                VoiceChatRouteMode.LOCAL_COMM_FALLBACK -> "Comm Route$micSuffix: ${playingCardTitle ?: "Sound"}"
-                VoiceChatRouteMode.BLOCKED_NO_ROOT -> "Blocked — Root Required"
+            when (injectionStatus.mode) {
+                InjectionMode.ACTIVE_AUDIOPOLICY -> "Root Injection$micSuffix: ${playingCardTitle ?: "Sound"}"
+                InjectionMode.ACTIVE_ALSA_LOOPBACK -> "ALSA Loopback$micSuffix: ${playingCardTitle ?: "Sound"}"
+                InjectionMode.STARTING -> "Starting Injection: ${playingCardTitle ?: "Sound"}"
+                InjectionMode.OFF, InjectionMode.SPEAKER_FALLBACK, InjectionMode.FAILED ->
+                    "Speaker Mode: ${playingCardTitle ?: "Sound"}"
             }
         }
-        AudioRouteState.MY_VOICE_ON -> "Live Mic ON — Voice Passing to Stream"
-        AudioRouteState.IDLE_MIC_BLOCKED -> "Live Mic Blocked — Default Safe Mode"
-    }
-
-    val routeBadgeColor = when (audioCapabilities.routeMode) {
-        VoiceChatRouteMode.ALSA_LOOPBACK, VoiceChatRouteMode.HAL_INCALL_MIX -> EmeraldActive
-        VoiceChatRouteMode.LOCAL_COMM_FALLBACK -> AmberHighlight
-        VoiceChatRouteMode.BLOCKED_NO_ROOT -> SoftRedStop
+        AudioRouteState.MY_VOICE_ON -> {
+            if (injectionStatus.mode == InjectionMode.ACTIVE_AUDIOPOLICY || injectionStatus.mode == InjectionMode.ACTIVE_ALSA_LOOPBACK) {
+                "Live Mic ON — Mixing into Free Fire VC"
+            } else {
+                "My Voice ON (Enable Injection for VC)"
+            }
+        }
+        AudioRouteState.IDLE_MIC_BLOCKED -> {
+            if (injectionStatus.mode == InjectionMode.ACTIVE_AUDIOPOLICY) {
+                "Root AudioPolicy Ready — Live Mic Isolated"
+            } else {
+                "Idle — Mic Normal / Soundboard Ready"
+            }
+        }
     }
 
     Surface(
@@ -655,12 +696,25 @@ private fun ControlDeckCard(
 
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "Voice Chat Path: ${audioCapabilities.summaryLabel}",
+                        text = injectionStatus.label,
                         style = MaterialTheme.typography.labelSmall,
-                        color = routeBadgeColor,
+                        fontWeight = FontWeight.Bold,
+                        color = injBadgeColor,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.testTag("injection_status_badge")
                     )
+
+                    if (!injectionStatus.diagnosticReason.isNullOrBlank()) {
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = injectionStatus.diagnosticReason,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (injectionStatus.mode == InjectionMode.FAILED) SoftRedStop else MutedText,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
 
                     AnimatedVisibility(
                         visible = routeState == AudioRouteState.PLAYING_SOUNDBOARD,
@@ -681,6 +735,52 @@ private fun ControlDeckCard(
                         }
                     }
                 }
+            }
+
+            // Dedicated Injection: OFF / ON toggle button
+            Button(
+                onClick = onToggleInjection,
+                interactionSource = injectionInteraction,
+                enabled = isRootGranted && injectionStatus.mode != InjectionMode.STARTING,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = injBtnBg,
+                    contentColor = injBtnContent,
+                    disabledContainerColor = MutedCard.copy(alpha = 0.5f),
+                    disabledContentColor = MutedText
+                ),
+                border = BorderStroke(
+                    1.dp,
+                    when (injectionStatus.mode) {
+                        InjectionMode.ACTIVE_AUDIOPOLICY, InjectionMode.ACTIVE_ALSA_LOOPBACK -> EmeraldActive
+                        InjectionMode.STARTING -> AmberHighlight
+                        InjectionMode.FAILED -> SoftRedStop
+                        InjectionMode.OFF, InjectionMode.SPEAKER_FALLBACK -> MutedBorder
+                    }
+                ),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 50.dp)
+                    .pressScale(injectionInteraction)
+                    .testTag("injection_toggle_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.GraphicEq,
+                    contentDescription = "Free Fire Voice Injection",
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = when (injectionStatus.mode) {
+                        InjectionMode.ACTIVE_AUDIOPOLICY, InjectionMode.ACTIVE_ALSA_LOOPBACK -> "Injection: ON"
+                        InjectionMode.STARTING -> "Injection: Starting..."
+                        InjectionMode.FAILED -> "Injection: FAILED (Tap to Reset)"
+                        InjectionMode.OFF, InjectionMode.SPEAKER_FALLBACK -> "Injection: OFF"
+                    },
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
 
             Surface(
@@ -708,8 +808,8 @@ private fun ControlDeckCard(
                             label = "my_voice_subtitle"
                         ) { enabled ->
                             Text(
-                                text = if (enabled) "Live microphone passes to Free Fire voice chat"
-                                else "Blocked — direct microphone voice will not go out",
+                                text = if (enabled) "Live microphone mixed into injected stream"
+                                else "Isolated — only soundboard audio goes to Free Fire VC",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = if (enabled) EmeraldActive else MutedText
                             )

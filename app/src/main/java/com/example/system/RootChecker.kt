@@ -1,5 +1,6 @@
 package com.example.system
 
+import android.content.Context
 import com.example.data.prefs.AppPreferences
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -10,6 +11,7 @@ import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 
 enum class RootAccessState {
     CHECKING,
@@ -19,9 +21,9 @@ enum class RootAccessState {
 
 enum class VoiceChatRouteMode {
     BLOCKED_NO_ROOT,
+    ROOT_AUDIOPOLICY,
     ALSA_LOOPBACK,
-    HAL_INCALL_MIX,
-    LOCAL_COMM_FALLBACK
+    SPEAKER_FALLBACK
 }
 
 data class TinymixControlInfo(
@@ -32,17 +34,28 @@ data class TinymixControlInfo(
 
 data class RootAudioCapabilities(
     val routeMode: VoiceChatRouteMode = VoiceChatRouteMode.BLOCKED_NO_ROOT,
+    val suBinaryPath: String? = null,
+    val appProcessAvailable: Boolean = false,
     val loopbackCardIndex: Int? = null,
     val tinyplayPath: String? = null,
     val tinymixPath: String? = null,
-    val incallMusicPropSupported: Boolean = false,
     val halUplinkControlName: String? = null,
     val physicalMicControls: List<TinymixControlInfo> = emptyList(),
     val summaryLabel: String = "Root Required",
-    val diagnosticDetail: String = "Grant root access to probe ALSA loopback & HAL uplink routing."
+    val diagnosticDetail: String = "Grant root access to enable Root AudioPolicy injection."
 )
 
 object RootAudioParser {
+    val SU_CANDIDATE_PATHS = listOf(
+        "su",
+        "/system/bin/su",
+        "/system/xbin/su",
+        "/sbin/su",
+        "/data/adb/ksu/bin/su",
+        "/data/adb/ap/bin/su",
+        "/su/bin/su"
+    )
+
     private val cardLineRegex = Regex("^\\s*(\\d+)\\s+\\[([^\\]]+)]:\\s*(.*)$")
 
     fun parseLoopbackCardIndex(procAsoundCards: String): Int? {
@@ -116,7 +129,10 @@ object RootAudioParser {
     }
 }
 
-class RootChecker(private val prefs: AppPreferences? = null) {
+class RootChecker(
+    private val prefs: AppPreferences? = null,
+    private val context: Context? = null
+) {
     private val _rootState = MutableStateFlow(RootAccessState.CHECKING)
     val rootState: StateFlow<RootAccessState> = _rootState.asStateFlow()
 
@@ -124,6 +140,10 @@ class RootChecker(private val prefs: AppPreferences? = null) {
     val audioCapabilities: StateFlow<RootAudioCapabilities> = _audioCapabilities.asStateFlow()
 
     private val savedMicValues = ConcurrentHashMap<String, String>()
+
+    @Volatile
+    var resolvedSuPath: String? = null
+        private set
 
     val isRootGranted: Boolean
         get() = _rootState.value == RootAccessState.GRANTED
@@ -133,8 +153,9 @@ class RootChecker(private val prefs: AppPreferences? = null) {
 
     suspend fun checkRootAccess(): RootAccessState = withContext(Dispatchers.IO) {
         _rootState.value = RootAccessState.CHECKING
-        val result = executeSuCommand("id")
-        val granted = result.first == 0 && result.second.contains("uid=0")
+        val suBinary = resolveSuBinary()
+        resolvedSuPath = suBinary
+        val granted = suBinary != null
         val state = if (granted) RootAccessState.GRANTED else RootAccessState.DENIED
         _rootState.value = state
         if (granted) {
@@ -143,10 +164,36 @@ class RootChecker(private val prefs: AppPreferences? = null) {
             _audioCapabilities.value = RootAudioCapabilities(
                 routeMode = VoiceChatRouteMode.BLOCKED_NO_ROOT,
                 summaryLabel = "Root Required",
-                diagnosticDetail = "Superuser (su) permission denied or unavailable."
+                diagnosticDetail = "Superuser (su) permission denied or unavailable across Magisk/KernelSU/APatch."
             )
         }
         state
+    }
+
+    private fun resolveSuBinary(): String? {
+        for (candidate in RootAudioParser.SU_CANDIDATE_PATHS) {
+            if (candidate != "su" && !File(candidate).exists()) {
+                continue
+            }
+            val res = executeWithBinary(candidate, "id")
+            if (res.first == 0 && res.second.contains("uid=0")) {
+                return candidate
+            }
+        }
+        return null
+    }
+
+    fun getAppApkPath(): String {
+        val dir = context?.applicationInfo?.sourceDir
+        if (!dir.isNullOrBlank() && File(dir).exists()) {
+            return dir
+        }
+        val pkg = context?.packageName ?: "com.jrs.ffvoice"
+        val pmOut = executeSuCommand("pm path $pkg 2>/dev/null").second
+        return pmOut.lineSequence()
+            .map { it.trim().removePrefix("package:") }
+            .firstOrNull { it.endsWith(".apk") }
+            .orEmpty()
     }
 
     suspend fun probeAudioRoutingCapabilities(): RootAudioCapabilities = withContext(Dispatchers.IO) {
@@ -163,7 +210,12 @@ class RootChecker(private val prefs: AppPreferences? = null) {
     }
 
     private fun probeAudioRoutingCapabilitiesInternal(): RootAudioCapabilities {
-        executeSuCommand("appops set com.jrs.ffvoice MODIFY_AUDIO_SETTINGS allow 2>/dev/null; true")
+        val suBin = resolvedSuPath ?: resolveSuBinary().also { resolvedSuPath = it } ?: "su"
+        val pkg = context?.packageName ?: "com.jrs.ffvoice"
+        executeSuCommand("appops set $pkg MODIFY_AUDIO_SETTINGS allow 2>/dev/null; true")
+
+        val appProcessCheck = executeSuCommand("test -x /system/bin/app_process || test -x /system/bin/app_process64 || command -v app_process")
+        val appProcessAvailable = appProcessCheck.first == 0 && getAppApkPath().isNotBlank()
 
         var cardsOutput = executeSuCommand("cat /proc/asound/cards 2>/dev/null").second
         var loopbackIdx = RootAudioParser.parseLoopbackCardIndex(cardsOutput)
@@ -176,15 +228,8 @@ class RootChecker(private val prefs: AppPreferences? = null) {
         val tinyplayPath = findBinaryPath("tinyplay")
         val tinymixPath = findBinaryPath("tinymix")
 
-        val propsOut = executeSuCommand(
-            "getprop vendor.audio.feature.incall_music.enable; " +
-                "getprop ro.vendor.audio.incall_music; " +
-                "getprop persist.vendor.audio.incall_music"
-        ).second.lowercase()
-        val incallProp = propsOut.contains("true") || propsOut.contains("1")
-
         val mixOut = if (tinymixPath != null) {
-            executeSuCommand("$tinymixPath 2>/dev/null | head -n 220").second
+            executeSuCommand("\"$tinymixPath\" 2>/dev/null | head -n 220").second
         } else {
             ""
         }
@@ -206,40 +251,36 @@ class RootChecker(private val prefs: AppPreferences? = null) {
         }
 
         val mode = when {
+            appProcessAvailable -> VoiceChatRouteMode.ROOT_AUDIOPOLICY
             loopbackIdx != null && tinyplayPath != null -> VoiceChatRouteMode.ALSA_LOOPBACK
-            incallProp || halUplinkControl != null -> VoiceChatRouteMode.HAL_INCALL_MIX
-            else -> VoiceChatRouteMode.LOCAL_COMM_FALLBACK
+            else -> VoiceChatRouteMode.SPEAKER_FALLBACK
         }
 
         val summary = when (mode) {
+            VoiceChatRouteMode.ROOT_AUDIOPOLICY -> "Root AudioPolicy (su + app_process)"
             VoiceChatRouteMode.ALSA_LOOPBACK -> "ALSA Loopback Ready (Card $loopbackIdx)"
-            VoiceChatRouteMode.HAL_INCALL_MIX -> "HAL Uplink Mix Active"
-            VoiceChatRouteMode.LOCAL_COMM_FALLBACK -> "Comm Mode Routing (Root Active)"
+            VoiceChatRouteMode.SPEAKER_FALLBACK -> "Speaker Mode Fallback"
             VoiceChatRouteMode.BLOCKED_NO_ROOT -> "Root Required"
         }
 
         val detail = buildString {
-            append("Loopback Card: ").append(loopbackIdx?.let { "Card $it" } ?: "Not detected")
+            append("su: ").append(suBin)
+            append(" • app_process: ").append(if (appProcessAvailable) "Ready" else "Unavailable")
+            append("\nLoopback Card: ").append(loopbackIdx?.let { "Card $it" } ?: "Not detected")
             append(" • tinyplay: ").append(tinyplayPath ?: "Missing")
             append(" • tinymix: ").append(tinymixPath ?: "Missing")
-            append("\nHW Mic Mute Controls: ").append(
-                if (micControls.isNotEmpty()) "${micControls.size} detected" else "None (using AudioFlinger + HAL props)"
-            )
-            append(" • HAL Uplink: ").append(
-                when {
-                    halUplinkControl != null -> halUplinkControl
-                    incallProp -> "incall_music=true"
-                    else -> "incall_music parameter fallback"
-                }
+            append("\nHW Mic Controls: ").append(
+                if (micControls.isNotEmpty()) "${micControls.size} detected" else "Managed via AudioPolicy"
             )
         }
 
         val caps = RootAudioCapabilities(
             routeMode = mode,
+            suBinaryPath = suBin,
+            appProcessAvailable = appProcessAvailable,
             loopbackCardIndex = loopbackIdx,
             tinyplayPath = tinyplayPath,
             tinymixPath = tinymixPath,
-            incallMusicPropSupported = incallProp,
             halUplinkControlName = halUplinkControl,
             physicalMicControls = micControls,
             summaryLabel = summary,
@@ -262,11 +303,12 @@ class RootChecker(private val prefs: AppPreferences? = null) {
 
     fun startLoopbackPlayback(wavFile: File, caps: RootAudioCapabilities): Process? {
         if (!isRootGranted) return null
+        val suBin = resolvedSuPath ?: "su"
         val cardIdx = caps.loopbackCardIndex ?: return null
         val tinyplay = caps.tinyplayPath ?: return null
         val safePath = wavFile.absolutePath.replace("'", "")
         return try {
-            ProcessBuilder("su", "-c", "\"$tinyplay\" \"$safePath\" -D $cardIdx -d 0")
+            ProcessBuilder(suBin, "-c", "\"$tinyplay\" \"$safePath\" -D $cardIdx -d 0")
                 .redirectErrorStream(true)
                 .start()
         } catch (_: Throwable) {
@@ -295,8 +337,7 @@ class RootChecker(private val prefs: AppPreferences? = null) {
         caps.physicalMicControls.forEach { ctrl ->
             val safeName = ctrl.name.replace("\"", "")
             if (mutePhysicalMic) {
-                val offVal = if (ctrl.type == "BOOL") "0" else "0"
-                sb.append("\"$tinymix\" \"$safeName\" $offVal 2>/dev/null; ")
+                sb.append("\"$tinymix\" \"$safeName\" 0 2>/dev/null; ")
             } else {
                 val restoreVal = savedMicValues[ctrl.name]
                     ?: if (ctrl.type == "BOOL") "1" else "84"
@@ -309,20 +350,16 @@ class RootChecker(private val prefs: AppPreferences? = null) {
 
     suspend fun applyMicBlockState(blockMic: Boolean) = withContext(Dispatchers.IO) {
         if (!isRootGranted || prefs?.rootHalGuard?.value == false) return@withContext
-        val muteProp = if (blockMic) "1" else "0"
         val micMixerCmd = buildPhysicalMicMixerCommands(mutePhysicalMic = blockMic)
-        executeSuCommand(
-            micMixerCmd +
-                "setprop persist.vendor.audio.mic_block $muteProp 2>/dev/null; " +
-                "setprop vendor.audio.mic.mute $muteProp 2>/dev/null; true"
-        )
+        if (micMixerCmd.isNotBlank()) {
+            executeSuCommand("$micMixerCmd true")
+        }
     }
 
-    suspend fun applySoundboardInjectionState(injecting: Boolean, keepLiveMicOn: Boolean) =
+    suspend fun applyAlsaUplinkState(injecting: Boolean, keepLiveMicOn: Boolean) =
         withContext(Dispatchers.IO) {
             if (!isRootGranted || prefs?.rootHalGuard?.value == false) return@withContext
             val injectFlag = if (injecting) "1" else "0"
-            val micFlag = if (keepLiveMicOn) "0" else "1"
             val caps = _audioCapabilities.value
             val uplinkCmd = if (caps.tinymixPath != null && caps.halUplinkControlName != null) {
                 val safeCtrl = caps.halUplinkControlName.replace("\"", "")
@@ -331,15 +368,13 @@ class RootChecker(private val prefs: AppPreferences? = null) {
                 ""
             }
             val micMixerCmd = buildPhysicalMicMixerCommands(mutePhysicalMic = !keepLiveMicOn)
-            executeSuCommand(
-                uplinkCmd +
-                    micMixerCmd +
-                    "setprop vendor.audio.voice_inject $injectFlag 2>/dev/null; " +
-                    "setprop vendor.audio.mic.mute $micFlag 2>/dev/null; true"
-            )
+            val combined = (uplinkCmd + micMixerCmd).trim()
+            if (combined.isNotBlank()) {
+                executeSuCommand("$combined true")
+            }
         }
 
-    suspend fun resetAudioRoutingCleanly() = withContext(Dispatchers.IO) {
+    suspend fun restoreHardwareMicCleanly() = withContext(Dispatchers.IO) {
         if (!isRootGranted) return@withContext
         val caps = _audioCapabilities.value
         val uplinkReset = if (caps.tinymixPath != null && caps.halUplinkControlName != null) {
@@ -348,22 +383,29 @@ class RootChecker(private val prefs: AppPreferences? = null) {
         } else {
             ""
         }
-        val micMuteCmd = buildPhysicalMicMixerCommands(mutePhysicalMic = true)
-        executeSuCommand(
-            uplinkReset +
-                micMuteCmd +
-                "setprop vendor.audio.voice_inject 0 2>/dev/null; " +
-                "setprop vendor.audio.mic.mute 1 2>/dev/null; true"
-        )
+        val micRestoreCmd = buildPhysicalMicMixerCommands(mutePhysicalMic = false)
+        val combined = (uplinkReset + micRestoreCmd).trim()
+        if (combined.isNotBlank()) {
+            executeSuCommand("$combined true")
+        }
     }
 
-    private fun executeSuCommand(command: String): Pair<Int, String> {
+    fun executeSuCommand(command: String): Pair<Int, String> {
+        val binary = resolvedSuPath ?: "su"
+        return executeWithBinary(binary, command)
+    }
+
+    private fun executeWithBinary(suBinary: String, command: String): Pair<Int, String> {
         return try {
-            val process = ProcessBuilder("su", "-c", command)
+            val process = ProcessBuilder(suBinary, "-c", command)
                 .redirectErrorStream(true)
                 .start()
             val output = BufferedReader(InputStreamReader(process.inputStream)).use { it.readText() }
-            val exitCode = process.waitFor()
+            val completed = process.waitFor(4500L, TimeUnit.MILLISECONDS)
+            val exitCode = if (completed) process.exitValue() else {
+                process.destroyForcibly()
+                -1
+            }
             Pair(exitCode, output.take(4096))
         } catch (t: Throwable) {
             Pair(-1, t.message ?: "su failed")

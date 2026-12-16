@@ -1,0 +1,308 @@
+package com.example.audio
+
+import java.io.BufferedOutputStream
+import java.io.BufferedReader
+import java.io.DataOutputStream
+import java.io.InputStreamReader
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.roundToInt
+
+/**
+ * Pure-Kotlin PCM downmixer (stereo/multi-channel -> mono) and linear resampler
+ * so clips at any sample rate/channel count feed cleanly into the root AudioPolicy
+ * virtual microphone rate without pitch or speed distortion.
+ */
+object PcmResampler {
+    fun toMonoAndResample(
+        samples: ShortArray,
+        sampleCount: Int,
+        srcRate: Int,
+        srcChannels: Int,
+        dstRate: Int
+    ): ShortArray {
+        if (sampleCount <= 0 || srcRate <= 0 || dstRate <= 0) return ShortArray(0)
+        val channels = srcChannels.coerceAtLeast(1)
+        val monoCount = sampleCount / channels
+        if (monoCount <= 0) return ShortArray(0)
+
+        if (channels == 1 && srcRate == dstRate) {
+            return samples.copyOf(monoCount)
+        }
+
+        val mono = if (channels == 1) {
+            samples
+        } else {
+            ShortArray(monoCount).also { out ->
+                var idx = 0
+                for (i in 0 until monoCount) {
+                    var sum = 0
+                    for (c in 0 until channels) {
+                        sum += samples[idx++].toInt()
+                    }
+                    out[i] = (sum / channels).coerceIn(-32768, 32767).toShort()
+                }
+            }
+        }
+
+        if (srcRate == dstRate) {
+            return if (mono.size == monoCount) mono.copyOf(monoCount) else mono
+        }
+
+        val outCount = ((monoCount.toDouble() * dstRate.toDouble()) / srcRate.toDouble())
+            .roundToInt()
+            .coerceAtLeast(1)
+        val out = ShortArray(outCount)
+        val ratio = srcRate.toDouble() / dstRate.toDouble()
+        for (i in 0 until outCount) {
+            val srcPos = i * ratio
+            val idx0 = srcPos.toInt().coerceIn(0, monoCount - 1)
+            val idx1 = (idx0 + 1).coerceAtMost(monoCount - 1)
+            val frac = (srcPos - idx0).toFloat()
+            val s0 = mono[idx0].toFloat()
+            val s1 = mono[idx1].toFloat()
+            out[i] = (s0 + (s1 - s0) * frac).roundToInt().coerceIn(-32768, 32767).toShort()
+        }
+        return out
+    }
+}
+
+sealed class InjectorStartResult {
+    data class Ready(val sampleRate: Int, val excludeUidApplied: Boolean) : InjectorStartResult()
+    data class Failed(val reason: String) : InjectorStartResult()
+}
+
+class RootAudioInjectorClient {
+    private val writeLock = Any()
+    private val running = AtomicBoolean(false)
+
+    @Volatile
+    private var process: Process? = null
+
+    @Volatile
+    private var outputStream: DataOutputStream? = null
+
+    @Volatile
+    private var readerThread: Thread? = null
+
+    @Volatile
+    var activeSampleRate: Int = 48000
+        private set
+
+    @Volatile
+    var excludeUidApplied: Boolean = false
+        private set
+
+    val isRunning: Boolean
+        get() = running.get() && process != null
+
+    fun start(
+        suBinary: String,
+        apkPath: String,
+        preferredSampleRate: Int = 48000,
+        timeoutMs: Long = 3800L
+    ): InjectorStartResult {
+        stop()
+
+        if (apkPath.isBlank()) {
+            return InjectorStartResult.Failed("App APK path unavailable for root app_process")
+        }
+
+        val safeApk = apkPath.replace("'", "")
+        val shellCmd =
+            "export CLASSPATH='$safeApk'; exec app_process /system/bin com.example.audio.RootAudioPolicyProcess $preferredSampleRate"
+
+        val spawned: Process
+        try {
+            spawned = ProcessBuilder(suBinary, "-c", shellCmd)
+                .redirectErrorStream(true)
+                .start()
+        } catch (t: Throwable) {
+            return InjectorStartResult.Failed("Failed to launch su/app_process: ${t.message}")
+        }
+
+        val readyLatch = CountDownLatch(1)
+        var startResult: InjectorStartResult? = null
+        val collectedLogs = ArrayList<String>(8)
+
+        val reader = Thread {
+            try {
+                BufferedReader(InputStreamReader(spawned.inputStream)).use { br ->
+                    while (true) {
+                        val line = br.readLine() ?: break
+                        val trimmed = line.trim()
+                        if (trimmed.isEmpty()) continue
+                        if (trimmed.startsWith("READY:AUDIOPOLICY:")) {
+                            val parts = trimmed.split(':')
+                            val rate = parts.getOrNull(2)?.toIntOrNull() ?: preferredSampleRate
+                            val excl = parts.getOrNull(3)?.toBooleanStrictOrNull() ?: false
+                            activeSampleRate = rate
+                            excludeUidApplied = excl
+                            startResult = InjectorStartResult.Ready(rate, excl)
+                            readyLatch.countDown()
+                        } else if (trimmed.startsWith("FAILED:")) {
+                            val reason = trimmed.removePrefix("FAILED:").trim().ifEmpty { "Unknown AudioPolicy failure" }
+                            startResult = InjectorStartResult.Failed(reason)
+                            readyLatch.countDown()
+                        } else if (trimmed == "STOPPED") {
+                            running.set(false)
+                        } else if (collectedLogs.size < 8) {
+                            collectedLogs.add(trimmed)
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+            } finally {
+                running.set(false)
+                if (startResult == null) {
+                    val detail = if (collectedLogs.isNotEmpty()) {
+                        collectedLogs.joinToString(" | ").take(180)
+                    } else {
+                        "Root AudioPolicy process exited before READY"
+                    }
+                    startResult = InjectorStartResult.Failed(detail)
+                    readyLatch.countDown()
+                }
+            }
+        }.apply {
+            name = "JrsRootStdoutReader"
+            isDaemon = true
+            start()
+        }
+
+        val signaled = try {
+            readyLatch.await(timeoutMs, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            false
+        }
+
+        val finalResult = if (!signaled) {
+            InjectorStartResult.Failed("Timed out waiting for Root AudioPolicy registration")
+        } else {
+            startResult ?: InjectorStartResult.Failed("Root AudioPolicy failed to initialize")
+        }
+
+        if (finalResult is InjectorStartResult.Ready) {
+            synchronized(writeLock) {
+                process = spawned
+                outputStream = DataOutputStream(BufferedOutputStream(spawned.outputStream, 16384))
+                readerThread = reader
+                running.set(true)
+            }
+        } else {
+            runCatching { spawned.destroyForcibly() }
+            running.set(false)
+        }
+        return finalResult
+    }
+
+    fun updateMyVoice(myVoiceEnabled: Boolean) {
+        if (!isRunning) return
+        sendControlPacket(RootAudioPolicyProcess.CMD_CONFIG, myVoiceEnabled)
+    }
+
+    fun stopClip(myVoiceEnabled: Boolean) {
+        if (!isRunning) return
+        sendControlPacket(RootAudioPolicyProcess.CMD_STOP_CLIP, myVoiceEnabled)
+    }
+
+    fun sendPcm(
+        samples: ShortArray,
+        sampleCount: Int,
+        srcSampleRate: Int,
+        srcChannels: Int,
+        myVoiceEnabled: Boolean,
+        volumeGain: Float
+    ) {
+        if (!isRunning || sampleCount <= 0) return
+        val resampled = PcmResampler.toMonoAndResample(
+            samples = samples,
+            sampleCount = sampleCount,
+            srcRate = srcSampleRate,
+            srcChannels = srcChannels,
+            dstRate = activeSampleRate
+        )
+        if (resampled.isEmpty()) return
+
+        val clampedGain = volumeGain.coerceIn(0f, 1.5f)
+        val total = resampled.size
+        val maxChunkShorts = 16384
+
+        synchronized(writeLock) {
+            val out = outputStream ?: return
+            if (!running.get()) return
+            try {
+                var offset = 0
+                val voiceByte = if (myVoiceEnabled) 1 else 0
+                while (offset < total) {
+                    val chunkCount = minOf(maxChunkShorts, total - offset)
+                    val byteLen = chunkCount * 2
+                    val bb = ByteBuffer.allocate(byteLen).order(ByteOrder.LITTLE_ENDIAN)
+                    for (i in 0 until chunkCount) {
+                        val s = (resampled[offset + i].toFloat() * clampedGain)
+                            .roundToInt()
+                            .coerceIn(-32768, 32767)
+                            .toShort()
+                        bb.putShort(s)
+                    }
+                    out.writeByte(RootAudioPolicyProcess.CMD_PCM.toInt())
+                    out.writeByte(voiceByte)
+                    out.writeInt(byteLen)
+                    out.write(bb.array())
+                    offset += chunkCount
+                }
+                out.flush()
+            } catch (_: Throwable) {
+                running.set(false)
+            }
+        }
+    }
+
+    private fun sendControlPacket(cmd: Byte, myVoiceEnabled: Boolean) {
+        synchronized(writeLock) {
+            val out = outputStream ?: return
+            if (!running.get()) return
+            try {
+                out.writeByte(cmd.toInt())
+                out.writeByte(if (myVoiceEnabled) 1 else 0)
+                out.writeInt(0)
+                out.flush()
+            } catch (_: Throwable) {
+                running.set(false)
+            }
+        }
+    }
+
+    fun stop() {
+        val procToClose: Process?
+        val outToClose: DataOutputStream?
+        synchronized(writeLock) {
+            running.set(false)
+            procToClose = process
+            outToClose = outputStream
+            process = null
+            outputStream = null
+            readerThread = null
+        }
+
+        if (outToClose != null) {
+            runCatching {
+                outToClose.writeByte(RootAudioPolicyProcess.CMD_SHUTDOWN.toInt())
+                outToClose.writeByte(0)
+                outToClose.writeInt(0)
+                outToClose.flush()
+            }
+            runCatching { outToClose.close() }
+        }
+
+        if (procToClose != null) {
+            val exited = runCatching { procToClose.waitFor(450L, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+            if (!exited) {
+                runCatching { procToClose.destroyForcibly() }
+            }
+        }
+    }
+}

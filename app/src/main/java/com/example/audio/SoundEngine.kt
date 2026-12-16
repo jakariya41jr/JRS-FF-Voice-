@@ -13,7 +13,6 @@ import com.example.data.db.SoundCardEntity
 import com.example.data.prefs.AppPreferences
 import com.example.system.RootAudioCapabilities
 import com.example.system.RootChecker
-import com.example.system.VoiceChatRouteMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -28,12 +27,34 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
 
 enum class AudioRouteState {
     IDLE_MIC_BLOCKED,
     MY_VOICE_ON,
     PLAYING_SOUNDBOARD
+}
+
+enum class InjectionMode {
+    OFF,
+    STARTING,
+    ACTIVE_AUDIOPOLICY,
+    ACTIVE_ALSA_LOOPBACK,
+    SPEAKER_FALLBACK,
+    FAILED
+}
+
+data class InjectionStatus(
+    val mode: InjectionMode = InjectionMode.OFF,
+    val label: String = "Injection OFF (Speaker Mode)",
+    val diagnosticReason: String? = null
+) {
+    val isToggleOn: Boolean
+        get() = mode == InjectionMode.STARTING ||
+            mode == InjectionMode.ACTIVE_AUDIOPOLICY ||
+            mode == InjectionMode.ACTIVE_ALSA_LOOPBACK ||
+            mode == InjectionMode.SPEAKER_FALLBACK
 }
 
 class SoundEngine(
@@ -43,6 +64,10 @@ class SoundEngine(
 ) {
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val injectorClient = RootAudioInjectorClient()
+
+    private val playbackGeneration = AtomicLong(0L)
+    private val injectionGeneration = AtomicLong(0L)
 
     @Volatile
     private var activeTrack: AudioTrack? = null
@@ -63,6 +88,9 @@ class SoundEngine(
     private var cancelFlag = AtomicBoolean(false)
 
     val audioCapabilities: StateFlow<RootAudioCapabilities> = rootChecker.audioCapabilities
+
+    private val _injectionStatus = MutableStateFlow(InjectionStatus())
+    val injectionStatus: StateFlow<InjectionStatus> = _injectionStatus.asStateFlow()
 
     private val _myVoiceEnabled = MutableStateFlow(false)
     val myVoiceEnabled: StateFlow<Boolean> = _myVoiceEnabled.asStateFlow()
@@ -86,19 +114,14 @@ class SoundEngine(
         enforceDefaultMicBlock()
     }
 
+    /**
+     * Resets My Voice to OFF without forcing MODE_IN_COMMUNICATION when idle,
+     * so normal device audio and phone calls remain unaffected.
+     */
     fun enforceDefaultMicBlock() {
         _myVoiceEnabled.value = false
-        try {
-            audioManager.isMicrophoneMute = true
-            if (rootChecker.isRootGranted) {
-                audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
-            }
-        } catch (_: Throwable) {
-        }
+        injectorClient.updateMyVoice(false)
         updateRouteState()
-        engineScope.launch {
-            rootChecker.applyMicBlockState(blockMic = true)
-        }
     }
 
     fun setOverlayRunning(running: Boolean) {
@@ -106,8 +129,117 @@ class SoundEngine(
     }
 
     /**
-     * Independent soundboard volume slider: applies perceptual cubic curve without
-     * altering My Voice mic pass-through state or audio mode.
+     * Toggles Root Dynamic AudioPolicy Injection ON or OFF independently of My Voice,
+     * Volume, and currently playing clips.
+     */
+    fun setInjectionEnabled(enabled: Boolean): Boolean {
+        if (!enabled) {
+            injectionGeneration.incrementAndGet()
+            _injectionStatus.value = InjectionStatus(
+                mode = InjectionMode.OFF,
+                label = "Injection OFF (Speaker Mode)",
+                diagnosticReason = null
+            )
+            updateRouteState()
+            engineScope.launch(Dispatchers.IO) {
+                injectorClient.stop()
+                stopLoopbackProcessOnly()
+                rootChecker.restoreHardwareMicCleanly()
+                restoreNormalAudioState()
+            }
+            return true
+        }
+
+        if (!rootChecker.isRootGranted) {
+            _injectionStatus.value = InjectionStatus(
+                mode = InjectionMode.FAILED,
+                label = "Injection Failed / Unsupported",
+                diagnosticReason = "Root access (su) is not granted."
+            )
+            updateRouteState()
+            return false
+        }
+
+        val injGen = injectionGeneration.incrementAndGet()
+        _injectionStatus.value = InjectionStatus(
+            mode = InjectionMode.STARTING,
+            label = "Starting Root AudioPolicy...",
+            diagnosticReason = null
+        )
+        updateRouteState()
+
+        engineScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                val suBinary = rootChecker.resolvedSuPath ?: "su"
+                val apkPath = rootChecker.getAppApkPath()
+                injectorClient.start(
+                    suBinary = suBinary,
+                    apkPath = apkPath,
+                    preferredSampleRate = 48000
+                )
+            }
+
+            if (injectionGeneration.get() != injGen) {
+                if (result is InjectorStartResult.Ready) {
+                    withContext(Dispatchers.IO) { injectorClient.stop() }
+                }
+                return@launch
+            }
+
+            when (result) {
+                is InjectorStartResult.Ready -> {
+                    injectorClient.updateMyVoice(_myVoiceEnabled.value)
+                    try {
+                        audioManager.isMicrophoneMute = false
+                    } catch (_: Throwable) {
+                    }
+                    val detail = if (result.excludeUidApplied) {
+                        "Dynamic AudioPolicy (${result.sampleRate} Hz, UID isolated)"
+                    } else {
+                        "Dynamic AudioPolicy (${result.sampleRate} Hz)"
+                    }
+                    _injectionStatus.value = InjectionStatus(
+                        mode = InjectionMode.ACTIVE_AUDIOPOLICY,
+                        label = "Injection ON (Root AudioPolicy)",
+                        diagnosticReason = detail
+                    )
+                }
+                is InjectorStartResult.Failed -> {
+                    val caps = rootChecker.audioCapabilities.value
+                    if (caps.loopbackCardIndex != null && caps.tinyplayPath != null) {
+                        rootChecker.applyAlsaUplinkState(
+                            injecting = _playingCardId.value != null,
+                            keepLiveMicOn = _myVoiceEnabled.value
+                        )
+                        _injectionStatus.value = InjectionStatus(
+                            mode = InjectionMode.ACTIVE_ALSA_LOOPBACK,
+                            label = "Injection ON (ALSA Loopback)",
+                            diagnosticReason = "AudioPolicy failed (${result.reason}); using ALSA Card ${caps.loopbackCardIndex}"
+                        )
+                    } else {
+                        restoreNormalAudioState()
+                        _injectionStatus.value = InjectionStatus(
+                            mode = InjectionMode.FAILED,
+                            label = "Injection Failed / Unsupported",
+                            diagnosticReason = result.reason
+                        )
+                    }
+                }
+            }
+            updateRouteState()
+        }
+        return true
+    }
+
+    fun toggleInjection(): Boolean {
+        val currentMode = _injectionStatus.value.mode
+        val shouldEnable = currentMode == InjectionMode.OFF || currentMode == InjectionMode.FAILED
+        return setInjectionEnabled(shouldEnable)
+    }
+
+    /**
+     * Independent soundboard volume slider: applies perceptual quadratic curve without
+     * altering My Voice or Injection state.
      */
     fun updateVolume(volume: Float) {
         prefs.setVolume(volume)
@@ -127,8 +259,8 @@ class SoundEngine(
     }
 
     /**
-     * Toggles direct live microphone pass-through ONLY. Keeps soundboard volume steady,
-     * avoids speakerphone feedback loops, and NEVER cuts off or mutes active soundboard routing.
+     * Toggles direct live microphone pass-through ONLY. Keeps soundboard volume steady
+     * and never cuts off or mutes active soundboard playback or Injection state.
      */
     fun setMyVoiceEnabled(enabled: Boolean): Boolean {
         if (!rootChecker.isRootGranted) {
@@ -136,28 +268,17 @@ class SoundEngine(
             return false
         }
         _myVoiceEnabled.value = enabled
-        val isSoundboardPlaying = _playingCardId.value != null
-        try {
-            audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
-            if (enabled && audioManager.isSpeakerphoneOn) {
-                audioManager.isSpeakerphoneOn = false
-            }
-            // Keep AudioFlinger capture open while a soundboard clip is actively routing;
-            // hardware physical mic is muted independently via root tinymix/HAL guard.
-            audioManager.isMicrophoneMute = if (isSoundboardPlaying) false else !enabled
-        } catch (_: Throwable) {
-        }
-        updateRouteState()
-        engineScope.launch {
-            if (isSoundboardPlaying) {
-                rootChecker.applySoundboardInjectionState(
-                    injecting = true,
+        injectorClient.updateMyVoice(enabled)
+        if (_injectionStatus.value.mode == InjectionMode.ACTIVE_ALSA_LOOPBACK) {
+            val isSoundboardPlaying = _playingCardId.value != null
+            engineScope.launch {
+                rootChecker.applyAlsaUplinkState(
+                    injecting = isSoundboardPlaying,
                     keepLiveMicOn = enabled
                 )
-            } else {
-                rootChecker.applyMicBlockState(blockMic = !enabled)
             }
         }
+        updateRouteState()
         return true
     }
 
@@ -173,12 +294,16 @@ class SoundEngine(
             stopPlaybackOnly()
             return true
         }
-        stopPlaybackOnly()
 
         val file = File(card.filePath)
         if (!file.exists() || file.length() == 0L) {
             return false
         }
+
+        val gen = playbackGeneration.incrementAndGet()
+        cancelFlag.set(true)
+        playbackJob?.cancel()
+        stopPlaybackResources()
 
         val currentCancel = AtomicBoolean(false)
         cancelFlag = currentCancel
@@ -189,38 +314,33 @@ class SoundEngine(
         updateRouteState()
 
         try {
-            audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
-            // Leave AudioFlinger capture unmuted during active soundboard routing so
-            // Free Fire receives the soundboard stream even when My Voice is OFF
-            // (physical mic is muted independently at root HAL/tinymix level).
             audioManager.isMicrophoneMute = false
-            // Avoid forcing speakerphone on while routing communication voice chat
-            if (_myVoiceEnabled.value && audioManager.isSpeakerphoneOn) {
-                audioManager.isSpeakerphoneOn = false
-            }
-            audioManager.setParameters("incall_music_enabled=true")
         } catch (_: Throwable) {
         }
 
         playbackJob = engineScope.launch {
-            rootChecker.applySoundboardInjectionState(
-                injecting = true,
-                keepLiveMicOn = _myVoiceEnabled.value
-            )
-
+            val injMode = _injectionStatus.value.mode
             val caps = rootChecker.audioCapabilities.value
-            val streamed = withContext(Dispatchers.IO) {
-                playViaPcmAndVoiceRoute(card, file, caps, currentCancel)
+            if (injMode == InjectionMode.ACTIVE_ALSA_LOOPBACK) {
+                rootChecker.applyAlsaUplinkState(
+                    injecting = true,
+                    keepLiveMicOn = _myVoiceEnabled.value
+                )
             }
 
-            if (!currentCancel.get() && !streamed) {
-                // Fallback to MediaPlayer on USAGE_VOICE_COMMUNICATION if MediaCodec cannot decode format
-                val mpStarted = startMediaPlayerFallback(card, file)
-                if (!mpStarted) {
-                    finishPlaybackCleanup()
+            val streamed = withContext(Dispatchers.IO) {
+                playViaPcmAndVoiceRoute(card, file, caps, gen, currentCancel)
+            }
+
+            if (playbackGeneration.get() == gen && !currentCancel.get()) {
+                if (!streamed) {
+                    val mpStarted = startMediaPlayerFallback(card, file, gen)
+                    if (!mpStarted) {
+                        finishPlaybackCleanup(gen)
+                    }
+                } else {
+                    finishPlaybackCleanup(gen)
                 }
-            } else if (!currentCancel.get() && streamed) {
-                finishPlaybackCleanup()
             }
         }
         return true
@@ -230,28 +350,43 @@ class SoundEngine(
         card: SoundCardEntity,
         file: File,
         caps: RootAudioCapabilities,
+        generation: Long,
         cancelled: AtomicBoolean
     ): Boolean {
         val clipGainDb = if (prefs.normalizeVolume.value) card.normalizedGainDb.coerceIn(-9f, 9f) else 0f
         val clipLinearGain = PcmLimiterMath.dbToLinear(clipGainDb)
 
-        // If kernel exposes ALSA snd_aloop + tinyplay, render normalized WAV and inject directly into loopback card
-        if (caps.routeMode == VoiceChatRouteMode.ALSA_LOOPBACK && !cancelled.get()) {
+        if (_injectionStatus.value.mode == InjectionMode.ACTIVE_ALSA_LOOPBACK &&
+            caps.loopbackCardIndex != null &&
+            caps.tinyplayPath != null &&
+            !cancelled.get()
+        ) {
             val wavTarget = File(context.cacheDir, "jrs_loopback_${System.currentTimeMillis()}.wav")
             val loopbackLinear = (clipLinearGain * steadyVolumeScalar()).coerceIn(0f, 3.0f)
-            if (PcmAudioDecoder.renderNormalizedWav(file, wavTarget, loopbackLinear) { cancelled.get() }) {
-                activeLoopbackWav = wavTarget
-                loopbackProcess = rootChecker.startLoopbackPlayback(wavTarget, caps)
+            if (PcmAudioDecoder.renderNormalizedWav(file, wavTarget, loopbackLinear) {
+                    cancelled.get() || playbackGeneration.get() != generation
+                }
+            ) {
+                if (!cancelled.get() && playbackGeneration.get() == generation) {
+                    activeLoopbackWav = wavTarget
+                    loopbackProcess = rootChecker.startLoopbackPlayback(wavTarget, caps)
+                } else {
+                    runCatching { wavTarget.delete() }
+                }
             }
         }
 
         var track: AudioTrack? = null
         var totalDurMs = card.durationMs.coerceAtLeast(1L)
+        var detectedRate = 48000
+        var detectedChannels = 1
 
         val decodedInfo = PcmAudioDecoder.streamDecodedPcm(
             file = file,
-            isCancelled = { cancelled.get() },
+            isCancelled = { cancelled.get() || playbackGeneration.get() != generation },
             onFormatReady = { sampleRate, channelCount, probedDurMs ->
+                detectedRate = sampleRate
+                detectedChannels = channelCount
                 if (probedDurMs > 0L) totalDurMs = probedDurMs
                 val chConfig = if (channelCount <= 1) {
                     AudioFormat.CHANNEL_OUT_MONO
@@ -264,11 +399,13 @@ class SoundEngine(
                     AudioFormat.ENCODING_PCM_16BIT
                 ).coerceAtLeast(4096)
 
+                // Local monitor plays on USAGE_MEDIA so Android VoIP AEC never suppresses it
+                // and AudioPolicy loopback capture (MIC / VOICE_COMMUNICATION) stays isolated.
                 val newTrack = AudioTrack.Builder()
                     .setAudioAttributes(
                         AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                             .build()
                     )
                     .setAudioFormat(
@@ -289,15 +426,29 @@ class SoundEngine(
             },
             onPcmChunk = { samples, count, posMs ->
                 val t = track ?: return@streamDecodedPcm
-                if (cancelled.get()) return@streamDecodedPcm
+                if (cancelled.get() || playbackGeneration.get() != generation) return@streamDecodedPcm
+
                 PcmLimiterMath.applySteadyGainAndLimit(samples, count, clipLinearGain)
+                val volScalar = steadyVolumeScalar()
+
+                if (injectorClient.isRunning) {
+                    injectorClient.sendPcm(
+                        samples = samples,
+                        sampleCount = count,
+                        srcSampleRate = detectedRate,
+                        srcChannels = detectedChannels,
+                        myVoiceEnabled = _myVoiceEnabled.value,
+                        volumeGain = volScalar
+                    )
+                }
+
                 try {
-                    t.setVolume(steadyVolumeScalar())
+                    t.setVolume(volScalar)
                     t.write(samples, 0, count, AudioTrack.WRITE_BLOCKING)
                 } catch (_: Throwable) {
                     return@streamDecodedPcm
                 }
-                if (totalDurMs > 0L) {
+                if (totalDurMs > 0L && playbackGeneration.get() == generation) {
                     _playbackProgress.value = (posMs.toFloat() / totalDurMs.toFloat()).coerceIn(0f, 1f)
                 }
             }
@@ -305,8 +456,7 @@ class SoundEngine(
 
         val finishedTrack = track
         if (finishedTrack != null) {
-            if (!cancelled.get()) {
-                // Allow brief drain so the final syllable isn't clipped before releasing
+            if (!cancelled.get() && playbackGeneration.get() == generation) {
                 try {
                     Thread.sleep(90L)
                 } catch (_: InterruptedException) {
@@ -318,7 +468,7 @@ class SoundEngine(
             releaseTrack(finishedTrack)
         }
         val activeLoopProc = loopbackProcess
-        if (!cancelled.get() && activeLoopProc != null) {
+        if (!cancelled.get() && playbackGeneration.get() == generation && activeLoopProc != null) {
             try {
                 activeLoopProc.waitFor(220L, TimeUnit.MILLISECONDS)
             } catch (_: Throwable) {
@@ -327,21 +477,21 @@ class SoundEngine(
         return decodedInfo != null && decodedInfo.totalFrames > 0L
     }
 
-    private fun startMediaPlayerFallback(card: SoundCardEntity, file: File): Boolean {
+    private fun startMediaPlayerFallback(card: SoundCardEntity, file: File, generation: Long): Boolean {
         val player = MediaPlayer()
         return try {
             player.setAudioAttributes(
                 AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                     .build()
             )
             player.setDataSource(file.absolutePath)
             player.setOnCompletionListener {
-                finishPlaybackCleanup()
+                finishPlaybackCleanup(generation)
             }
             player.setOnErrorListener { _, _, _ ->
-                finishPlaybackCleanup()
+                finishPlaybackCleanup(generation)
                 true
             }
             player.prepare()
@@ -350,7 +500,7 @@ class SoundEngine(
             attachFallbackLimiter(player.audioSessionId, card.normalizedGainDb)
             activePlayer = player
             player.start()
-            startFallbackProgressTicker(player)
+            startFallbackProgressTicker(player, generation)
             true
         } catch (_: Throwable) {
             releasePlayer(player)
@@ -421,10 +571,10 @@ class SoundEngine(
         loudnessEnhancer = null
     }
 
-    private fun startFallbackProgressTicker(player: MediaPlayer) {
+    private fun startFallbackProgressTicker(player: MediaPlayer, generation: Long) {
         progressJob?.cancel()
         progressJob = engineScope.launch {
-            while (isActive && activePlayer === player) {
+            while (isActive && activePlayer === player && playbackGeneration.get() == generation) {
                 try {
                     if (player.isPlaying && player.duration > 0) {
                         _playbackProgress.value =
@@ -438,44 +588,91 @@ class SoundEngine(
         }
     }
 
-    private fun finishPlaybackCleanup() {
-        stopPlaybackResources(resetModeToNormal = false)
+    private fun finishPlaybackCleanup(generation: Long) {
+        if (playbackGeneration.get() != generation) return
+        stopPlaybackResources()
+        if (injectorClient.isRunning) {
+            injectorClient.stopClip(_myVoiceEnabled.value)
+        }
         updateRouteState()
-        engineScope.launch {
-            rootChecker.applySoundboardInjectionState(
-                injecting = false,
-                keepLiveMicOn = _myVoiceEnabled.value
-            )
+        if (_injectionStatus.value.mode == InjectionMode.ACTIVE_ALSA_LOOPBACK) {
+            engineScope.launch {
+                rootChecker.applyAlsaUplinkState(
+                    injecting = false,
+                    keepLiveMicOn = _myVoiceEnabled.value
+                )
+            }
         }
     }
 
     fun stopPlaybackOnly() {
+        playbackGeneration.incrementAndGet()
         cancelFlag.set(true)
         playbackJob?.cancel()
         playbackJob = null
-        stopPlaybackResources(resetModeToNormal = false)
+        stopPlaybackResources()
+        if (injectorClient.isRunning) {
+            injectorClient.stopClip(_myVoiceEnabled.value)
+        }
         updateRouteState()
-        engineScope.launch {
-            rootChecker.applySoundboardInjectionState(
-                injecting = false,
-                keepLiveMicOn = _myVoiceEnabled.value
-            )
+        if (_injectionStatus.value.mode == InjectionMode.ACTIVE_ALSA_LOOPBACK) {
+            engineScope.launch {
+                rootChecker.applyAlsaUplinkState(
+                    injecting = false,
+                    keepLiveMicOn = _myVoiceEnabled.value
+                )
+            }
         }
     }
 
     fun stopAll() {
+        playbackGeneration.incrementAndGet()
         cancelFlag.set(true)
         playbackJob?.cancel()
         playbackJob = null
         _myVoiceEnabled.value = false
-        stopPlaybackResources(resetModeToNormal = true)
+        stopPlaybackResources()
+        if (injectorClient.isRunning) {
+            injectorClient.stopClip(false)
+        }
         updateRouteState()
-        engineScope.launch {
-            rootChecker.resetAudioRoutingCleanly()
+        engineScope.launch(Dispatchers.IO) {
+            if (_injectionStatus.value.mode == InjectionMode.ACTIVE_ALSA_LOOPBACK) {
+                rootChecker.restoreHardwareMicCleanly()
+            }
+            if (!injectorClient.isRunning) {
+                restoreNormalAudioState()
+            }
         }
     }
 
-    private fun stopPlaybackResources(resetModeToNormal: Boolean) {
+    /**
+     * Full teardown when overlay stops or app exits: unregisters AudioPolicy cleanly
+     * and restores normal mic/audio state so phone calls work normally.
+     */
+    fun shutdown() {
+        playbackGeneration.incrementAndGet()
+        injectionGeneration.incrementAndGet()
+        cancelFlag.set(true)
+        playbackJob?.cancel()
+        playbackJob = null
+        _myVoiceEnabled.value = false
+        stopPlaybackResources()
+        _injectionStatus.value = InjectionStatus(
+            mode = InjectionMode.OFF,
+            label = "Injection OFF (Speaker Mode)",
+            diagnosticReason = null
+        )
+        updateRouteState()
+        engineScope.launch(Dispatchers.IO) {
+            injectorClient.stop()
+            stopLoopbackProcessOnly()
+            rootChecker.restoreHardwareMicCleanly()
+            restoreNormalAudioState()
+        }
+    }
+
+    private fun stopPlaybackResources() {
         progressJob?.cancel()
         progressJob = null
         releaseEffects()
@@ -486,6 +683,14 @@ class SoundEngine(
         activePlayer?.let { releasePlayer(it) }
         activePlayer = null
 
+        stopLoopbackProcessAsync()
+
+        _playingCardId.value = null
+        _playingCardTitle.value = null
+        _playbackProgress.value = 0f
+    }
+
+    private fun stopLoopbackProcessAsync() {
         val proc = loopbackProcess
         val wav = activeLoopbackWav
         loopbackProcess = null
@@ -493,29 +698,26 @@ class SoundEngine(
         if (proc != null || wav != null) {
             engineScope.launch(Dispatchers.IO) {
                 rootChecker.stopLoopbackPlayback(proc, wav)
-                try {
-                    wav?.delete()
-                } catch (_: Throwable) {
-                }
+                runCatching { wav?.delete() }
             }
         }
+    }
 
-        _playingCardId.value = null
-        _playingCardTitle.value = null
-        _playbackProgress.value = 0f
+    private fun stopLoopbackProcessOnly() {
+        val proc = loopbackProcess
+        val wav = activeLoopbackWav
+        loopbackProcess = null
+        activeLoopbackWav = null
+        if (proc != null || wav != null) {
+            rootChecker.stopLoopbackPlayback(proc, wav)
+            runCatching { wav?.delete() }
+        }
+    }
 
+    private fun restoreNormalAudioState() {
         try {
-            audioManager.setParameters("incall_music_enabled=false")
-            if (resetModeToNormal) {
-                audioManager.isMicrophoneMute = true
-                audioManager.mode = AudioManager.MODE_NORMAL
-            } else {
-                val keepMic = _myVoiceEnabled.value
-                audioManager.isMicrophoneMute = !keepMic
-                if (keepMic || _isOverlayRunning.value) {
-                    audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
-                }
-            }
+            audioManager.isMicrophoneMute = false
+            audioManager.mode = AudioManager.MODE_NORMAL
         } catch (_: Throwable) {
         }
     }

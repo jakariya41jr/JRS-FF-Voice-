@@ -30,6 +30,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val rootState: StateFlow<RootAccessState> = rootChecker.rootState
     val audioCapabilities: StateFlow<RootAudioCapabilities> = rootChecker.audioCapabilities
+    val injectionStatus = soundEngine.injectionStatus
     val myVoiceEnabled = soundEngine.myVoiceEnabled
     val playingCardId = soundEngine.playingCardId
     val playingCardTitle = soundEngine.playingCardTitle
@@ -94,7 +95,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (state == RootAccessState.GRANTED) {
                 soundEngine.enforceDefaultMicBlock()
             } else {
-                soundEngine.stopAll()
+                soundEngine.shutdown()
             }
         }
     }
@@ -132,9 +133,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (enabled) {
                 rootChecker.applyMicBlockState(blockMic = !myVoiceEnabled.value)
             } else {
-                rootChecker.resetAudioRoutingCleanly()
+                rootChecker.restoreHardwareMicCleanly()
             }
         }
+    }
+
+    fun setInjectionEnabled(enabled: Boolean) {
+        if (enabled && !rootChecker.isRootGranted) {
+            _uiMessages.tryEmit("Root access via su is required for Voice Chat Injection.")
+            return
+        }
+        soundEngine.setInjectionEnabled(enabled)
+    }
+
+    fun toggleInjection() {
+        if (!rootChecker.isRootGranted) {
+            _uiMessages.tryEmit("Root access via su is required for Voice Chat Injection.")
+            return
+        }
+        soundEngine.toggleInjection()
     }
 
     fun setMyVoiceEnabled(enabled: Boolean) {
@@ -158,6 +175,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun stopAll() {
         soundEngine.stopAll()
+    }
+
+    fun shutdownIfOverlayClosed() {
+        if (!soundEngine.isOverlayRunning.value) {
+            soundEngine.shutdown()
+        }
     }
 
     fun togglePinned(card: SoundCardEntity) {

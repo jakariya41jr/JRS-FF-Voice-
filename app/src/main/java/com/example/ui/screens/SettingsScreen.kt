@@ -61,6 +61,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.audio.InjectionMode
+import com.example.audio.InjectionStatus
 import com.example.backup.ParsedVoicePack
 import com.example.system.RootAccessState
 import com.example.system.RootAudioCapabilities
@@ -80,6 +82,7 @@ import com.example.ui.theme.VioletPlaying
 fun SettingsScreen(
     rootState: RootAccessState,
     audioCapabilities: RootAudioCapabilities,
+    injectionStatus: InjectionStatus,
     hasOverlayPermission: Boolean,
     isOverlayRunning: Boolean,
     rootHalGuard: Boolean,
@@ -90,6 +93,7 @@ fun SettingsScreen(
     onBack: () -> Unit,
     onCheckRoot: () -> Unit,
     onReProbeAudioRoute: () -> Unit,
+    onToggleInjection: () -> Unit,
     onRequestOverlayPermission: () -> Unit,
     onToggleOverlay: () -> Unit,
     onRootHalGuardChange: (Boolean) -> Unit,
@@ -255,15 +259,15 @@ fun SettingsScreen(
                         Text("Check / Request Root Access")
                     }
 
-                    // Live Voice Chat Audio Routing Probe Diagnostics
+                    // Live Voice Chat Audio Routing Probe & AudioPolicy Diagnostics
                     Surface(
                         shape = RoundedCornerShape(14.dp),
                         color = MutedCard,
                         border = BorderStroke(
                             1.dp,
                             when (audioCapabilities.routeMode) {
-                                VoiceChatRouteMode.ALSA_LOOPBACK, VoiceChatRouteMode.HAL_INCALL_MIX -> EmeraldActive.copy(alpha = 0.55f)
-                                VoiceChatRouteMode.LOCAL_COMM_FALLBACK -> AmberHighlight.copy(alpha = 0.6f)
+                                VoiceChatRouteMode.ROOT_AUDIOPOLICY, VoiceChatRouteMode.ALSA_LOOPBACK -> EmeraldActive.copy(alpha = 0.55f)
+                                VoiceChatRouteMode.SPEAKER_FALLBACK -> AmberHighlight.copy(alpha = 0.6f)
                                 VoiceChatRouteMode.BLOCKED_NO_ROOT -> MutedBorder
                             }
                         ),
@@ -277,28 +281,57 @@ fun SettingsScreen(
                                 text = "Voice Chat Route: ${audioCapabilities.summaryLabel}",
                                 style = MaterialTheme.typography.titleSmall,
                                 color = when (audioCapabilities.routeMode) {
-                                    VoiceChatRouteMode.ALSA_LOOPBACK, VoiceChatRouteMode.HAL_INCALL_MIX -> EmeraldActive
-                                    VoiceChatRouteMode.LOCAL_COMM_FALLBACK -> AmberHighlight
+                                    VoiceChatRouteMode.ROOT_AUDIOPOLICY, VoiceChatRouteMode.ALSA_LOOPBACK -> EmeraldActive
+                                    VoiceChatRouteMode.SPEAKER_FALLBACK -> AmberHighlight
                                     VoiceChatRouteMode.BLOCKED_NO_ROOT -> SoftRedStop
                                 }
+                            )
+                            Text(
+                                text = "Status: ${injectionStatus.label}" +
+                                    (injectionStatus.diagnosticReason?.let { "\nDetail: $it" } ?: ""),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (injectionStatus.mode == InjectionMode.FAILED) SoftRedStop else CyanVoice
                             )
                             Text(
                                 text = audioCapabilities.diagnosticDetail,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MutedText
                             )
-                            OutlinedButton(
-                                onClick = onReProbeAudioRoute,
-                                enabled = isRootGranted,
-                                shape = RoundedCornerShape(10.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = 48.dp)
-                                    .testTag("reprobe_audio_route_button")
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Icon(Icons.Filled.Refresh, contentDescription = "Re-probe Audio Route")
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("Re-probe Audio Routing")
+                                OutlinedButton(
+                                    onClick = onReProbeAudioRoute,
+                                    enabled = isRootGranted,
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("reprobe_audio_route_button")
+                                ) {
+                                    Icon(Icons.Filled.Refresh, contentDescription = "Re-probe")
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("Re-probe")
+                                }
+                                Button(
+                                    onClick = onToggleInjection,
+                                    enabled = isRootGranted && injectionStatus.mode != InjectionMode.STARTING,
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = if (injectionStatus.isToggleOn) EmeraldActive else CyanVoice,
+                                        contentColor = Color(0xFF061318)
+                                    ),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("settings_toggle_injection_button")
+                                ) {
+                                    Text(
+                                        text = if (injectionStatus.isToggleOn) "Stop Injection" else "Test Injection",
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
                             }
                         }
                     }

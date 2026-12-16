@@ -59,6 +59,13 @@ class MainActivity : ComponentActivity() {
             JrsFfVoiceRoot(viewModel = viewModel)
         }
     }
+
+    override fun onDestroy() {
+        if (isFinishing) {
+            viewModel.shutdownIfOverlayClosed()
+        }
+        super.onDestroy()
+    }
 }
 
 @Composable
@@ -69,6 +76,7 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
 
     val rootState by viewModel.rootState.collectAsStateWithLifecycle()
     val audioCapabilities by viewModel.audioCapabilities.collectAsStateWithLifecycle()
+    val injectionStatus by viewModel.injectionStatus.collectAsStateWithLifecycle()
     val isOverlayRunning by viewModel.isOverlayRunning.collectAsStateWithLifecycle()
     val myVoiceEnabled by viewModel.myVoiceEnabled.collectAsStateWithLifecycle()
     val routeState by viewModel.routeState.collectAsStateWithLifecycle()
@@ -233,6 +241,7 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
                     SettingsScreen(
                         rootState = rootState,
                         audioCapabilities = audioCapabilities,
+                        injectionStatus = injectionStatus,
                         hasOverlayPermission = hasOverlayPermission,
                         isOverlayRunning = isOverlayRunning,
                         rootHalGuard = rootHalGuard,
@@ -243,6 +252,7 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
                         onBack = { showSettings = false },
                         onCheckRoot = viewModel::checkRootOnLaunch,
                         onReProbeAudioRoute = viewModel::reProbeAudioRoute,
+                        onToggleInjection = viewModel::toggleInjection,
                         onRequestOverlayPermission = ::requestOverlayPermission,
                         onToggleOverlay = ::toggleFloatingPanel,
                         onRootHalGuardChange = viewModel::setRootHalGuard,
@@ -260,7 +270,7 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
                 } else {
                     DashboardScreen(
                         rootState = rootState,
-                        audioCapabilities = audioCapabilities,
+                        injectionStatus = injectionStatus,
                         hasOverlayPermission = hasOverlayPermission,
                         isOverlayRunning = isOverlayRunning,
                         myVoiceEnabled = myVoiceEnabled,
@@ -279,6 +289,7 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
                         onOpenSettings = { showSettings = true },
                         onRequestOverlayPermission = ::requestOverlayPermission,
                         onToggleOverlay = ::toggleFloatingPanel,
+                        onToggleInjection = viewModel::toggleInjection,
                         onMyVoiceChange = viewModel::setMyVoiceEnabled,
                         onStopAll = viewModel::stopAll,
                         onVolumeChange = viewModel::updateVolume,

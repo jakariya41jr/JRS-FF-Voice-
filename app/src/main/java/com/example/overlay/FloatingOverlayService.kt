@@ -43,9 +43,9 @@ import com.example.JrsVoiceApp
 import com.example.MainActivity
 import com.example.R
 import com.example.audio.AudioRouteState
+import com.example.audio.InjectionMode
+import com.example.audio.InjectionStatus
 import com.example.data.db.SoundCardEntity
-import com.example.system.RootAudioCapabilities
-import com.example.system.VoiceChatRouteMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -70,6 +70,7 @@ class FloatingOverlayService : Service() {
     private var showPinnedTab = true
 
     private var statusLabel: TextView? = null
+    private var injectionBtn: TextView? = null
     private var myVoiceBtn: TextView? = null
     private var pinnedTabBtn: TextView? = null
     private var allTabBtn: TextView? = null
@@ -79,6 +80,7 @@ class FloatingOverlayService : Service() {
     private var latestPlayingId: Long? = null
     private var lastRenderedKey: String = ""
     private var lastMyVoiceState: Boolean? = null
+    private var lastInjectionMode: InjectionMode? = null
 
     // Lightweight LRU bitmap cache so scrolling/toggling never re-decodes thumbnails on main thread
     private val thumbCache = object : LruCache<String, Bitmap>(24) {}
@@ -255,7 +257,7 @@ class FloatingOverlayService : Service() {
             }
             attachPressScale(this, 0.90f)
             setOnClickListener {
-                (application as JrsVoiceApp).container.soundEngine.stopAll()
+                (application as JrsVoiceApp).container.soundEngine.shutdown()
                 stopSelf()
             }
         }
@@ -265,6 +267,32 @@ class FloatingOverlayService : Service() {
         headerRow.addView(minimizeBtn)
         headerRow.addView(closeSpacer)
         headerRow.addView(closeBtn)
+
+        // Injection Toggle Row: Dedicated "Injection: OFF / ON" button
+        val injectionToggle = TextView(this).apply {
+            text = "Injection: OFF"
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            paint.isFakeBoldText = true
+            setTextColor(Color.parseColor("#9AA4B2"))
+            setPadding(dp(10), dp(9), dp(10), dp(9))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(6)
+            }
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#262B33"))
+                cornerRadius = dp(12).toFloat()
+                setStroke(dp(1), Color.parseColor("#333B46"))
+            }
+            attachPressScale(this, 0.95f)
+            setOnClickListener {
+                (application as JrsVoiceApp).container.soundEngine.toggleInjection()
+            }
+        }
+        injectionBtn = injectionToggle
 
         // Voice & Stop row: Prominent "My Voice" toggle button + "Stop" button
         val voiceStopRow = LinearLayout(this).apply {
@@ -388,6 +416,7 @@ class FloatingOverlayService : Service() {
         gridScroll.addView(grid)
 
         panel.addView(headerRow)
+        panel.addView(injectionToggle)
         panel.addView(voiceStopRow)
         panel.addView(tabRow)
         panel.addView(gridScroll)
@@ -560,18 +589,20 @@ class FloatingOverlayService : Service() {
                 engine.routeState
             ) { cards, playingId, playingTitle, myVoice, routeState ->
                 OverlaySnapshot(
-                    cards,
-                    playingId,
-                    playingTitle,
-                    myVoice,
-                    routeState,
-                    engine.audioCapabilities.value
+                    cards = cards,
+                    playingId = playingId,
+                    playingTitle = playingTitle,
+                    myVoice = myVoice,
+                    routeState = routeState,
+                    injectionStatus = engine.injectionStatus.value
                 )
+            }.combine(engine.injectionStatus) { snap, injStatus ->
+                snap.copy(injectionStatus = injStatus)
             }.collect { snap ->
                 latestCards = snap.cards
                 latestPlayingId = snap.playingId
 
-                updateBubbleAndHeader(snap.routeState, snap.playingTitle, snap.myVoice, snap.audioCaps)
+                updateBubbleAndHeader(snap.routeState, snap.playingTitle, snap.myVoice, snap.injectionStatus)
                 renderSoundGrid(animateSwap = false)
             }
         }
@@ -583,17 +614,18 @@ class FloatingOverlayService : Service() {
         val playingTitle: String?,
         val myVoice: Boolean,
         val routeState: AudioRouteState,
-        val audioCaps: RootAudioCapabilities
+        val injectionStatus: InjectionStatus
     )
 
     private fun updateBubbleAndHeader(
         routeState: AudioRouteState,
         playingTitle: String?,
         myVoice: Boolean,
-        audioCaps: RootAudioCapabilities
+        injectionStatus: InjectionStatus
     ) {
         val bubble = bubbleView
         val statusTv = statusLabel
+        val injBtn = injectionBtn
         val voiceBtn = myVoiceBtn
 
         when (routeState) {
@@ -609,11 +641,12 @@ class FloatingOverlayService : Service() {
                 }
                 statusTv?.apply {
                     val micTag = if (myVoice) "+Mic" else "MicOff"
-                    val prefix = when (audioCaps.routeMode) {
-                        VoiceChatRouteMode.ALSA_LOOPBACK -> "VC Loop($micTag)"
-                        VoiceChatRouteMode.HAL_INCALL_MIX -> "HAL($micTag)"
-                        VoiceChatRouteMode.LOCAL_COMM_FALLBACK -> "Comm($micTag)"
-                        VoiceChatRouteMode.BLOCKED_NO_ROOT -> "No Root"
+                    val prefix = when (injectionStatus.mode) {
+                        InjectionMode.ACTIVE_AUDIOPOLICY -> "Inj ON($micTag)"
+                        InjectionMode.ACTIVE_ALSA_LOOPBACK -> "ALSA($micTag)"
+                        InjectionMode.STARTING -> "Starting"
+                        InjectionMode.FAILED -> "Inj Failed"
+                        InjectionMode.OFF, InjectionMode.SPEAKER_FALLBACK -> "Speaker"
                     }
                     text = "$prefix: ${playingTitle ?: "Audio"}"
                     setTextColor(Color.parseColor("#F59E0B"))
@@ -630,28 +663,93 @@ class FloatingOverlayService : Service() {
                     }
                 }
                 statusTv?.apply {
-                    text = "My Voice ON"
+                    text = if (injectionStatus.mode == InjectionMode.ACTIVE_AUDIOPOLICY) {
+                        "AudioPolicy • My Voice ON"
+                    } else {
+                        "My Voice ON (${injectionStatus.label})"
+                    }
                     setTextColor(Color.parseColor("#00E5FF"))
                 }
             }
             AudioRouteState.IDLE_MIC_BLOCKED -> {
                 bubble?.apply {
-                    text = "JRS"
-                    setTextColor(Color.parseColor("#9AA4B2"))
+                    text = if (injectionStatus.mode == InjectionMode.ACTIVE_AUDIOPOLICY) "INJ" else "JRS"
+                    setTextColor(
+                        if (injectionStatus.mode == InjectionMode.ACTIVE_AUDIOPOLICY) Color.parseColor("#10B981")
+                        else Color.parseColor("#9AA4B2")
+                    )
                     background = GradientDrawable().apply {
                         shape = GradientDrawable.OVAL
                         setColor(Color.parseColor("#1E242B"))
-                        setStroke(dp(2), Color.parseColor("#9AA4B2"))
+                        setStroke(
+                            dp(2),
+                            if (injectionStatus.mode == InjectionMode.ACTIVE_AUDIOPOLICY) Color.parseColor("#10B981")
+                            else Color.parseColor("#9AA4B2")
+                        )
                     }
                 }
                 statusTv?.apply {
-                    text = when (audioCaps.routeMode) {
-                        VoiceChatRouteMode.ALSA_LOOPBACK -> "Mic Off • Loopback"
-                        VoiceChatRouteMode.HAL_INCALL_MIX -> "Mic Off • HAL Uplink"
-                        VoiceChatRouteMode.LOCAL_COMM_FALLBACK -> "Mic Off • Comm Only"
-                        VoiceChatRouteMode.BLOCKED_NO_ROOT -> "Mic Off • No Root"
-                    }
-                    setTextColor(Color.parseColor("#9AA4B2"))
+                    text = injectionStatus.label
+                    setTextColor(
+                        when (injectionStatus.mode) {
+                            InjectionMode.ACTIVE_AUDIOPOLICY, InjectionMode.ACTIVE_ALSA_LOOPBACK -> Color.parseColor("#10B981")
+                            InjectionMode.STARTING -> Color.parseColor("#F59E0B")
+                            InjectionMode.FAILED -> Color.parseColor("#EF4444")
+                            InjectionMode.OFF, InjectionMode.SPEAKER_FALLBACK -> Color.parseColor("#9AA4B2")
+                        }
+                    )
+                }
+            }
+        }
+
+        if (injBtn != null) {
+            val prevInj = lastInjectionMode
+            lastInjectionMode = injectionStatus.mode
+            injBtn.text = when (injectionStatus.mode) {
+                InjectionMode.ACTIVE_AUDIOPOLICY, InjectionMode.ACTIVE_ALSA_LOOPBACK -> "Injection: ON"
+                InjectionMode.STARTING -> "Injection: Starting..."
+                InjectionMode.FAILED -> "Injection: FAILED"
+                InjectionMode.OFF, InjectionMode.SPEAKER_FALLBACK -> "Injection: OFF"
+            }
+
+            fun bgFor(mode: InjectionMode): Int = when (mode) {
+                InjectionMode.ACTIVE_AUDIOPOLICY, InjectionMode.ACTIVE_ALSA_LOOPBACK -> Color.parseColor("#10B981")
+                InjectionMode.STARTING -> Color.parseColor("#F59E0B")
+                InjectionMode.FAILED -> Color.parseColor("#3D1F24")
+                InjectionMode.OFF, InjectionMode.SPEAKER_FALLBACK -> Color.parseColor("#262B33")
+            }
+
+            fun strokeFor(mode: InjectionMode): Int = when (mode) {
+                InjectionMode.ACTIVE_AUDIOPOLICY, InjectionMode.ACTIVE_ALSA_LOOPBACK -> Color.parseColor("#34D399")
+                InjectionMode.STARTING -> Color.parseColor("#FBBF24")
+                InjectionMode.FAILED -> Color.parseColor("#EF4444")
+                InjectionMode.OFF, InjectionMode.SPEAKER_FALLBACK -> Color.parseColor("#333B46")
+            }
+
+            fun textFor(mode: InjectionMode): Int = when (mode) {
+                InjectionMode.ACTIVE_AUDIOPOLICY, InjectionMode.ACTIVE_ALSA_LOOPBACK, InjectionMode.STARTING ->
+                    Color.parseColor("#051A12")
+                InjectionMode.FAILED -> Color.parseColor("#EF4444")
+                InjectionMode.OFF, InjectionMode.SPEAKER_FALLBACK -> Color.parseColor("#9AA4B2")
+            }
+
+            if (prevInj != null && prevInj != injectionStatus.mode) {
+                animateButtonColors(
+                    injBtn,
+                    bgFor(prevInj),
+                    bgFor(injectionStatus.mode),
+                    strokeFor(prevInj),
+                    strokeFor(injectionStatus.mode),
+                    textFor(prevInj),
+                    textFor(injectionStatus.mode),
+                    dp(12).toFloat()
+                )
+            } else {
+                injBtn.setTextColor(textFor(injectionStatus.mode))
+                injBtn.background = GradientDrawable().apply {
+                    setColor(bgFor(injectionStatus.mode))
+                    cornerRadius = dp(12).toFloat()
+                    setStroke(dp(1), strokeFor(injectionStatus.mode))
                 }
             }
         }
@@ -1027,7 +1125,7 @@ class FloatingOverlayService : Service() {
     override fun onDestroy() {
         val container = (application as JrsVoiceApp).container
         container.soundEngine.setOverlayRunning(false)
-        container.soundEngine.stopAll()
+        container.soundEngine.shutdown()
         thumbCache.evictAll()
         rootContainer?.let { view ->
             try {

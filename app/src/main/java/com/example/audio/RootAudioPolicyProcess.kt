@@ -1,0 +1,491 @@
+package com.example.audio
+
+import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioRecord
+import android.media.AudioTrack
+import android.media.MediaRecorder
+import android.os.Build
+import android.os.Looper
+import android.os.Process
+import java.io.BufferedInputStream
+import java.io.DataInputStream
+import java.io.EOFException
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
+import kotlin.math.roundToInt
+import kotlin.math.tanh
+
+/**
+ * Executed via `su` + `app_process` as uid=0:
+ * Registers a dynamic Android AudioPolicy loopback mix matching MIC & VOICE_COMMUNICATION
+ * capture presets and feeds virtual microphone PCM from soundboard + optional live mic.
+ */
+object RootAudioPolicyProcess {
+
+    const val CMD_CONFIG: Byte = 1
+    const val CMD_PCM: Byte = 2
+    const val CMD_STOP_CLIP: Byte = 3
+    const val CMD_SHUTDOWN: Byte = 4
+
+    private class ShortRingBuffer(private val capacity: Int) {
+        private val buffer = ShortArray(capacity)
+        private var head = 0
+        private var tail = 0
+        private var count = 0
+
+        @Synchronized
+        fun push(samples: ShortArray, sampleCount: Int) {
+            for (i in 0 until sampleCount) {
+                if (count == capacity) {
+                    // Drop oldest sample to keep latency bounded
+                    head = (head + 1) % capacity
+                    count--
+                }
+                buffer[tail] = samples[i]
+                tail = (tail + 1) % capacity
+                count++
+            }
+        }
+
+        @Synchronized
+        fun popInto(dest: ShortArray, requested: Int): Int {
+            val toRead = minOf(requested, count)
+            for (i in 0 until toRead) {
+                dest[i] = buffer[head]
+                head = (head + 1) % capacity
+            }
+            count -= toRead
+            return toRead
+        }
+
+        @Synchronized
+        fun clear() {
+            head = 0
+            tail = 0
+            count = 0
+        }
+    }
+
+    private data class PolicySession(
+        val audioManager: AudioManager,
+        val policy: Any,
+        val virtualMicTrack: AudioTrack,
+        val sampleRate: Int,
+        val excludeUidApplied: Boolean
+    )
+
+    @JvmStatic
+    fun main(args: Array<String>) {
+        try {
+            Looper.prepare()
+        } catch (_: Throwable) {
+        }
+        val mainLooper = Looper.myLooper()
+
+        val preferredRate = args.firstOrNull()?.toIntOrNull() ?: 48000
+
+        val context: Context
+        val audioManager: AudioManager
+        try {
+            val atClass = Class.forName("android.app.ActivityThread")
+            val systemMain = atClass.getMethod("systemMain").invoke(null)
+            context = atClass.getMethod("getSystemContext").invoke(systemMain) as Context
+            audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        } catch (t: Throwable) {
+            emitLine("FAILED:SystemContext init failed (${t.javaClass.simpleName}: ${t.message})")
+            System.exit(1)
+            return
+        }
+
+        val sessionResult = createAndRegisterPolicy(context, audioManager, preferredRate)
+        val session = sessionResult.first
+        if (session == null) {
+            emitLine("FAILED:${sessionResult.second}")
+            System.exit(1)
+            return
+        }
+
+        val running = AtomicBoolean(true)
+        val myVoiceEnabled = AtomicBoolean(false)
+        val ringBuffer = ShortRingBuffer(session.sampleRate / 2) // up to 500ms buffer
+
+        emitLine("READY:AUDIOPOLICY:${session.sampleRate}:${session.excludeUidApplied}")
+
+        val readerThread = Thread {
+            try {
+                val dis = DataInputStream(BufferedInputStream(System.`in`, 16384))
+                while (running.get()) {
+                    val cmd = dis.readByte()
+                    val voiceFlag = dis.readByte()
+                    val len = dis.readInt()
+                    myVoiceEnabled.set(voiceFlag.toInt() != 0)
+
+                    when (cmd) {
+                        CMD_CONFIG -> {
+                            if (len > 0 && len <= 1024) {
+                                dis.skipBytes(len)
+                            }
+                        }
+                        CMD_PCM -> {
+                            if (len in 2..262144) {
+                                val bytes = ByteArray(len)
+                                dis.readFully(bytes)
+                                val shortCount = len / 2
+                                val shorts = ShortArray(shortCount)
+                                ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+                                    .asShortBuffer()
+                                    .get(shorts)
+                                ringBuffer.push(shorts, shortCount)
+                            } else if (len > 0) {
+                                dis.skipBytes(len)
+                            }
+                        }
+                        CMD_STOP_CLIP -> {
+                            ringBuffer.clear()
+                        }
+                        CMD_SHUTDOWN -> {
+                            running.set(false)
+                            break
+                        }
+                        else -> {
+                            if (len > 0 && len <= 262144) dis.skipBytes(len)
+                        }
+                    }
+                }
+            } catch (_: EOFException) {
+                running.set(false)
+            } catch (_: Throwable) {
+                running.set(false)
+            } finally {
+                mainLooper?.quitSafely()
+            }
+        }
+        readerThread.name = "JrsRootStdinReader"
+        readerThread.isDaemon = true
+        readerThread.start()
+
+        val pumpThread = Thread {
+            runPcmPump(session, running, myVoiceEnabled, ringBuffer)
+            mainLooper?.quitSafely()
+        }
+        pumpThread.name = "JrsRootAudioPump"
+        pumpThread.start()
+
+        if (mainLooper != null) {
+            try {
+                Looper.loop()
+            } catch (_: Throwable) {
+            }
+        }
+
+        running.set(false)
+        try {
+            pumpThread.join(600L)
+        } catch (_: Throwable) {
+        }
+
+        cleanupPolicySession(session)
+        emitLine("STOPPED")
+        System.exit(0)
+    }
+
+    private fun runPcmPump(
+        session: PolicySession,
+        running: AtomicBoolean,
+        myVoiceEnabled: AtomicBoolean,
+        ringBuffer: ShortRingBuffer
+    ) {
+        try {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+        } catch (_: Throwable) {
+        }
+
+        val frameSamples = (session.sampleRate / 50).coerceAtLeast(320) // 20ms frame
+        val clipFrame = ShortArray(frameSamples)
+        val micFrame = ShortArray(frameSamples)
+        val mixFrame = ShortArray(frameSamples)
+        val zeroFrame = ShortArray(frameSamples)
+
+        var micRecord: AudioRecord? = null
+
+        try {
+            session.virtualMicTrack.play()
+
+            while (running.get()) {
+                val wantMic = myVoiceEnabled.get()
+                if (wantMic && micRecord == null) {
+                    micRecord = openMicRecorder(session.sampleRate, frameSamples, session.excludeUidApplied)
+                } else if (!wantMic && micRecord != null) {
+                    closeMicRecorder(micRecord)
+                    micRecord = null
+                }
+
+                val clipCount = ringBuffer.popInto(clipFrame, frameSamples)
+                val activeMic = micRecord
+                var micRead = 0
+                if (wantMic && activeMic != null) {
+                    micRead = activeMic.read(micFrame, 0, frameSamples, AudioRecord.READ_BLOCKING)
+                    if (micRead < 0) micRead = 0
+                }
+
+                when {
+                    clipCount > 0 && micRead > 0 -> {
+                        for (i in 0 until frameSamples) {
+                            val c = if (i < clipCount) clipFrame[i].toFloat() / 32768f else 0f
+                            val m = if (i < micRead) micFrame[i].toFloat() / 32768f else 0f
+                            val sum = c + m
+                            val limited = if (abs(sum) <= 0.85f) {
+                                sum
+                            } else {
+                                val sign = if (sum >= 0f) 1f else -1f
+                                val excess = (abs(sum) - 0.85f) / 0.15f
+                                sign * (0.85f + 0.15f * tanh(excess.toDouble()).toFloat())
+                            }
+                            mixFrame[i] = (limited * 32767f).roundToInt().coerceIn(-32768, 32767).toShort()
+                        }
+                        session.virtualMicTrack.write(mixFrame, 0, frameSamples, AudioTrack.WRITE_BLOCKING)
+                    }
+                    clipCount > 0 -> {
+                        if (clipCount < frameSamples) {
+                            clipFrame.fill(0, clipCount, frameSamples)
+                        }
+                        session.virtualMicTrack.write(clipFrame, 0, frameSamples, AudioTrack.WRITE_BLOCKING)
+                    }
+                    micRead > 0 -> {
+                        if (micRead < frameSamples) {
+                            micFrame.fill(0, micRead, frameSamples)
+                        }
+                        session.virtualMicTrack.write(micFrame, 0, frameSamples, AudioTrack.WRITE_BLOCKING)
+                    }
+                    else -> {
+                        session.virtualMicTrack.write(zeroFrame, 0, frameSamples, AudioTrack.WRITE_BLOCKING)
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+        } finally {
+            closeMicRecorder(micRecord)
+        }
+    }
+
+    private fun openMicRecorder(
+        sampleRate: Int,
+        frameSamples: Int,
+        excludeUidApplied: Boolean
+    ): AudioRecord? {
+        val sources = buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                add(MediaRecorder.AudioSource.UNPROCESSED)
+            }
+            add(MediaRecorder.AudioSource.VOICE_RECOGNITION)
+            if (excludeUidApplied) {
+                add(MediaRecorder.AudioSource.MIC)
+            }
+        }
+        val minBuf = AudioRecord.getMinBufferSize(
+            sampleRate,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        ).coerceAtLeast(frameSamples * 4)
+
+        for (src in sources) {
+            try {
+                val rec = AudioRecord(
+                    src,
+                    sampleRate,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    minBuf * 2
+                )
+                if (rec.state == AudioRecord.STATE_INITIALIZED) {
+                    rec.startRecording()
+                    return rec
+                }
+                rec.release()
+            } catch (_: Throwable) {
+            }
+        }
+        return null
+    }
+
+    private fun closeMicRecorder(rec: AudioRecord?) {
+        if (rec == null) return
+        try {
+            if (rec.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                rec.stop()
+            }
+        } catch (_: Throwable) {
+        }
+        try {
+            rec.release()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun createAndRegisterPolicy(
+        context: Context,
+        audioManager: AudioManager,
+        preferredRate: Int
+    ): Pair<PolicySession?, String> {
+        val sampleRates = listOf(preferredRate, 48000, 16000).distinct()
+        val channelMasks = listOf(AudioFormat.CHANNEL_IN_MONO, AudioFormat.CHANNEL_OUT_MONO)
+        var lastError = "AudioPolicy unsupported on this device"
+
+        val mixingRuleClass = Class.forName("android.media.audiopolicy.AudioMixingRule")
+        val mixingRuleBuilderClass = Class.forName("android.media.audiopolicy.AudioMixingRule\$Builder")
+        val audioMixClass = Class.forName("android.media.audiopolicy.AudioMix")
+        val audioMixBuilderClass = Class.forName("android.media.audiopolicy.AudioMix\$Builder")
+        val audioPolicyClass = Class.forName("android.media.audiopolicy.AudioPolicy")
+        val audioPolicyBuilderClass = Class.forName("android.media.audiopolicy.AudioPolicy\$Builder")
+
+        val ruleMatchCapturePreset = runCatching {
+            mixingRuleClass.getField("RULE_MATCH_ATTRIBUTE_CAPTURE_PRESET").getInt(null)
+        }.getOrDefault(0x2)
+        val ruleExcludeUid = runCatching {
+            mixingRuleClass.getField("RULE_EXCLUDE_UID").getInt(null)
+        }.getOrDefault(0x8004)
+        val routeFlagLoopback = runCatching {
+            audioMixClass.getField("ROUTE_FLAG_LOOP_BACK").getInt(null)
+        }.getOrDefault(0x2)
+
+        val setCapturePresetMethod = AudioAttributes.Builder::class.java.getMethod(
+            "setCapturePreset",
+            Int::class.javaPrimitiveType
+        )
+        val addRuleMethod = mixingRuleBuilderClass.getMethod(
+            "addRule",
+            AudioAttributes::class.java,
+            Int::class.javaPrimitiveType
+        )
+
+        for (rate in sampleRates) {
+            for (chMask in channelMasks) {
+                var registeredPolicy: Any? = null
+                try {
+                    val ruleBuilder = mixingRuleBuilderClass.getConstructor().newInstance()
+
+                    val micAttrBuilder = AudioAttributes.Builder()
+                    setCapturePresetMethod.invoke(micAttrBuilder, MediaRecorder.AudioSource.MIC)
+                    addRuleMethod.invoke(ruleBuilder, micAttrBuilder.build(), ruleMatchCapturePreset)
+
+                    val commAttrBuilder = AudioAttributes.Builder()
+                    setCapturePresetMethod.invoke(commAttrBuilder, MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+                    addRuleMethod.invoke(ruleBuilder, commAttrBuilder.build(), ruleMatchCapturePreset)
+
+                    var excludeApplied = false
+                    try {
+                        val addMixRuleMethod = mixingRuleBuilderClass.getMethod(
+                            "addMixRule",
+                            Int::class.javaPrimitiveType,
+                            Any::class.java
+                        )
+                        addMixRuleMethod.invoke(ruleBuilder, ruleExcludeUid, Integer.valueOf(0))
+                        excludeApplied = true
+                    } catch (_: Throwable) {
+                    }
+
+                    val mixingRule = mixingRuleBuilderClass.getMethod("build").invoke(ruleBuilder)
+
+                    val audioFormat = AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(rate)
+                        .setChannelMask(chMask)
+                        .build()
+
+                    val mixBuilder = audioMixBuilderClass
+                        .getConstructor(mixingRuleClass)
+                        .newInstance(mixingRule)
+                    audioMixBuilderClass.getMethod("setFormat", AudioFormat::class.java)
+                        .invoke(mixBuilder, audioFormat)
+                    audioMixBuilderClass.getMethod("setRouteFlags", Int::class.javaPrimitiveType)
+                        .invoke(mixBuilder, routeFlagLoopback)
+                    val audioMix = audioMixBuilderClass.getMethod("build").invoke(mixBuilder)
+
+                    val policyBuilder = audioPolicyBuilderClass
+                        .getConstructor(Context::class.java)
+                        .newInstance(context)
+                    audioPolicyBuilderClass.getMethod("addMix", audioMixClass)
+                        .invoke(policyBuilder, audioMix)
+                    runCatching {
+                        audioPolicyBuilderClass.getMethod("setLooper", Looper::class.java)
+                            .invoke(policyBuilder, Looper.myLooper())
+                    }
+                    val policy = audioPolicyBuilderClass.getMethod("build").invoke(policyBuilder)
+
+                    val regCode = AudioManager::class.java
+                        .getMethod("registerAudioPolicy", audioPolicyClass)
+                        .invoke(audioManager, policy) as Int
+
+                    if (regCode != 0) {
+                        lastError = "registerAudioPolicy returned error code $regCode"
+                        continue
+                    }
+                    registeredPolicy = policy
+
+                    val track = audioPolicyClass
+                        .getMethod("createAudioTrackSource", audioMixClass)
+                        .invoke(policy, audioMix) as AudioTrack
+
+                    if (track.state != AudioTrack.STATE_INITIALIZED) {
+                        lastError = "createAudioTrackSource returned uninitialized AudioTrack"
+                        runCatching {
+                            AudioManager::class.java.getMethod("unregisterAudioPolicy", audioPolicyClass)
+                                .invoke(audioManager, policy)
+                        }
+                        continue
+                    }
+
+                    return PolicySession(
+                        audioManager = audioManager,
+                        policy = policy,
+                        virtualMicTrack = track,
+                        sampleRate = rate,
+                        excludeUidApplied = excludeApplied
+                    ) to "OK"
+                } catch (t: Throwable) {
+                    val cause = t.cause ?: t
+                    lastError = "${cause.javaClass.simpleName}: ${cause.message}"
+                    if (registeredPolicy != null) {
+                        runCatching {
+                            AudioManager::class.java.getMethod("unregisterAudioPolicy", audioPolicyClass)
+                                .invoke(audioManager, registeredPolicy)
+                        }
+                    }
+                }
+            }
+        }
+
+        return null to lastError
+    }
+
+    private fun cleanupPolicySession(session: PolicySession) {
+        try {
+            if (session.virtualMicTrack.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                session.virtualMicTrack.pause()
+                session.virtualMicTrack.flush()
+                session.virtualMicTrack.stop()
+            }
+        } catch (_: Throwable) {
+        }
+        try {
+            session.virtualMicTrack.release()
+        } catch (_: Throwable) {
+        }
+        try {
+            val audioPolicyClass = Class.forName("android.media.audiopolicy.AudioPolicy")
+            AudioManager::class.java.getMethod("unregisterAudioPolicy", audioPolicyClass)
+                .invoke(session.audioManager, session.policy)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun emitLine(msg: String) {
+        println(msg)
+        System.out.flush()
+    }
+}
