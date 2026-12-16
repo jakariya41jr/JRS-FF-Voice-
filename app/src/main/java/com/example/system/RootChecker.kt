@@ -9,6 +9,7 @@ import kotlinx.coroutines.withContext
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
+import java.util.concurrent.ConcurrentHashMap
 
 enum class RootAccessState {
     CHECKING,
@@ -23,6 +24,12 @@ enum class VoiceChatRouteMode {
     LOCAL_COMM_FALLBACK
 }
 
+data class TinymixControlInfo(
+    val name: String,
+    val type: String,
+    val currentValue: String
+)
+
 data class RootAudioCapabilities(
     val routeMode: VoiceChatRouteMode = VoiceChatRouteMode.BLOCKED_NO_ROOT,
     val loopbackCardIndex: Int? = null,
@@ -30,6 +37,7 @@ data class RootAudioCapabilities(
     val tinymixPath: String? = null,
     val incallMusicPropSupported: Boolean = false,
     val halUplinkControlName: String? = null,
+    val physicalMicControls: List<TinymixControlInfo> = emptyList(),
     val summaryLabel: String = "Root Required",
     val diagnosticDetail: String = "Grant root access to probe ALSA loopback & HAL uplink routing."
 )
@@ -70,6 +78,42 @@ object RootAudioParser {
         }
         return null
     }
+
+    /**
+     * Identifies hardware physical microphone capture gain/switch controls from `tinymix`
+     * while strictly excluding playback/output/speaker/earpiece/headphone controls.
+     */
+    fun parsePhysicalMicControls(tinymixOutput: String): List<TinymixControlInfo> {
+        val micIncludeTokens = listOf(
+            "adc1 volume", "adc2 volume", "adc3 volume", "adc4 volume",
+            "dec0 volume", "dec1 volume", "dec2 volume", "dec3 volume",
+            "tx dec0 volume", "tx dec1 volume", "tx dec2 volume",
+            "tx_dec0 volume", "tx_dec1 volume",
+            "mic1 volume", "mic2 volume", "main mic", "handset mic", "headset mic",
+            "pga1 volume", "pga2 volume", "amic1", "dmic0", "dmic1"
+        )
+        val outputExcludeTokens = listOf(
+            "rx", "dac", "spk", "speaker", "rcv", "ear", "hph", "headphone",
+            "playback", "sidetone", "incall", "loopback", "iir"
+        )
+
+        val result = mutableListOf<TinymixControlInfo>()
+        tinymixOutput.lineSequence().forEach { line ->
+            val parts = line.split('\t')
+            if (parts.size < 5) return@forEach
+            val type = parts[1].trim().uppercase()
+            val name = parts[3].trim()
+            val value = parts[4].trim()
+            val lowerName = name.lowercase()
+
+            if (type !in setOf("INT", "BOOL")) return@forEach
+            if (outputExcludeTokens.any { lowerName.contains(it) }) return@forEach
+            if (micIncludeTokens.any { lowerName.contains(it) }) {
+                result.add(TinymixControlInfo(name = name, type = type, currentValue = value))
+            }
+        }
+        return result.take(8)
+    }
 }
 
 class RootChecker(private val prefs: AppPreferences? = null) {
@@ -79,8 +123,13 @@ class RootChecker(private val prefs: AppPreferences? = null) {
     private val _audioCapabilities = MutableStateFlow(RootAudioCapabilities())
     val audioCapabilities: StateFlow<RootAudioCapabilities> = _audioCapabilities.asStateFlow()
 
+    private val savedMicValues = ConcurrentHashMap<String, String>()
+
     val isRootGranted: Boolean
         get() = _rootState.value == RootAccessState.GRANTED
+
+    val hasHardwareMicMuteControls: Boolean
+        get() = _audioCapabilities.value.physicalMicControls.isNotEmpty()
 
     suspend fun checkRootAccess(): RootAccessState = withContext(Dispatchers.IO) {
         _rootState.value = RootAccessState.CHECKING
@@ -114,10 +163,8 @@ class RootChecker(private val prefs: AppPreferences? = null) {
     }
 
     private fun probeAudioRoutingCapabilitiesInternal(): RootAudioCapabilities {
-        // Ensure appops allows audio routing settings cleanly
         executeSuCommand("appops set com.jrs.ffvoice MODIFY_AUDIO_SETTINGS allow 2>/dev/null; true")
 
-        // Try loading snd-aloop quietly if kernel ships it as a module
         var cardsOutput = executeSuCommand("cat /proc/asound/cards 2>/dev/null").second
         var loopbackIdx = RootAudioParser.parseLoopbackCardIndex(cardsOutput)
         if (loopbackIdx == null) {
@@ -136,11 +183,26 @@ class RootChecker(private val prefs: AppPreferences? = null) {
         ).second.lowercase()
         val incallProp = propsOut.contains("true") || propsOut.contains("1")
 
-        val halUplinkControl = if (tinymixPath != null) {
-            val mixOut = executeSuCommand("$tinymixPath 2>/dev/null | head -n 160").second
+        val mixOut = if (tinymixPath != null) {
+            executeSuCommand("$tinymixPath 2>/dev/null | head -n 220").second
+        } else {
+            ""
+        }
+        val halUplinkControl = if (mixOut.isNotBlank()) {
             RootAudioParser.parseIncallOrUplinkControl(mixOut)
         } else {
             null
+        }
+        val micControls = if (mixOut.isNotBlank()) {
+            RootAudioParser.parsePhysicalMicControls(mixOut)
+        } else {
+            emptyList()
+        }
+        micControls.forEach { ctrl ->
+            val cleanVal = ctrl.currentValue.substringBefore('(').trim()
+            if (cleanVal.isNotBlank() && cleanVal != "0" && !cleanVal.equals("Off", ignoreCase = true)) {
+                savedMicValues.putIfAbsent(ctrl.name, cleanVal)
+            }
         }
 
         val mode = when {
@@ -152,7 +214,7 @@ class RootChecker(private val prefs: AppPreferences? = null) {
         val summary = when (mode) {
             VoiceChatRouteMode.ALSA_LOOPBACK -> "ALSA Loopback Ready (Card $loopbackIdx)"
             VoiceChatRouteMode.HAL_INCALL_MIX -> "HAL Uplink Mix Active"
-            VoiceChatRouteMode.LOCAL_COMM_FALLBACK -> "Comm Stream Only (Needs Loopback/HAL)"
+            VoiceChatRouteMode.LOCAL_COMM_FALLBACK -> "Comm Mode Routing (Root Active)"
             VoiceChatRouteMode.BLOCKED_NO_ROOT -> "Root Required"
         }
 
@@ -160,17 +222,16 @@ class RootChecker(private val prefs: AppPreferences? = null) {
             append("Loopback Card: ").append(loopbackIdx?.let { "Card $it" } ?: "Not detected")
             append(" • tinyplay: ").append(tinyplayPath ?: "Missing")
             append(" • tinymix: ").append(tinymixPath ?: "Missing")
-            append(" • HAL Uplink: ")
-            append(
+            append("\nHW Mic Mute Controls: ").append(
+                if (micControls.isNotEmpty()) "${micControls.size} detected" else "None (using AudioFlinger + HAL props)"
+            )
+            append(" • HAL Uplink: ").append(
                 when {
                     halUplinkControl != null -> halUplinkControl
                     incallProp -> "incall_music=true"
-                    else -> "Not exposed by ROM"
+                    else -> "incall_music parameter fallback"
                 }
             )
-            if (mode == VoiceChatRouteMode.LOCAL_COMM_FALLBACK) {
-                append("\nNote: Audio plays on MODE_IN_COMMUNICATION + incall_music parameter, but this kernel/ROM does not expose snd_aloop or an uplink mixer. A Magisk audio-inject/loopback module may be required for Free Fire squad capture.")
-            }
         }
 
         val caps = RootAudioCapabilities(
@@ -180,6 +241,7 @@ class RootChecker(private val prefs: AppPreferences? = null) {
             tinymixPath = tinymixPath,
             incallMusicPropSupported = incallProp,
             halUplinkControlName = halUplinkControl,
+            physicalMicControls = micControls,
             summaryLabel = summary,
             diagnosticDetail = detail
         )
@@ -217,18 +279,41 @@ class RootChecker(private val prefs: AppPreferences? = null) {
             process?.destroyForcibly()
         } catch (_: Throwable) {
         }
-        val path = wavFile?.absolutePath
-        if (!path.isNullOrBlank() && isRootGranted) {
-            val safeName = wavFile.name.replace("'", "")
+        val name = wavFile?.name
+        if (!name.isNullOrBlank() && isRootGranted) {
+            val safeName = name.replace("'", "")
             executeSuCommand("pkill -f '$safeName' 2>/dev/null; true")
         }
+    }
+
+    private fun buildPhysicalMicMixerCommands(mutePhysicalMic: Boolean): String {
+        val caps = _audioCapabilities.value
+        val tinymix = caps.tinymixPath ?: return ""
+        if (caps.physicalMicControls.isEmpty()) return ""
+
+        val sb = StringBuilder()
+        caps.physicalMicControls.forEach { ctrl ->
+            val safeName = ctrl.name.replace("\"", "")
+            if (mutePhysicalMic) {
+                val offVal = if (ctrl.type == "BOOL") "0" else "0"
+                sb.append("\"$tinymix\" \"$safeName\" $offVal 2>/dev/null; ")
+            } else {
+                val restoreVal = savedMicValues[ctrl.name]
+                    ?: if (ctrl.type == "BOOL") "1" else "84"
+                val safeRestore = restoreVal.replace("\"", "")
+                sb.append("\"$tinymix\" \"$safeName\" \"$safeRestore\" 2>/dev/null; ")
+            }
+        }
+        return sb.toString()
     }
 
     suspend fun applyMicBlockState(blockMic: Boolean) = withContext(Dispatchers.IO) {
         if (!isRootGranted || prefs?.rootHalGuard?.value == false) return@withContext
         val muteProp = if (blockMic) "1" else "0"
+        val micMixerCmd = buildPhysicalMicMixerCommands(mutePhysicalMic = blockMic)
         executeSuCommand(
-            "setprop persist.vendor.audio.mic_block $muteProp 2>/dev/null; " +
+            micMixerCmd +
+                "setprop persist.vendor.audio.mic_block $muteProp 2>/dev/null; " +
                 "setprop vendor.audio.mic.mute $muteProp 2>/dev/null; true"
         )
     }
@@ -239,14 +324,16 @@ class RootChecker(private val prefs: AppPreferences? = null) {
             val injectFlag = if (injecting) "1" else "0"
             val micFlag = if (keepLiveMicOn) "0" else "1"
             val caps = _audioCapabilities.value
-            val mixCmd = if (caps.tinymixPath != null && caps.halUplinkControlName != null) {
+            val uplinkCmd = if (caps.tinymixPath != null && caps.halUplinkControlName != null) {
                 val safeCtrl = caps.halUplinkControlName.replace("\"", "")
                 "\"${caps.tinymixPath}\" \"$safeCtrl\" $injectFlag 2>/dev/null; "
             } else {
                 ""
             }
+            val micMixerCmd = buildPhysicalMicMixerCommands(mutePhysicalMic = !keepLiveMicOn)
             executeSuCommand(
-                mixCmd +
+                uplinkCmd +
+                    micMixerCmd +
                     "setprop vendor.audio.voice_inject $injectFlag 2>/dev/null; " +
                     "setprop vendor.audio.mic.mute $micFlag 2>/dev/null; true"
             )
@@ -255,14 +342,16 @@ class RootChecker(private val prefs: AppPreferences? = null) {
     suspend fun resetAudioRoutingCleanly() = withContext(Dispatchers.IO) {
         if (!isRootGranted) return@withContext
         val caps = _audioCapabilities.value
-        val mixReset = if (caps.tinymixPath != null && caps.halUplinkControlName != null) {
+        val uplinkReset = if (caps.tinymixPath != null && caps.halUplinkControlName != null) {
             val safeCtrl = caps.halUplinkControlName.replace("\"", "")
             "\"${caps.tinymixPath}\" \"$safeCtrl\" 0 2>/dev/null; "
         } else {
             ""
         }
+        val micMuteCmd = buildPhysicalMicMixerCommands(mutePhysicalMic = true)
         executeSuCommand(
-            mixReset +
+            uplinkReset +
+                micMuteCmd +
                 "setprop vendor.audio.voice_inject 0 2>/dev/null; " +
                 "setprop vendor.audio.mic.mute 1 2>/dev/null; true"
         )

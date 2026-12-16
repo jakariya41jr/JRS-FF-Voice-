@@ -162,4 +162,18 @@ class ExampleUnitTest {
         assertTrue(samples[1] in 28000..32767)
         assertTrue(samples[2] in -32767..-28000)
     }
+
+    @Test
+    fun `root audio parser selects physical mic capture controls and excludes playback controls`() {
+        val tinymixDump = """
+            10\tINT\t1\tADC1 Volume\t18
+            11\tINT\t1\tTX DEC0 Volume\t84
+            12\tINT\t1\tRX0 Digital Volume\t84
+            13\tINT\t1\tSpeaker Boost Volume\t10
+            14\tBOOL\t1\tHPHL Switch\tOn
+        """.trimIndent().replace("\\t", "\t")
+
+        val controls = com.example.system.RootAudioParser.parsePhysicalMicControls(tinymixDump)
+        assertEquals(listOf("ADC1 Volume", "TX DEC0 Volume"), controls.map { it.name })
+    }
 }

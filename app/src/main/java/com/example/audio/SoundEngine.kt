@@ -26,6 +26,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 
@@ -126,8 +127,8 @@ class SoundEngine(
     }
 
     /**
-     * Toggles direct live microphone pass-through ONLY. Keeps soundboard volume steady
-     * and avoids speakerphone feedback loops.
+     * Toggles direct live microphone pass-through ONLY. Keeps soundboard volume steady,
+     * avoids speakerphone feedback loops, and NEVER cuts off or mutes active soundboard routing.
      */
     fun setMyVoiceEnabled(enabled: Boolean): Boolean {
         if (!rootChecker.isRootGranted) {
@@ -135,14 +136,27 @@ class SoundEngine(
             return false
         }
         _myVoiceEnabled.value = enabled
+        val isSoundboardPlaying = _playingCardId.value != null
         try {
             audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
-            audioManager.isMicrophoneMute = !enabled
+            if (enabled && audioManager.isSpeakerphoneOn) {
+                audioManager.isSpeakerphoneOn = false
+            }
+            // Keep AudioFlinger capture open while a soundboard clip is actively routing;
+            // hardware physical mic is muted independently via root tinymix/HAL guard.
+            audioManager.isMicrophoneMute = if (isSoundboardPlaying) false else !enabled
         } catch (_: Throwable) {
         }
         updateRouteState()
         engineScope.launch {
-            rootChecker.applyMicBlockState(blockMic = !enabled)
+            if (isSoundboardPlaying) {
+                rootChecker.applySoundboardInjectionState(
+                    injecting = true,
+                    keepLiveMicOn = enabled
+                )
+            } else {
+                rootChecker.applyMicBlockState(blockMic = !enabled)
+            }
         }
         return true
     }
@@ -176,8 +190,10 @@ class SoundEngine(
 
         try {
             audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
-            // Keep physical mic muted whenever My Voice is OFF to block live mic & prevent feedback loops
-            audioManager.isMicrophoneMute = !_myVoiceEnabled.value
+            // Leave AudioFlinger capture unmuted during active soundboard routing so
+            // Free Fire receives the soundboard stream even when My Voice is OFF
+            // (physical mic is muted independently at root HAL/tinymix level).
+            audioManager.isMicrophoneMute = false
             // Avoid forcing speakerphone on while routing communication voice chat
             if (_myVoiceEnabled.value && audioManager.isSpeakerphoneOn) {
                 audioManager.isSpeakerphoneOn = false
@@ -300,6 +316,13 @@ class SoundEngine(
                 activeTrack = null
             }
             releaseTrack(finishedTrack)
+        }
+        val activeLoopProc = loopbackProcess
+        if (!cancelled.get() && activeLoopProc != null) {
+            try {
+                activeLoopProc.waitFor(220L, TimeUnit.MILLISECONDS)
+            } catch (_: Throwable) {
+            }
         }
         return decodedInfo != null && decodedInfo.totalFrames > 0L
     }

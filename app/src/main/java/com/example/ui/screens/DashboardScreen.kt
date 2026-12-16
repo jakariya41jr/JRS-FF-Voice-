@@ -587,10 +587,11 @@ private fun ControlDeckCard(
 
     val statusText = when (routeState) {
         AudioRouteState.PLAYING_SOUNDBOARD -> {
+            val micSuffix = if (myVoiceEnabled) " + My Voice" else " (Mic Off)"
             when (audioCapabilities.routeMode) {
-                VoiceChatRouteMode.ALSA_LOOPBACK -> "VC Loopback Active: ${playingCardTitle ?: "Sound"}"
-                VoiceChatRouteMode.HAL_INCALL_MIX -> "HAL Uplink Routing: ${playingCardTitle ?: "Sound"}"
-                VoiceChatRouteMode.LOCAL_COMM_FALLBACK -> "Comm Stream Only: ${playingCardTitle ?: "Sound"}"
+                VoiceChatRouteMode.ALSA_LOOPBACK -> "VC Loopback$micSuffix: ${playingCardTitle ?: "Sound"}"
+                VoiceChatRouteMode.HAL_INCALL_MIX -> "HAL Uplink$micSuffix: ${playingCardTitle ?: "Sound"}"
+                VoiceChatRouteMode.LOCAL_COMM_FALLBACK -> "Comm Route$micSuffix: ${playingCardTitle ?: "Sound"}"
                 VoiceChatRouteMode.BLOCKED_NO_ROOT -> "Blocked — Root Required"
             }
         }

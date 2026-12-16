@@ -608,10 +608,11 @@ class FloatingOverlayService : Service() {
                     }
                 }
                 statusTv?.apply {
+                    val micTag = if (myVoice) "+Mic" else "MicOff"
                     val prefix = when (audioCaps.routeMode) {
-                        VoiceChatRouteMode.ALSA_LOOPBACK -> "VC Loopback"
-                        VoiceChatRouteMode.HAL_INCALL_MIX -> "VC Uplink"
-                        VoiceChatRouteMode.LOCAL_COMM_FALLBACK -> "Comm Only"
+                        VoiceChatRouteMode.ALSA_LOOPBACK -> "VC Loop($micTag)"
+                        VoiceChatRouteMode.HAL_INCALL_MIX -> "HAL($micTag)"
+                        VoiceChatRouteMode.LOCAL_COMM_FALLBACK -> "Comm($micTag)"
                         VoiceChatRouteMode.BLOCKED_NO_ROOT -> "No Root"
                     }
                     text = "$prefix: ${playingTitle ?: "Audio"}"
