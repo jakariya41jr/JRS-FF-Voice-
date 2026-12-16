@@ -1,8 +1,17 @@
 package com.example.ui.screens
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -43,6 +52,8 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -52,6 +63,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.backup.ParsedVoicePack
 import com.example.system.RootAccessState
+import com.example.ui.components.pressScale
 import com.example.ui.theme.AmberHighlight
 import com.example.ui.theme.CyanVoice
 import com.example.ui.theme.EmeraldActive
@@ -88,6 +100,34 @@ fun SettingsScreen(
     BackHandler(onBack = onBack)
 
     val isRootGranted = rootState == RootAccessState.GRANTED
+    val backInteraction = remember { MutableInteractionSource() }
+    val checkRootInteraction = remember { MutableInteractionSource() }
+    val overlayInteraction = remember { MutableInteractionSource() }
+    val exportInteraction = remember { MutableInteractionSource() }
+    val importInteraction = remember { MutableInteractionSource() }
+    val webInteraction = remember { MutableInteractionSource() }
+
+    val rootStatusTarget = when (rootState) {
+        RootAccessState.GRANTED -> EmeraldActive
+        RootAccessState.CHECKING -> AmberHighlight
+        RootAccessState.DENIED -> SoftRedStop
+    }
+    val statusColor by animateColorAsState(
+        targetValue = rootStatusTarget,
+        animationSpec = tween(200),
+        label = "settings_root_status_color"
+    )
+    val statusLabel = when (rootState) {
+        RootAccessState.GRANTED -> "GRANTED"
+        RootAccessState.CHECKING -> "CHECKING"
+        RootAccessState.DENIED -> "DENIED"
+    }
+
+    val overlayBtnColor by animateColorAsState(
+        targetValue = if (isOverlayRunning) EmeraldActive else CyanVoice,
+        animationSpec = tween(180),
+        label = "settings_overlay_btn_color"
+    )
 
     Column(
         modifier = modifier
@@ -109,8 +149,10 @@ fun SettingsScreen(
             ) {
                 IconButton(
                     onClick = onBack,
+                    interactionSource = backInteraction,
                     modifier = Modifier
                         .size(48.dp)
+                        .pressScale(backInteraction, pressedScale = 0.90f)
                         .testTag("settings_back_button")
                 ) {
                     Icon(
@@ -141,7 +183,9 @@ fun SettingsScreen(
                 shape = RoundedCornerShape(18.dp),
                 color = MutedSurface,
                 border = BorderStroke(1.dp, MutedBorder),
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .animateContentSize(tween(180))
             ) {
                 Column(
                     modifier = Modifier.padding(16.dp),
@@ -156,17 +200,12 @@ fun SettingsScreen(
                             Icon(
                                 imageVector = Icons.Filled.Security,
                                 contentDescription = "Root Permission",
-                                tint = if (isRootGranted) EmeraldActive else SoftRedStop
+                                tint = statusColor
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text("Root Permission (su)", style = MaterialTheme.typography.titleMedium)
                         }
 
-                        val (statusLabel, statusColor) = when (rootState) {
-                            RootAccessState.GRANTED -> "GRANTED" to EmeraldActive
-                            RootAccessState.CHECKING -> "CHECKING" to AmberHighlight
-                            RootAccessState.DENIED -> "DENIED" to SoftRedStop
-                        }
                         Surface(
                             shape = RoundedCornerShape(8.dp),
                             color = statusColor.copy(alpha = 0.16f),
@@ -194,6 +233,7 @@ fun SettingsScreen(
 
                     Button(
                         onClick = onCheckRoot,
+                        interactionSource = checkRootInteraction,
                         colors = ButtonDefaults.buttonColors(
                             containerColor = if (isRootGranted) MutedCard else SoftRedStop,
                             contentColor = if (isRootGranted) CyanVoice else Color.White
@@ -203,6 +243,7 @@ fun SettingsScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(min = 48.dp)
+                            .pressScale(checkRootInteraction)
                             .testTag("settings_recheck_root_button")
                     ) {
                         Icon(Icons.Filled.Refresh, contentDescription = "Re-check Root")
@@ -274,26 +315,30 @@ fun SettingsScreen(
                             if (!hasOverlayPermission) {
                                 OutlinedButton(
                                     onClick = onRequestOverlayPermission,
+                                    interactionSource = overlayInteraction,
                                     enabled = isRootGranted,
                                     shape = RoundedCornerShape(12.dp),
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .heightIn(min = 48.dp)
+                                        .pressScale(overlayInteraction)
                                 ) {
                                     Text("Grant Overlay Permission")
                                 }
                             } else {
                                 Button(
                                     onClick = onToggleOverlay,
+                                    interactionSource = overlayInteraction,
                                     enabled = isRootGranted,
                                     colors = ButtonDefaults.buttonColors(
-                                        containerColor = if (isOverlayRunning) EmeraldActive else CyanVoice,
+                                        containerColor = overlayBtnColor,
                                         contentColor = Color(0xFF061318)
                                     ),
                                     shape = RoundedCornerShape(12.dp),
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .heightIn(min = 48.dp)
+                                        .pressScale(overlayInteraction)
                                         .testTag("settings_overlay_toggle_button")
                                 ) {
                                     Text(
@@ -307,12 +352,14 @@ fun SettingsScreen(
                 }
             }
 
-            // 2. Voice Pack Import & Export Section (.jrsff)
+            // 2. Voice Pack Import & Export Section (.jrsff / .isfile)
             Surface(
                 shape = RoundedCornerShape(18.dp),
                 color = MutedSurface,
                 border = BorderStroke(1.dp, MutedBorder),
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .animateContentSize(tween(180))
             ) {
                 Column(
                     modifier = Modifier.padding(16.dp),
@@ -334,7 +381,11 @@ fun SettingsScreen(
                         color = MutedText
                     )
 
-                    if (isPackBusy) {
+                    AnimatedVisibility(
+                        visible = isPackBusy,
+                        enter = fadeIn(tween(150)) + expandVertically(tween(160)),
+                        exit = fadeOut(tween(120)) + shrinkVertically(tween(140))
+                    ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -354,6 +405,7 @@ fun SettingsScreen(
                     ) {
                         Button(
                             onClick = onExportVoicePackClick,
+                            interactionSource = exportInteraction,
                             enabled = !isPackBusy && totalCardCount > 0,
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = VioletPlaying,
@@ -363,6 +415,7 @@ fun SettingsScreen(
                             modifier = Modifier
                                 .weight(1f)
                                 .heightIn(min = 48.dp)
+                                .pressScale(exportInteraction)
                                 .testTag("export_voice_pack_button")
                         ) {
                             Icon(Icons.Filled.Upload, contentDescription = "Export Pack", modifier = Modifier.size(18.dp))
@@ -372,11 +425,13 @@ fun SettingsScreen(
 
                         OutlinedButton(
                             onClick = onImportVoicePackClick,
+                            interactionSource = importInteraction,
                             enabled = !isPackBusy,
                             shape = RoundedCornerShape(12.dp),
                             modifier = Modifier
                                 .weight(1f)
                                 .heightIn(min = 48.dp)
+                                .pressScale(importInteraction)
                                 .testTag("import_voice_pack_button")
                         ) {
                             Icon(Icons.Filled.Download, contentDescription = "Import Pack", modifier = Modifier.size(18.dp))
@@ -463,8 +518,10 @@ fun SettingsScreen(
                     }
                     IconButton(
                         onClick = onOpenDeveloperLink,
+                        interactionSource = webInteraction,
                         modifier = Modifier
                             .size(48.dp)
+                            .pressScale(webInteraction, pressedScale = 0.90f)
                             .clip(CircleShape)
                             .background(MutedCard)
                             .testTag("settings_developer_icon_button")

@@ -1,12 +1,20 @@
 package com.example.ui.screens
 
-import android.graphics.BitmapFactory
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -20,8 +28,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -29,19 +39,12 @@ import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Equalizer
 import androidx.compose.material.icons.filled.GraphicEq
-import androidx.compose.material.icons.filled.HideImage
-import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
-import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Public
-import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Security
@@ -49,13 +52,10 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.VideoFile
 import androidx.compose.material.icons.filled.Warning
-import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
@@ -75,16 +75,12 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -92,6 +88,8 @@ import androidx.compose.ui.unit.dp
 import com.example.audio.AudioRouteState
 import com.example.data.db.SoundCardEntity
 import com.example.system.RootAccessState
+import com.example.ui.components.SoundGridCard
+import com.example.ui.components.pressScale
 import com.example.ui.theme.AmberHighlight
 import com.example.ui.theme.CyanVoice
 import com.example.ui.theme.EmeraldActive
@@ -101,9 +99,6 @@ import com.example.ui.theme.MutedSurface
 import com.example.ui.theme.MutedText
 import com.example.ui.theme.SoftRedStop
 import com.example.ui.theme.VioletPlaying
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
-import java.io.File
 import kotlin.math.roundToInt
 
 @Composable
@@ -152,7 +147,6 @@ fun DashboardScreen(
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
     ) {
-        // Top Bar: App Title ("JRS FF Voice"), Root Status Badge, Developer Credit ("Md Jakariya Hasan"), Website Icon, Settings Icon
         TopBarSection(
             rootState = rootState,
             onRetryRoot = onRetryRoot,
@@ -160,65 +154,72 @@ fun DashboardScreen(
             onOpenSettings = onOpenSettings
         )
 
-        LazyColumn(
+        LazyVerticalGrid(
+            columns = GridCells.Fixed(3),
             modifier = Modifier
                 .fillMaxSize()
                 .navigationBarsPadding(),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            if (!isRootGranted) {
-                item {
-                    RootRequiredBanner(
-                        isChecking = rootState == RootAccessState.CHECKING,
-                        onRetryRoot = onRetryRoot
+            item(span = { GridItemSpan(maxLineSpan) }) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    AnimatedVisibility(
+                        visible = !isRootGranted,
+                        enter = fadeIn(tween(180)) + expandVertically(tween(200)),
+                        exit = fadeOut(tween(140)) + shrinkVertically(tween(180))
+                    ) {
+                        RootRequiredBanner(
+                            isChecking = rootState == RootAccessState.CHECKING,
+                            onRetryRoot = onRetryRoot
+                        )
+                    }
+
+                    AnimatedVisibility(
+                        visible = isRootGranted && !hasOverlayPermission,
+                        enter = fadeIn(tween(180)) + expandVertically(tween(200)),
+                        exit = fadeOut(tween(140)) + shrinkVertically(tween(180))
+                    ) {
+                        OverlayPermissionBanner(
+                            onRequestOverlayPermission = onRequestOverlayPermission
+                        )
+                    }
+
+                    ControlDeckCard(
+                        isRootGranted = isRootGranted,
+                        isOverlayRunning = isOverlayRunning,
+                        myVoiceEnabled = myVoiceEnabled,
+                        routeState = routeState,
+                        playingCardTitle = playingCardTitle,
+                        playbackProgress = playbackProgress,
+                        onToggleOverlay = onToggleOverlay,
+                        onMyVoiceChange = onMyVoiceChange,
+                        onStopAll = onStopAll
+                    )
+
+                    SoundLibraryHeader(
+                        volume = volume,
+                        normalizeVolume = normalizeVolume,
+                        isImporting = isImporting,
+                        searchQuery = searchQuery,
+                        pinnedOnly = pinnedOnly,
+                        totalVisibleCount = cards.size,
+                        onVolumeChange = onVolumeChange,
+                        onAddAudioClick = { showAddAudioDialog = true },
+                        onSearchChange = onSearchChange,
+                        onPinnedFilterChange = onPinnedFilterChange
                     )
                 }
-            } else if (!hasOverlayPermission) {
-                item {
-                    OverlayPermissionBanner(
-                        onRequestOverlayPermission = onRequestOverlayPermission
-                    )
-                }
-            }
-
-            // Control Card: Start Floating Panel / Stop Overlay, My Voice Toggle (default OFF), Stop All
-            item {
-                ControlDeckCard(
-                    isRootGranted = isRootGranted,
-                    isOverlayRunning = isOverlayRunning,
-                    myVoiceEnabled = myVoiceEnabled,
-                    routeState = routeState,
-                    playingCardTitle = playingCardTitle,
-                    playbackProgress = playbackProgress,
-                    onToggleOverlay = onToggleOverlay,
-                    onMyVoiceChange = onMyVoiceChange,
-                    onStopAll = onStopAll
-                )
-            }
-
-            // Sound Library Header: Add Audio, Steady Volume Slider, Search, Filter
-            item {
-                SoundLibraryHeader(
-                    volume = volume,
-                    normalizeVolume = normalizeVolume,
-                    isImporting = isImporting,
-                    searchQuery = searchQuery,
-                    pinnedOnly = pinnedOnly,
-                    onVolumeChange = onVolumeChange,
-                    onAddAudioClick = { showAddAudioDialog = true },
-                    onSearchChange = onSearchChange,
-                    onPinnedFilterChange = onPinnedFilterChange
-                )
             }
 
             if (cards.isEmpty()) {
-                item {
+                item(span = { GridItemSpan(maxLineSpan) }) {
                     EmptyLibraryCard(onAddAudioClick = { showAddAudioDialog = true })
                 }
             } else {
                 items(cards, key = { it.id }) { card ->
-                    SoundLibraryRow(
+                    SoundGridCard(
                         card = card,
                         isPlaying = card.id == playingCardId,
                         playbackProgress = if (card.id == playingCardId) playbackProgress else 0f,
@@ -231,7 +232,8 @@ fun DashboardScreen(
                             renamingCard = card
                             renameInput = card.title
                         },
-                        onDeleteClick = { onDeleteCard(card) }
+                        onDeleteClick = { onDeleteCard(card) },
+                        modifier = Modifier.animateItem()
                     )
                 }
             }
@@ -293,6 +295,26 @@ private fun TopBarSection(
     onOpenDeveloperLink: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
+    val badgeInteraction = remember { MutableInteractionSource() }
+    val webInteraction = remember { MutableInteractionSource() }
+    val settingsInteraction = remember { MutableInteractionSource() }
+
+    val badgeTargetColor = when (rootState) {
+        RootAccessState.GRANTED -> EmeraldActive
+        RootAccessState.CHECKING -> AmberHighlight
+        RootAccessState.DENIED -> SoftRedStop
+    }
+    val badgeColor by animateColorAsState(
+        targetValue = badgeTargetColor,
+        animationSpec = tween(200),
+        label = "root_badge_color"
+    )
+    val badgeText = when (rootState) {
+        RootAccessState.GRANTED -> "ROOT OK"
+        RootAccessState.CHECKING -> "CHECKING"
+        RootAccessState.DENIED -> "NO ROOT"
+    }
+
     Surface(
         color = MutedSurface,
         border = BorderStroke(1.dp, MutedBorder),
@@ -302,7 +324,7 @@ private fun TopBarSection(
             modifier = Modifier
                 .fillMaxWidth()
                 .statusBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 12.dp),
+                .padding(horizontal = 14.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
@@ -319,18 +341,18 @@ private fun TopBarSection(
                         overflow = TextOverflow.Ellipsis
                     )
 
-                    val (badgeText, badgeColor) = when (rootState) {
-                        RootAccessState.GRANTED -> "ROOT OK" to EmeraldActive
-                        RootAccessState.CHECKING -> "CHECKING" to AmberHighlight
-                        RootAccessState.DENIED -> "NO ROOT" to SoftRedStop
-                    }
                     Surface(
                         shape = RoundedCornerShape(8.dp),
                         color = badgeColor.copy(alpha = 0.16f),
                         border = BorderStroke(1.dp, badgeColor),
                         modifier = Modifier
+                            .pressScale(badgeInteraction, pressedScale = 0.93f)
                             .clip(RoundedCornerShape(8.dp))
-                            .clickable(onClick = onRetryRoot)
+                            .clickable(
+                                interactionSource = badgeInteraction,
+                                indication = androidx.compose.material3.ripple(),
+                                onClick = onRetryRoot
+                            )
                             .testTag("root_status_badge")
                     ) {
                         Text(
@@ -356,8 +378,10 @@ private fun TopBarSection(
                 // Clean icon button that opens developer link with zero visible URL text
                 IconButton(
                     onClick = onOpenDeveloperLink,
+                    interactionSource = webInteraction,
                     modifier = Modifier
                         .size(48.dp)
+                        .pressScale(webInteraction, pressedScale = 0.90f)
                         .clip(CircleShape)
                         .background(MutedCard)
                         .testTag("developer_link_icon_button")
@@ -371,8 +395,10 @@ private fun TopBarSection(
 
                 IconButton(
                     onClick = onOpenSettings,
+                    interactionSource = settingsInteraction,
                     modifier = Modifier
                         .size(48.dp)
+                        .pressScale(settingsInteraction, pressedScale = 0.90f)
                         .clip(CircleShape)
                         .background(MutedCard)
                         .testTag("open_settings_button")
@@ -393,6 +419,8 @@ private fun RootRequiredBanner(
     isChecking: Boolean,
     onRetryRoot: () -> Unit
 ) {
+    val retryInteraction = remember { MutableInteractionSource() }
+
     Surface(
         shape = RoundedCornerShape(16.dp),
         color = SoftRedStop.copy(alpha = 0.14f),
@@ -425,10 +453,12 @@ private fun RootRequiredBanner(
             )
             Button(
                 onClick = onRetryRoot,
+                interactionSource = retryInteraction,
                 colors = ButtonDefaults.buttonColors(containerColor = SoftRedStop),
                 shape = RoundedCornerShape(12.dp),
                 modifier = Modifier
                     .heightIn(min = 48.dp)
+                    .pressScale(retryInteraction)
                     .testTag("retry_root_button")
             ) {
                 Icon(Icons.Filled.Refresh, contentDescription = "Check Root")
@@ -443,6 +473,8 @@ private fun RootRequiredBanner(
 private fun OverlayPermissionBanner(
     onRequestOverlayPermission: () -> Unit
 ) {
+    val grantInteraction = remember { MutableInteractionSource() }
+
     Surface(
         shape = RoundedCornerShape(16.dp),
         color = AmberHighlight.copy(alpha = 0.14f),
@@ -474,6 +506,7 @@ private fun OverlayPermissionBanner(
             Spacer(modifier = Modifier.width(8.dp))
             Button(
                 onClick = onRequestOverlayPermission,
+                interactionSource = grantInteraction,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = AmberHighlight,
                     contentColor = Color(0xFF11151B)
@@ -481,6 +514,7 @@ private fun OverlayPermissionBanner(
                 shape = RoundedCornerShape(12.dp),
                 modifier = Modifier
                     .heightIn(min = 48.dp)
+                    .pressScale(grantInteraction)
                     .testTag("grant_overlay_permission_button")
             ) {
                 Text("Grant", fontWeight = FontWeight.Bold)
@@ -501,11 +535,50 @@ private fun ControlDeckCard(
     onMyVoiceChange: (Boolean) -> Unit,
     onStopAll: () -> Unit
 ) {
-    val statusColor = when (routeState) {
+    val overlayInteraction = remember { MutableInteractionSource() }
+    val stopInteraction = remember { MutableInteractionSource() }
+
+    val targetStatusColor = when (routeState) {
         AudioRouteState.PLAYING_SOUNDBOARD -> VioletPlaying
         AudioRouteState.MY_VOICE_ON -> CyanVoice
         AudioRouteState.IDLE_MIC_BLOCKED -> MutedText
     }
+    val statusColor by animateColorAsState(
+        targetValue = targetStatusColor,
+        animationSpec = tween(200),
+        label = "status_color"
+    )
+    val statusBg by animateColorAsState(
+        targetValue = if (routeState == AudioRouteState.IDLE_MIC_BLOCKED) MutedCard else targetStatusColor.copy(alpha = 0.16f),
+        animationSpec = tween(200),
+        label = "status_bg"
+    )
+    val statusBorder by animateColorAsState(
+        targetValue = if (routeState == AudioRouteState.IDLE_MIC_BLOCKED) MutedBorder else targetStatusColor,
+        animationSpec = tween(200),
+        label = "status_border"
+    )
+
+    val myVoiceBg by animateColorAsState(
+        targetValue = if (myVoiceEnabled) CyanVoice.copy(alpha = 0.14f) else MutedCard,
+        animationSpec = tween(180),
+        label = "my_voice_bg"
+    )
+    val myVoiceBorder by animateColorAsState(
+        targetValue = if (myVoiceEnabled) EmeraldActive else MutedBorder,
+        animationSpec = tween(180),
+        label = "my_voice_border"
+    )
+    val overlayBtnBg by animateColorAsState(
+        targetValue = if (isOverlayRunning) EmeraldActive else MutedCard,
+        animationSpec = tween(180),
+        label = "overlay_btn_bg"
+    )
+    val overlayBtnContent by animateColorAsState(
+        targetValue = if (isOverlayRunning) Color(0xFF051A12) else MaterialTheme.colorScheme.onSurface,
+        animationSpec = tween(180),
+        label = "overlay_btn_content"
+    )
 
     val statusText = when (routeState) {
         AudioRouteState.PLAYING_SOUNDBOARD -> "Injecting Clip: ${playingCardTitle ?: "Sound"}"
@@ -517,64 +590,75 @@ private fun ControlDeckCard(
         shape = RoundedCornerShape(20.dp),
         color = MutedSurface,
         border = BorderStroke(1.dp, MutedBorder),
-        modifier = Modifier.fillMaxWidth()
+        modifier = Modifier
+            .fillMaxWidth()
+            .animateContentSize(animationSpec = tween(180))
     ) {
         Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Surface(
                 shape = RoundedCornerShape(12.dp),
-                color = if (routeState == AudioRouteState.IDLE_MIC_BLOCKED) MutedCard else statusColor.copy(alpha = 0.16f),
-                border = BorderStroke(
-                    1.dp,
-                    if (routeState == AudioRouteState.IDLE_MIC_BLOCKED) MutedBorder else statusColor
-                ),
+                color = statusBg,
+                border = BorderStroke(1.dp, statusBorder),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(12.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            imageVector = when (routeState) {
-                                AudioRouteState.PLAYING_SOUNDBOARD -> Icons.Filled.GraphicEq
-                                AudioRouteState.MY_VOICE_ON -> Icons.Filled.Mic
-                                AudioRouteState.IDLE_MIC_BLOCKED -> Icons.Filled.MicOff
-                            },
-                            contentDescription = statusText,
-                            tint = statusColor,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = statusText,
-                            style = MaterialTheme.typography.labelLarge,
-                            color = statusColor,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                    AnimatedContent(
+                        targetState = routeState to statusText,
+                        transitionSpec = {
+                            fadeIn(tween(150)).togetherWith(fadeOut(tween(120)))
+                        },
+                        label = "route_status_content"
+                    ) { (state, labelText) ->
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = when (state) {
+                                    AudioRouteState.PLAYING_SOUNDBOARD -> Icons.Filled.GraphicEq
+                                    AudioRouteState.MY_VOICE_ON -> Icons.Filled.Mic
+                                    AudioRouteState.IDLE_MIC_BLOCKED -> Icons.Filled.MicOff
+                                },
+                                contentDescription = labelText,
+                                tint = statusColor,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = labelText,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = statusColor,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
-                    if (routeState == AudioRouteState.PLAYING_SOUNDBOARD) {
-                        Spacer(modifier = Modifier.height(8.dp))
-                        LinearProgressIndicator(
-                            progress = { playbackProgress },
-                            color = VioletPlaying,
-                            trackColor = MutedBorder,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(6.dp)
-                                .clip(RoundedCornerShape(3.dp))
-                        )
+
+                    AnimatedVisibility(
+                        visible = routeState == AudioRouteState.PLAYING_SOUNDBOARD,
+                        enter = fadeIn(tween(150)) + expandVertically(tween(160)),
+                        exit = fadeOut(tween(120)) + shrinkVertically(tween(140))
+                    ) {
+                        Column {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            LinearProgressIndicator(
+                                progress = { playbackProgress },
+                                color = VioletPlaying,
+                                trackColor = MutedBorder,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp)
+                                    .clip(RoundedCornerShape(3.dp))
+                            )
+                        }
                     }
                 }
             }
 
             Surface(
                 shape = RoundedCornerShape(14.dp),
-                color = if (myVoiceEnabled) CyanVoice.copy(alpha = 0.14f) else MutedCard,
-                border = BorderStroke(
-                    1.dp,
-                    if (myVoiceEnabled) EmeraldActive else MutedBorder
-                ),
+                color = myVoiceBg,
+                border = BorderStroke(1.dp, myVoiceBorder),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
@@ -590,12 +674,18 @@ private fun ControlDeckCard(
                             style = MaterialTheme.typography.titleMedium,
                             color = if (myVoiceEnabled) CyanVoice else MaterialTheme.colorScheme.onSurface
                         )
-                        Text(
-                            text = if (myVoiceEnabled) "Live microphone passes to Free Fire voice chat"
-                            else "Blocked — direct microphone voice will not go out",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = if (myVoiceEnabled) EmeraldActive else MutedText
-                        )
+                        AnimatedContent(
+                            targetState = myVoiceEnabled,
+                            transitionSpec = { fadeIn(tween(140)).togetherWith(fadeOut(tween(100))) },
+                            label = "my_voice_subtitle"
+                        ) { enabled ->
+                            Text(
+                                text = if (enabled) "Live microphone passes to Free Fire voice chat"
+                                else "Blocked — direct microphone voice will not go out",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = if (enabled) EmeraldActive else MutedText
+                            )
+                        }
                     }
                     Spacer(modifier = Modifier.width(10.dp))
                     Switch(
@@ -620,10 +710,11 @@ private fun ControlDeckCard(
             ) {
                 Button(
                     onClick = onToggleOverlay,
+                    interactionSource = overlayInteraction,
                     enabled = isRootGranted,
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = if (isOverlayRunning) EmeraldActive else MutedCard,
-                        contentColor = if (isOverlayRunning) Color(0xFF051A12) else MaterialTheme.colorScheme.onSurface,
+                        containerColor = overlayBtnBg,
+                        contentColor = overlayBtnContent,
                         disabledContainerColor = MutedCard.copy(alpha = 0.5f),
                         disabledContentColor = MutedText
                     ),
@@ -632,6 +723,7 @@ private fun ControlDeckCard(
                     modifier = Modifier
                         .weight(1.35f)
                         .heightIn(min = 50.dp)
+                        .pressScale(overlayInteraction)
                         .testTag("floating_panel_button")
                 ) {
                     Icon(
@@ -649,6 +741,7 @@ private fun ControlDeckCard(
 
                 Button(
                     onClick = onStopAll,
+                    interactionSource = stopInteraction,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = SoftRedStop,
                         contentColor = Color.White
@@ -657,6 +750,7 @@ private fun ControlDeckCard(
                     modifier = Modifier
                         .weight(0.95f)
                         .heightIn(min = 50.dp)
+                        .pressScale(stopInteraction)
                         .testTag("stop_all_button")
                 ) {
                     Icon(
@@ -679,16 +773,23 @@ private fun SoundLibraryHeader(
     isImporting: Boolean,
     searchQuery: String,
     pinnedOnly: Boolean,
+    totalVisibleCount: Int,
     onVolumeChange: (Float) -> Unit,
     onAddAudioClick: () -> Unit,
     onSearchChange: (String) -> Unit,
     onPinnedFilterChange: (Boolean) -> Unit
 ) {
+    val addAudioInteraction = remember { MutableInteractionSource() }
+    val allTabInteraction = remember { MutableInteractionSource() }
+    val pinnedTabInteraction = remember { MutableInteractionSource() }
+
     Surface(
         shape = RoundedCornerShape(18.dp),
         color = MutedSurface,
         border = BorderStroke(1.dp, MutedBorder),
-        modifier = Modifier.fillMaxWidth()
+        modifier = Modifier
+            .fillMaxWidth()
+            .animateContentSize(tween(160))
     ) {
         Column(
             modifier = Modifier.padding(14.dp),
@@ -704,10 +805,14 @@ private fun SoundLibraryHeader(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
-                        text = "Sound Library",
+                        text = "Sound Library ($totalVisibleCount)",
                         style = MaterialTheme.typography.titleMedium
                     )
-                    if (normalizeVolume) {
+                    AnimatedVisibility(
+                        visible = normalizeVolume,
+                        enter = fadeIn(tween(150)),
+                        exit = fadeOut(tween(120))
+                    ) {
                         Surface(
                             shape = RoundedCornerShape(6.dp),
                             color = EmeraldActive.copy(alpha = 0.14f),
@@ -736,6 +841,7 @@ private fun SoundLibraryHeader(
 
                 Button(
                     onClick = onAddAudioClick,
+                    interactionSource = addAudioInteraction,
                     enabled = !isImporting,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = VioletPlaying,
@@ -744,6 +850,7 @@ private fun SoundLibraryHeader(
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier
                         .heightIn(min = 48.dp)
+                        .pressScale(addAudioInteraction)
                         .testTag("add_audio_button")
                 ) {
                     if (isImporting) {
@@ -821,208 +928,28 @@ private fun SoundLibraryHeader(
                 FilterChip(
                     selected = !pinnedOnly,
                     onClick = { onPinnedFilterChange(false) },
+                    interactionSource = allTabInteraction,
                     label = { Text("All Sounds") },
                     colors = FilterChipDefaults.filterChipColors(
                         selectedContainerColor = CyanVoice,
                         selectedLabelColor = Color(0xFF061318)
                     ),
-                    modifier = Modifier.heightIn(min = 48.dp)
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .pressScale(allTabInteraction, pressedScale = 0.96f)
                 )
                 FilterChip(
                     selected = pinnedOnly,
                     onClick = { onPinnedFilterChange(true) },
+                    interactionSource = pinnedTabInteraction,
                     label = { Text("Pinned to Overlay") },
                     colors = FilterChipDefaults.filterChipColors(
                         selectedContainerColor = AmberHighlight,
                         selectedLabelColor = Color(0xFF11151B)
                     ),
-                    modifier = Modifier.heightIn(min = 48.dp)
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun SoundLibraryRow(
-    card: SoundCardEntity,
-    isPlaying: Boolean,
-    playbackProgress: Float,
-    isRootGranted: Boolean,
-    onPlayStop: () -> Unit,
-    onTogglePin: () -> Unit,
-    onSetCoverClick: () -> Unit,
-    onRemoveCoverClick: () -> Unit,
-    onRenameClick: () -> Unit,
-    onDeleteClick: () -> Unit
-) {
-    var menuExpanded by remember { mutableStateOf(false) }
-
-    val thumbBitmap by produceState<ImageBitmap?>(initialValue = null, card.thumbnailPath) {
-        val path = card.thumbnailPath
-        value = if (!path.isNullOrBlank() && File(path).exists()) {
-            withContext(Dispatchers.IO) {
-                runCatching { BitmapFactory.decodeFile(path)?.asImageBitmap() }.getOrNull()
-            }
-        } else {
-            null
-        }
-    }
-
-    Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = if (isPlaying) VioletPlaying.copy(alpha = 0.22f) else MutedCard,
-        border = BorderStroke(
-            if (isPlaying) 1.5.dp else 1.dp,
-            if (isPlaying) VioletPlaying else MutedBorder
-        ),
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .clickable(enabled = isRootGranted, onClick = onPlayStop)
-            .testTag("sound_item_${card.id}")
-    ) {
-        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                // Custom Cover Thumbnail or Visual Preview Badge with Play/Stop overlay
-                Box(
                     modifier = Modifier
-                        .size(48.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(if (isPlaying) VioletPlaying else MutedSurface),
-                    contentAlignment = Alignment.Center
-                ) {
-                    val bmp = thumbBitmap
-                    if (bmp != null) {
-                        Image(
-                            bitmap = bmp,
-                            contentDescription = card.title,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize()
-                        )
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .background(
-                                    if (isPlaying) VioletPlaying.copy(alpha = 0.65f)
-                                    else Color.Black.copy(alpha = 0.35f)
-                                ),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = if (isPlaying) Icons.Filled.Stop else Icons.Filled.PlayArrow,
-                                contentDescription = if (isPlaying) "Stop" else "Play",
-                                tint = Color.White
-                            )
-                        }
-                    } else {
-                        Icon(
-                            imageVector = if (isPlaying) Icons.Filled.Stop else Icons.Filled.PlayArrow,
-                            contentDescription = if (isPlaying) "Stop" else "Play",
-                            tint = if (isPlaying) Color.White else if (isRootGranted) CyanVoice else MutedText
-                        )
-                    }
-                }
-
-                Spacer(modifier = Modifier.width(12.dp))
-
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = card.title,
-                        style = MaterialTheme.typography.titleMedium,
-                        color = if (isPlaying) Color.White else MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    val secText = if (card.durationMs > 0) String.format(" • %.1fs", card.durationMs / 1000f) else ""
-                    Text(
-                        text = if (isPlaying) "Playing in Voice Stream" else "${card.format}$secText",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = if (isPlaying) AmberHighlight else MutedText
-                    )
-                }
-
-                IconButton(
-                    onClick = onTogglePin,
-                    modifier = Modifier
-                        .size(48.dp)
-                        .testTag("pin_sound_${card.id}")
-                ) {
-                    Icon(
-                        imageVector = if (card.isPinned) Icons.Filled.PushPin else Icons.Outlined.PushPin,
-                        contentDescription = "Pin to Floating Panel",
-                        tint = if (card.isPinned) AmberHighlight else MutedText
-                    )
-                }
-
-                Box {
-                    IconButton(
-                        onClick = { menuExpanded = true },
-                        modifier = Modifier.size(48.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.MoreVert,
-                            contentDescription = "More",
-                            tint = MutedText
-                        )
-                    }
-                    DropdownMenu(
-                        expanded = menuExpanded,
-                        onDismissRequest = { menuExpanded = false }
-                    ) {
-                        DropdownMenuItem(
-                            text = { Text("Set Cover Image") },
-                            leadingIcon = { Icon(Icons.Filled.Image, contentDescription = "Set Cover Image") },
-                            onClick = {
-                                menuExpanded = false
-                                onSetCoverClick()
-                            }
-                        )
-                        if (!card.thumbnailPath.isNullOrBlank()) {
-                            DropdownMenuItem(
-                                text = { Text("Remove Cover") },
-                                leadingIcon = { Icon(Icons.Filled.HideImage, contentDescription = "Remove Cover") },
-                                onClick = {
-                                    menuExpanded = false
-                                    onRemoveCoverClick()
-                                }
-                            )
-                        }
-                        DropdownMenuItem(
-                            text = { Text("Rename") },
-                            leadingIcon = { Icon(Icons.Filled.Edit, contentDescription = "Rename") },
-                            onClick = {
-                                menuExpanded = false
-                                onRenameClick()
-                            }
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Delete", color = SoftRedStop) },
-                            leadingIcon = {
-                                Icon(Icons.Filled.Delete, contentDescription = "Delete", tint = SoftRedStop)
-                            },
-                            onClick = {
-                                menuExpanded = false
-                                onDeleteClick()
-                            }
-                        )
-                    }
-                }
-            }
-
-            if (isPlaying) {
-                Spacer(modifier = Modifier.height(8.dp))
-                LinearProgressIndicator(
-                    progress = { playbackProgress },
-                    color = AmberHighlight,
-                    trackColor = MutedBorder,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(4.dp)
-                        .clip(RoundedCornerShape(2.dp))
+                        .heightIn(min = 48.dp)
+                        .pressScale(pinnedTabInteraction, pressedScale = 0.96f)
                 )
             }
         }
@@ -1035,6 +962,9 @@ private fun AddAudioDialog(
     onImportAudioFiles: () -> Unit,
     onExtractFromVideo: () -> Unit
 ) {
+    val audioInteraction = remember { MutableInteractionSource() }
+    val videoInteraction = remember { MutableInteractionSource() }
+
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = MutedSurface,
@@ -1047,8 +977,13 @@ private fun AddAudioDialog(
                     border = BorderStroke(1.dp, MutedBorder),
                     modifier = Modifier
                         .fillMaxWidth()
+                        .pressScale(audioInteraction)
                         .clip(RoundedCornerShape(14.dp))
-                        .clickable(onClick = onImportAudioFiles)
+                        .clickable(
+                            interactionSource = audioInteraction,
+                            indication = androidx.compose.material3.ripple(),
+                            onClick = onImportAudioFiles
+                        )
                         .testTag("import_multi_audio_option")
                 ) {
                     Row(
@@ -1078,8 +1013,13 @@ private fun AddAudioDialog(
                     border = BorderStroke(1.dp, MutedBorder),
                     modifier = Modifier
                         .fillMaxWidth()
+                        .pressScale(videoInteraction)
                         .clip(RoundedCornerShape(14.dp))
-                        .clickable(onClick = onExtractFromVideo)
+                        .clickable(
+                            interactionSource = videoInteraction,
+                            indication = androidx.compose.material3.ripple(),
+                            onClick = onExtractFromVideo
+                        )
                         .testTag("extract_video_audio_option")
                 ) {
                     Row(
@@ -1115,6 +1055,8 @@ private fun AddAudioDialog(
 
 @Composable
 private fun EmptyLibraryCard(onAddAudioClick: () -> Unit) {
+    val addInteraction = remember { MutableInteractionSource() }
+
     Surface(
         shape = RoundedCornerShape(18.dp),
         color = MutedCard,
@@ -1139,8 +1081,11 @@ private fun EmptyLibraryCard(onAddAudioClick: () -> Unit) {
             )
             OutlinedButton(
                 onClick = onAddAudioClick,
+                interactionSource = addInteraction,
                 shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.heightIn(min = 48.dp)
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .pressScale(addInteraction)
             ) {
                 Icon(Icons.Filled.Add, contentDescription = null)
                 Spacer(modifier = Modifier.width(6.dp))

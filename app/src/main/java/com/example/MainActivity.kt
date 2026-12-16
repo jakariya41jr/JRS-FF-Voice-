@@ -14,6 +14,13 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -207,82 +214,95 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
             snackbarHost = { SnackbarHost(hostState = snackbarHostState) }
         ) { innerPadding ->
-            if (showSettings) {
-                SettingsScreen(
-                    rootState = rootState,
-                    hasOverlayPermission = hasOverlayPermission,
-                    isOverlayRunning = isOverlayRunning,
-                    rootHalGuard = rootHalGuard,
-                    normalizeVolume = normalizeVolume,
-                    totalCardCount = allCards.size,
-                    isPackBusy = isPackBusy,
-                    pendingVoicePack = pendingVoicePack,
-                    onBack = { showSettings = false },
-                    onCheckRoot = viewModel::checkRootOnLaunch,
-                    onRequestOverlayPermission = ::requestOverlayPermission,
-                    onToggleOverlay = ::toggleFloatingPanel,
-                    onRootHalGuardChange = viewModel::setRootHalGuard,
-                    onNormalizeVolumeChange = viewModel::setNormalizeVolume,
-                    onExportVoicePackClick = {
-                        exportPackLauncher.launch("jrs_ff_voice_pack.jrsff")
-                    },
-                    onImportVoicePackClick = {
-                        importPackLauncher.launch(arrayOf("*/*"))
-                    },
-                    onConfirmMergePack = viewModel::confirmMergeVoicePack,
-                    onDismissPendingPack = viewModel::dismissPendingVoicePack,
-                    onOpenDeveloperLink = ::openDeveloperWebsite,
-                    modifier = Modifier.padding(innerPadding)
-                )
-            } else {
-                DashboardScreen(
-                    rootState = rootState,
-                    hasOverlayPermission = hasOverlayPermission,
-                    isOverlayRunning = isOverlayRunning,
-                    myVoiceEnabled = myVoiceEnabled,
-                    routeState = routeState,
-                    playingCardId = playingCardId,
-                    playingCardTitle = playingCardTitle,
-                    playbackProgress = playbackProgress,
-                    volume = volume,
-                    normalizeVolume = normalizeVolume,
-                    isImporting = isImporting,
-                    searchQuery = searchQuery,
-                    pinnedOnly = pinnedOnly,
-                    cards = cards,
-                    onRetryRoot = viewModel::checkRootOnLaunch,
-                    onOpenDeveloperLink = ::openDeveloperWebsite,
-                    onOpenSettings = { showSettings = true },
-                    onRequestOverlayPermission = ::requestOverlayPermission,
-                    onToggleOverlay = ::toggleFloatingPanel,
-                    onMyVoiceChange = viewModel::setMyVoiceEnabled,
-                    onStopAll = viewModel::stopAll,
-                    onVolumeChange = viewModel::updateVolume,
-                    onImportAudioFilesClick = {
-                        multiAudioPickerLauncher.launch(
-                            arrayOf("audio/mpeg", "audio/ogg", "audio/wav", "audio/x-wav", "audio/*")
-                        )
-                    },
-                    onExtractVideoAudioClick = {
-                        videoPickerLauncher.launch(arrayOf("video/*"))
-                    },
-                    onSearchChange = viewModel::setSearchQuery,
-                    onPinnedFilterChange = viewModel::setPinnedOnly,
-                    onPlayStopCard = viewModel::playOrStopCard,
-                    onTogglePinCard = viewModel::togglePinned,
-                    onPickCardThumbnail = { card ->
-                        thumbnailTargetCard = card
-                        thumbnailPickerLauncher.launch(
-                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                        )
-                    },
-                    onClearCardThumbnail = { card ->
-                        viewModel.updateCardThumbnail(card, null)
-                    },
-                    onRenameCard = viewModel::renameCard,
-                    onDeleteCard = viewModel::deleteCard,
-                    modifier = Modifier.padding(innerPadding)
-                )
+            AnimatedContent(
+                targetState = showSettings,
+                transitionSpec = {
+                    if (targetState) {
+                        (slideInHorizontally(tween(220)) { it / 4 } + fadeIn(tween(200)))
+                            .togetherWith(slideOutHorizontally(tween(180)) { -it / 6 } + fadeOut(tween(160)))
+                    } else {
+                        (slideInHorizontally(tween(220)) { -it / 4 } + fadeIn(tween(200)))
+                            .togetherWith(slideOutHorizontally(tween(180)) { it / 4 } + fadeOut(tween(160)))
+                    }
+                },
+                label = "screen_transition",
+                modifier = Modifier.padding(innerPadding)
+            ) { isSettingsVisible ->
+                if (isSettingsVisible) {
+                    SettingsScreen(
+                        rootState = rootState,
+                        hasOverlayPermission = hasOverlayPermission,
+                        isOverlayRunning = isOverlayRunning,
+                        rootHalGuard = rootHalGuard,
+                        normalizeVolume = normalizeVolume,
+                        totalCardCount = allCards.size,
+                        isPackBusy = isPackBusy,
+                        pendingVoicePack = pendingVoicePack,
+                        onBack = { showSettings = false },
+                        onCheckRoot = viewModel::checkRootOnLaunch,
+                        onRequestOverlayPermission = ::requestOverlayPermission,
+                        onToggleOverlay = ::toggleFloatingPanel,
+                        onRootHalGuardChange = viewModel::setRootHalGuard,
+                        onNormalizeVolumeChange = viewModel::setNormalizeVolume,
+                        onExportVoicePackClick = {
+                            exportPackLauncher.launch("jrs_ff_voice_pack.jrsff")
+                        },
+                        onImportVoicePackClick = {
+                            importPackLauncher.launch(arrayOf("*/*"))
+                        },
+                        onConfirmMergePack = viewModel::confirmMergeVoicePack,
+                        onDismissPendingPack = viewModel::dismissPendingVoicePack,
+                        onOpenDeveloperLink = ::openDeveloperWebsite
+                    )
+                } else {
+                    DashboardScreen(
+                        rootState = rootState,
+                        hasOverlayPermission = hasOverlayPermission,
+                        isOverlayRunning = isOverlayRunning,
+                        myVoiceEnabled = myVoiceEnabled,
+                        routeState = routeState,
+                        playingCardId = playingCardId,
+                        playingCardTitle = playingCardTitle,
+                        playbackProgress = playbackProgress,
+                        volume = volume,
+                        normalizeVolume = normalizeVolume,
+                        isImporting = isImporting,
+                        searchQuery = searchQuery,
+                        pinnedOnly = pinnedOnly,
+                        cards = cards,
+                        onRetryRoot = viewModel::checkRootOnLaunch,
+                        onOpenDeveloperLink = ::openDeveloperWebsite,
+                        onOpenSettings = { showSettings = true },
+                        onRequestOverlayPermission = ::requestOverlayPermission,
+                        onToggleOverlay = ::toggleFloatingPanel,
+                        onMyVoiceChange = viewModel::setMyVoiceEnabled,
+                        onStopAll = viewModel::stopAll,
+                        onVolumeChange = viewModel::updateVolume,
+                        onImportAudioFilesClick = {
+                            multiAudioPickerLauncher.launch(
+                                arrayOf("audio/mpeg", "audio/ogg", "audio/wav", "audio/x-wav", "audio/*")
+                            )
+                        },
+                        onExtractVideoAudioClick = {
+                            videoPickerLauncher.launch(arrayOf("video/*"))
+                        },
+                        onSearchChange = viewModel::setSearchQuery,
+                        onPinnedFilterChange = viewModel::setPinnedOnly,
+                        onPlayStopCard = viewModel::playOrStopCard,
+                        onTogglePinCard = viewModel::togglePinned,
+                        onPickCardThumbnail = { card ->
+                            thumbnailTargetCard = card
+                            thumbnailPickerLauncher.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                            )
+                        },
+                        onClearCardThumbnail = { card ->
+                            viewModel.updateCardThumbnail(card, null)
+                        },
+                        onRenameCard = viewModel::renameCard,
+                        onDeleteCard = viewModel::deleteCard
+                    )
+                }
             }
         }
     }

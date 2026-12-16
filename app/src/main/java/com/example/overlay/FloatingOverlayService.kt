@@ -1,5 +1,9 @@
 package com.example.overlay
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.ArgbEvaluator
+import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
@@ -9,24 +13,28 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.PixelFormat
-import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.GradientDrawable
-import android.graphics.drawable.LayerDrawable
 import android.os.Build
 import android.os.IBinder
 import android.provider.Settings
 import android.text.TextUtils
+import android.util.LruCache
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
+import android.view.ViewOutlineProvider
 import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
+import android.view.animation.OvershootInterpolator
 import android.widget.FrameLayout
 import android.widget.GridLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -42,6 +50,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.math.abs
 
@@ -66,6 +75,11 @@ class FloatingOverlayService : Service() {
 
     private var latestCards: List<SoundCardEntity> = emptyList()
     private var latestPlayingId: Long? = null
+    private var lastRenderedKey: String = ""
+    private var lastMyVoiceState: Boolean? = null
+
+    // Lightweight LRU bitmap cache so scrolling/toggling never re-decodes thumbnails on main thread
+    private val thumbCache = object : LruCache<String, Bitmap>(24) {}
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -121,6 +135,25 @@ class FloatingOverlayService : Service() {
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
     @SuppressLint("ClickableViewAccessibility")
+    private fun attachPressScale(view: View, pressedScale: Float = 0.94f) {
+        view.setOnTouchListener { v, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    v.animate().cancel()
+                    v.animate().scaleX(pressedScale).scaleY(pressedScale).setDuration(75L).start()
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    v.animate().cancel()
+                    v.animate().scaleX(1f).scaleY(1f).setDuration(110L)
+                        .setInterpolator(DecelerateInterpolator())
+                        .start()
+                }
+            }
+            false
+        }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
     private fun attachOverlayWindow() {
         val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
         val root = FrameLayout(this)
@@ -141,14 +174,19 @@ class FloatingOverlayService : Service() {
         }
         bubbleView = bubble
 
-        // 2. Expanded Compact Panel
+        val panelWidth = minOf(dp(306), (resources.displayMetrics.widthPixels * 0.90f).toInt())
+
+        // 2. Expanded Compact Panel with 3-column Sound Grid
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
+            alpha = 0f
+            scaleX = 0.88f
+            scaleY = 0.88f
             setPadding(dp(10), dp(10), dp(10), dp(10))
-            layoutParams = FrameLayout.LayoutParams(dp(286), FrameLayout.LayoutParams.WRAP_CONTENT)
+            layoutParams = FrameLayout.LayoutParams(panelWidth, FrameLayout.LayoutParams.WRAP_CONTENT)
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#F21E242B"))
+                setColor(Color.parseColor("#F51E242B"))
                 cornerRadius = dp(18).toFloat()
                 setStroke(dp(1), Color.parseColor("#333B46"))
             }
@@ -192,6 +230,7 @@ class FloatingOverlayService : Service() {
                 setColor(Color.parseColor("#262B33"))
                 cornerRadius = dp(10).toFloat()
             }
+            attachPressScale(this, 0.90f)
             setOnClickListener {
                 setExpandedMode(false)
             }
@@ -212,6 +251,7 @@ class FloatingOverlayService : Service() {
                 setColor(Color.parseColor("#EF4444"))
                 cornerRadius = dp(10).toFloat()
             }
+            attachPressScale(this, 0.90f)
             setOnClickListener {
                 (application as JrsVoiceApp).container.soundEngine.stopAll()
                 stopSelf()
@@ -244,6 +284,7 @@ class FloatingOverlayService : Service() {
                 cornerRadius = dp(12).toFloat()
                 setStroke(dp(1), Color.parseColor("#333B46"))
             }
+            attachPressScale(this, 0.95f)
             setOnClickListener {
                 (application as JrsVoiceApp).container.soundEngine.toggleMyVoice()
             }
@@ -266,6 +307,7 @@ class FloatingOverlayService : Service() {
                 setColor(Color.parseColor("#EF4444"))
                 cornerRadius = dp(12).toFloat()
             }
+            attachPressScale(this, 0.94f)
             setOnClickListener {
                 (application as JrsVoiceApp).container.soundEngine.stopAll()
             }
@@ -288,10 +330,13 @@ class FloatingOverlayService : Service() {
             paint.isFakeBoldText = true
             setPadding(dp(8), dp(7), dp(8), dp(7))
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            attachPressScale(this, 0.96f)
             setOnClickListener {
-                showPinnedTab = true
-                updateTabAppearance()
-                renderSoundGrid()
+                if (!showPinnedTab) {
+                    showPinnedTab = true
+                    updateTabAppearance(animate = true)
+                    renderSoundGrid(animateSwap = true)
+                }
             }
         }
         pinnedTabBtn = pinnedTab
@@ -307,10 +352,13 @@ class FloatingOverlayService : Service() {
             paint.isFakeBoldText = true
             setPadding(dp(8), dp(7), dp(8), dp(7))
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            attachPressScale(this, 0.96f)
             setOnClickListener {
-                showPinnedTab = false
-                updateTabAppearance()
-                renderSoundGrid()
+                if (showPinnedTab) {
+                    showPinnedTab = false
+                    updateTabAppearance(animate = true)
+                    renderSoundGrid(animateSwap = true)
+                }
             }
         }
         allTabBtn = allTab
@@ -319,16 +367,16 @@ class FloatingOverlayService : Service() {
         tabRow.addView(tabSpacer)
         tabRow.addView(allTab)
 
-        // Quick Sound Grid inside ScrollView
+        // 3-Column Quick Sound Grid inside ScrollView
         val gridScroll = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(176)
+                dp(210)
             )
             isVerticalScrollBarEnabled = false
         }
         val grid = GridLayout(this).apply {
-            columnCount = 2
+            columnCount = 3
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT
@@ -360,8 +408,8 @@ class FloatingOverlayService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = dp(18)
-            y = dp(180)
+            x = dp(16)
+            y = dp(170)
         }
 
         var startX = 0
@@ -370,14 +418,16 @@ class FloatingOverlayService : Service() {
         var downRawY = 0f
         var moved = false
 
-        bubble.setOnTouchListener { _, event ->
-            when (event.action) {
+        bubble.setOnTouchListener { v, event ->
+            when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     startX = params.x
                     startY = params.y
                     downRawX = event.rawX
                     downRawY = event.rawY
                     moved = false
+                    v.animate().cancel()
+                    v.animate().scaleX(0.91f).scaleY(0.91f).setDuration(80L).start()
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
@@ -392,9 +442,16 @@ class FloatingOverlayService : Service() {
                     true
                 }
                 MotionEvent.ACTION_UP -> {
+                    v.animate().cancel()
+                    v.animate().scaleX(1f).scaleY(1f).setDuration(110L).start()
                     if (!moved) {
                         setExpandedMode(true)
                     }
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    v.animate().cancel()
+                    v.animate().scaleX(1f).scaleY(1f).setDuration(110L).start()
                     true
                 }
                 else -> false
@@ -402,7 +459,7 @@ class FloatingOverlayService : Service() {
         }
 
         headerRow.setOnTouchListener { _, event ->
-            when (event.action) {
+            when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     startX = params.x
                     startY = params.y
@@ -422,18 +479,69 @@ class FloatingOverlayService : Service() {
 
         rootContainer = root
         layoutParams = params
-        updateTabAppearance()
+        updateTabAppearance(animate = false)
         windowManager.addView(root, params)
     }
 
     private fun setExpandedMode(expanded: Boolean) {
+        if (isExpanded == expanded) return
         isExpanded = expanded
-        bubbleView?.visibility = if (expanded) View.GONE else View.VISIBLE
-        expandedPanel?.visibility = if (expanded) View.VISIBLE else View.GONE
+        val bubble = bubbleView ?: return
+        val panel = expandedPanel ?: return
         val root = rootContainer
         val params = layoutParams
-        if (root != null && params != null) {
-            windowManager.updateViewLayout(root, params)
+
+        if (expanded) {
+            bubble.animate().cancel()
+            panel.animate().cancel()
+            bubble.visibility = View.GONE
+            panel.visibility = View.VISIBLE
+            panel.alpha = 0f
+            panel.scaleX = 0.88f
+            panel.scaleY = 0.88f
+            if (root != null && params != null) {
+                windowManager.updateViewLayout(root, params)
+            }
+            panel.animate()
+                .alpha(1f)
+                .scaleX(1f)
+                .scaleY(1f)
+                .setDuration(170L)
+                .setInterpolator(OvershootInterpolator(1.06f))
+                .setListener(null)
+                .start()
+        } else {
+            panel.animate().cancel()
+            bubble.animate().cancel()
+            panel.animate()
+                .alpha(0f)
+                .scaleX(0.88f)
+                .scaleY(0.88f)
+                .setDuration(130L)
+                .setInterpolator(DecelerateInterpolator())
+                .setListener(object : AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(animation: Animator) {
+                        if (!isExpanded) {
+                            panel.visibility = View.GONE
+                            bubble.visibility = View.VISIBLE
+                            bubble.alpha = 0f
+                            bubble.scaleX = 0.82f
+                            bubble.scaleY = 0.82f
+                            if (root != null && params != null) {
+                                windowManager.updateViewLayout(root, params)
+                            }
+                            bubble.animate()
+                                .alpha(1f)
+                                .scaleX(1f)
+                                .scaleY(1f)
+                                .setDuration(160L)
+                                .setInterpolator(OvershootInterpolator(1.1f))
+                                .setListener(null)
+                                .start()
+                        }
+                    }
+                })
+                .start()
         }
     }
 
@@ -455,7 +563,7 @@ class FloatingOverlayService : Service() {
                 latestPlayingId = snap.playingId
 
                 updateBubbleAndHeader(snap.routeState, snap.playingTitle, snap.myVoice)
-                renderSoundGrid()
+                renderSoundGrid(animateSwap = false)
             }
         }
     }
@@ -525,50 +633,128 @@ class FloatingOverlayService : Service() {
             }
         }
 
-        voiceBtn?.apply {
-            text = if (myVoice) "My Voice: ON" else "My Voice: OFF"
-            setTextColor(
-                if (myVoice) Color.parseColor("#061318") else Color.parseColor("#9AA4B2")
-            )
-            background = GradientDrawable().apply {
-                setColor(
-                    if (myVoice) Color.parseColor("#00E5FF") else Color.parseColor("#262B33")
-                )
-                cornerRadius = dp(12).toFloat()
-                setStroke(
-                    dp(1),
-                    if (myVoice) Color.parseColor("#10B981") else Color.parseColor("#333B46")
-                )
+        if (voiceBtn != null) {
+            val prev = lastMyVoiceState
+            lastMyVoiceState = myVoice
+            voiceBtn.text = if (myVoice) "My Voice: ON" else "My Voice: OFF"
+
+            val targetBg = if (myVoice) Color.parseColor("#00E5FF") else Color.parseColor("#262B33")
+            val targetStroke = if (myVoice) Color.parseColor("#10B981") else Color.parseColor("#333B46")
+            val targetText = if (myVoice) Color.parseColor("#061318") else Color.parseColor("#9AA4B2")
+
+            if (prev != null && prev != myVoice) {
+                val fromBg = if (prev) Color.parseColor("#00E5FF") else Color.parseColor("#262B33")
+                val fromStroke = if (prev) Color.parseColor("#10B981") else Color.parseColor("#333B46")
+                val fromText = if (prev) Color.parseColor("#061318") else Color.parseColor("#9AA4B2")
+                animateButtonColors(voiceBtn, fromBg, targetBg, fromStroke, targetStroke, fromText, targetText, dp(12).toFloat())
+            } else {
+                voiceBtn.setTextColor(targetText)
+                voiceBtn.background = GradientDrawable().apply {
+                    setColor(targetBg)
+                    cornerRadius = dp(12).toFloat()
+                    setStroke(dp(1), targetStroke)
+                }
             }
         }
     }
 
-    private fun updateTabAppearance() {
-        pinnedTabBtn?.apply {
-            setTextColor(if (showPinnedTab) Color.parseColor("#061318") else Color.parseColor("#9AA4B2"))
-            background = GradientDrawable().apply {
-                setColor(if (showPinnedTab) Color.parseColor("#00E5FF") else Color.parseColor("#262B33"))
-                cornerRadius = dp(10).toFloat()
+    private fun animateButtonColors(
+        view: TextView,
+        fromBg: Int,
+        toBg: Int,
+        fromStroke: Int,
+        toStroke: Int,
+        fromText: Int,
+        toText: Int,
+        radiusPx: Float
+    ) {
+        val evaluator = ArgbEvaluator()
+        ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 160L
+            addUpdateListener { anim ->
+                val f = anim.animatedValue as Float
+                val bg = evaluator.evaluate(f, fromBg, toBg) as Int
+                val stroke = evaluator.evaluate(f, fromStroke, toStroke) as Int
+                val txt = evaluator.evaluate(f, fromText, toText) as Int
+                view.setTextColor(txt)
+                view.background = GradientDrawable().apply {
+                    setColor(bg)
+                    cornerRadius = radiusPx
+                    setStroke(dp(1), stroke)
+                }
+            }
+            start()
+        }
+    }
+
+    private fun updateTabAppearance(animate: Boolean) {
+        val activeBg = Color.parseColor("#00E5FF")
+        val inactiveBg = Color.parseColor("#262B33")
+        val activeText = Color.parseColor("#061318")
+        val inactiveText = Color.parseColor("#9AA4B2")
+        val radius = dp(10).toFloat()
+
+        pinnedTabBtn?.let { btn ->
+            if (animate) {
+                animateButtonColors(
+                    btn,
+                    if (showPinnedTab) inactiveBg else activeBg,
+                    if (showPinnedTab) activeBg else inactiveBg,
+                    Color.TRANSPARENT,
+                    Color.TRANSPARENT,
+                    if (showPinnedTab) inactiveText else activeText,
+                    if (showPinnedTab) activeText else inactiveText,
+                    radius
+                )
+            } else {
+                btn.setTextColor(if (showPinnedTab) activeText else inactiveText)
+                btn.background = GradientDrawable().apply {
+                    setColor(if (showPinnedTab) activeBg else inactiveBg)
+                    cornerRadius = radius
+                }
             }
         }
-        allTabBtn?.apply {
-            setTextColor(if (!showPinnedTab) Color.parseColor("#061318") else Color.parseColor("#9AA4B2"))
-            background = GradientDrawable().apply {
-                setColor(if (!showPinnedTab) Color.parseColor("#00E5FF") else Color.parseColor("#262B33"))
-                cornerRadius = dp(10).toFloat()
+        allTabBtn?.let { btn ->
+            if (animate) {
+                animateButtonColors(
+                    btn,
+                    if (!showPinnedTab) inactiveBg else activeBg,
+                    if (!showPinnedTab) activeBg else inactiveBg,
+                    Color.TRANSPARENT,
+                    Color.TRANSPARENT,
+                    if (!showPinnedTab) inactiveText else activeText,
+                    if (!showPinnedTab) activeText else inactiveText,
+                    radius
+                )
+            } else {
+                btn.setTextColor(if (!showPinnedTab) activeText else inactiveText)
+                btn.background = GradientDrawable().apply {
+                    setColor(if (!showPinnedTab) activeBg else inactiveBg)
+                    cornerRadius = radius
+                }
             }
         }
     }
 
-    private fun renderSoundGrid() {
+    private fun renderSoundGrid(animateSwap: Boolean) {
         val grid = soundGrid ?: return
-        grid.removeAllViews()
-
         val list = if (showPinnedTab) {
             latestCards.filter { it.isPinned }
         } else {
             latestCards
         }
+
+        val renderKey = buildString {
+            append(showPinnedTab).append('|').append(latestPlayingId).append('|')
+            list.forEach { card ->
+                append(card.id).append(':').append(card.title).append(':')
+                    .append(card.isPinned).append(':').append(card.thumbnailPath.orEmpty()).append(';')
+            }
+        }
+        if (!animateSwap && renderKey == lastRenderedKey) return
+        lastRenderedKey = renderKey
+
+        grid.removeAllViews()
 
         if (list.isEmpty()) {
             val emptyTv = TextView(this).apply {
@@ -576,9 +762,9 @@ class FloatingOverlayService : Service() {
                 setTextColor(Color.parseColor("#9AA4B2"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 gravity = Gravity.CENTER
-                setPadding(dp(8), dp(18), dp(8), dp(18))
+                setPadding(dp(8), dp(22), dp(8), dp(22))
                 layoutParams = GridLayout.LayoutParams().apply {
-                    columnSpec = GridLayout.spec(0, 2, 1f)
+                    columnSpec = GridLayout.spec(0, 3, 1f)
                     width = GridLayout.LayoutParams.MATCH_PARENT
                 }
             }
@@ -586,65 +772,179 @@ class FloatingOverlayService : Service() {
             return
         }
 
-        val engine = (application as JrsVoiceApp).container.soundEngine
+        val container = (application as JrsVoiceApp).container
+        val engine = container.soundEngine
+
         list.forEachIndexed { index, card ->
             val isPlaying = card.id == latestPlayingId
-            val col = index % 2
-            val btn = TextView(this).apply {
-                text = if (isPlaying) "▶ ${card.title}" else card.title
-                maxLines = 2
-                ellipsize = TextUtils.TruncateAt.END
-                gravity = Gravity.CENTER
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                paint.isFakeBoldText = true
-                setTextColor(if (isPlaying) Color.WHITE else Color.parseColor("#F8FAFC"))
-                minimumHeight = dp(52)
-                setPadding(dp(8), dp(8), dp(8), dp(8))
+            val col = index % 3
 
-                val baseBg = GradientDrawable().apply {
+            val cardContainer = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                clipToOutline = true
+                outlineProvider = ViewOutlineProvider.BACKGROUND
+                background = GradientDrawable().apply {
                     setColor(
                         if (isPlaying) Color.parseColor("#8B5CF6")
                         else Color.parseColor("#262B33")
                     )
                     cornerRadius = dp(12).toFloat()
                     setStroke(
-                        dp(1),
+                        dp(if (isPlaying) 2 else 1),
                         if (isPlaying) Color.parseColor("#F59E0B") else Color.parseColor("#333B46")
                     )
                 }
-
-                // Subtle thumbnail tint layer if cover image exists
-                val thumbPath = card.thumbnailPath
-                if (!thumbPath.isNullOrBlank() && File(thumbPath).exists()) {
-                    val bmp = runCatching { BitmapFactory.decodeFile(thumbPath) }.getOrNull()
-                    if (bmp != null) {
-                        val imgDrawable = BitmapDrawable(resources, bmp).apply {
-                            alpha = if (isPlaying) 75 else 55
-                        }
-                        background = LayerDrawable(arrayOf(baseBg, imgDrawable))
-                    } else {
-                        background = baseBg
-                    }
-                } else {
-                    background = baseBg
-                }
-
                 layoutParams = GridLayout.LayoutParams().apply {
                     width = 0
                     columnSpec = GridLayout.spec(col, 1f)
                     setMargins(
-                        if (col == 0) 0 else dp(4),
+                        if (col == 0) 0 else dp(3),
                         0,
-                        if (col == 1) 0 else dp(4),
-                        dp(8)
+                        if (col == 2) 0 else dp(3),
+                        dp(6)
                     )
                 }
+                attachPressScale(this, 0.94f)
                 setOnClickListener {
                     engine.playOrStopCard(card)
                 }
             }
-            grid.addView(btn)
+
+            // Top artwork + Play indicator + Corner Pin button
+            val artBox = FrameLayout(this).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    dp(44)
+                )
+            }
+
+            val thumbView = ImageView(this).apply {
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+            }
+            artBox.addView(thumbView)
+
+            val thumbPath = card.thumbnailPath
+            if (!thumbPath.isNullOrBlank()) {
+                val cached = thumbCache.get(thumbPath)
+                if (cached != null) {
+                    thumbView.setImageBitmap(cached)
+                } else {
+                    scope.launch(Dispatchers.IO) {
+                        val bmp = decodeSmallThumb(thumbPath, 160)
+                        if (bmp != null) {
+                            thumbCache.put(thumbPath, bmp)
+                            withContext(Dispatchers.Main) {
+                                thumbView.setImageBitmap(bmp)
+                            }
+                        }
+                    }
+                }
+            }
+
+            val scrim = View(this).apply {
+                setBackgroundColor(
+                    if (isPlaying) Color.parseColor("#7A8B5CF6")
+                    else Color.parseColor("#5911151B")
+                )
+                layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+            }
+            artBox.addView(scrim)
+
+            val playIcon = TextView(this).apply {
+                text = if (isPlaying) "■" else "▶"
+                gravity = Gravity.CENTER
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTextColor(
+                    if (isPlaying) Color.WHITE else Color.parseColor("#00E5FF")
+                )
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.parseColor("#8811151B"))
+                }
+                layoutParams = FrameLayout.LayoutParams(dp(24), dp(24)).apply {
+                    gravity = Gravity.CENTER
+                }
+            }
+            artBox.addView(playIcon)
+
+            val pinBtn = TextView(this).apply {
+                text = if (card.isPinned) "★" else "☆"
+                gravity = Gravity.CENTER
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTextColor(
+                    if (card.isPinned) Color.parseColor("#F59E0B")
+                    else Color.parseColor("#9AA4B2")
+                )
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.parseColor("#9911151B"))
+                }
+                layoutParams = FrameLayout.LayoutParams(dp(24), dp(24)).apply {
+                    gravity = Gravity.TOP or Gravity.END
+                    setMargins(0, dp(3), dp(3), 0)
+                }
+                attachPressScale(this, 0.85f)
+                setOnClickListener {
+                    scope.launch {
+                        container.repository.togglePinned(card)
+                    }
+                }
+            }
+            artBox.addView(pinBtn)
+
+            // Bottom 2-line title strip
+            val titleTv = TextView(this).apply {
+                text = card.title
+                maxLines = 2
+                minLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+                gravity = Gravity.CENTER
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                paint.isFakeBoldText = true
+                setTextColor(if (isPlaying) Color.WHITE else Color.parseColor("#F8FAFC"))
+                setPadding(dp(4), dp(4), dp(4), dp(5))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+            }
+
+            cardContainer.addView(artBox)
+            cardContainer.addView(titleTv)
+            grid.addView(cardContainer)
         }
+
+        if (animateSwap) {
+            grid.alpha = 0.5f
+            grid.animate()
+                .alpha(1f)
+                .setDuration(140L)
+                .setInterpolator(DecelerateInterpolator())
+                .start()
+        }
+    }
+
+    private fun decodeSmallThumb(path: String, maxDim: Int): Bitmap? {
+        return runCatching {
+            val f = File(path)
+            if (!f.exists()) return null
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(path, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            var sample = 1
+            while (bounds.outWidth / sample > maxDim * 2 || bounds.outHeight / sample > maxDim * 2) {
+                sample *= 2
+            }
+            val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+            BitmapFactory.decodeFile(path, opts)
+        }.getOrNull()
     }
 
     private fun createNotificationChannel() {
@@ -705,6 +1005,7 @@ class FloatingOverlayService : Service() {
         val container = (application as JrsVoiceApp).container
         container.soundEngine.setOverlayRunning(false)
         container.soundEngine.stopAll()
+        thumbCache.evictAll()
         rootContainer?.let { view ->
             try {
                 windowManager.removeView(view)
