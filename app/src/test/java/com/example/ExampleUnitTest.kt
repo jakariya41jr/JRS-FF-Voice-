@@ -218,7 +218,7 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun `auth decision mapper handles login success system off and invalid password`() {
+    fun `auth decision mapper handles login success system off invalid password and network errors in bengali`() {
         val ok = com.example.auth.AuthDecisionMapper.evaluateLoginResponse(
             com.example.auth.ParsedAuthFields(
                 httpCode = 200,
@@ -239,7 +239,10 @@ class ExampleUnitTest {
             )
         )
         assertTrue(off403 is com.example.auth.LoginResult.SystemOff)
-        assertEquals("Server turned OFF by admin", (off403 as com.example.auth.LoginResult.SystemOff).message)
+        assertEquals(
+            com.example.auth.AuthMessages.APP_TURNED_OFF,
+            (off403 as com.example.auth.LoginResult.SystemOff).message
+        )
 
         val off200 = com.example.auth.AuthDecisionMapper.evaluateLoginResponse(
             com.example.auth.ParsedAuthFields(
@@ -250,6 +253,10 @@ class ExampleUnitTest {
             )
         )
         assertTrue(off200 is com.example.auth.LoginResult.SystemOff)
+        assertEquals(
+            com.example.auth.AuthMessages.APP_TURNED_OFF,
+            (off200 as com.example.auth.LoginResult.SystemOff).message
+        )
 
         val bad401 = com.example.auth.AuthDecisionMapper.evaluateLoginResponse(
             com.example.auth.ParsedAuthFields(
@@ -259,11 +266,26 @@ class ExampleUnitTest {
             )
         )
         assertTrue(bad401 is com.example.auth.LoginResult.InvalidCredentials)
-        assertEquals("Wrong password", (bad401 as com.example.auth.LoginResult.InvalidCredentials).message)
+        assertEquals(
+            com.example.auth.AuthMessages.WRONG_PASSWORD,
+            (bad401 as com.example.auth.LoginResult.InvalidCredentials).message
+        )
+
+        val err500 = com.example.auth.AuthDecisionMapper.evaluateLoginResponse(
+            com.example.auth.ParsedAuthFields(
+                httpCode = 500,
+                message = "Internal server error"
+            )
+        )
+        assertTrue(err500 is com.example.auth.LoginResult.NetworkError)
+        assertEquals(
+            com.example.auth.AuthMessages.NETWORK_ERROR,
+            (err500 as com.example.auth.LoginResult.NetworkError).message
+        )
     }
 
     @Test
-    fun `auth decision mapper handles remote status on off and revoked`() {
+    fun `auth decision mapper handles remote status and avoids false bot server running lock`() {
         val active = com.example.auth.AuthDecisionMapper.evaluateStatusResponse(
             com.example.auth.ParsedAuthFields(
                 httpCode = 200,
@@ -273,6 +295,15 @@ class ExampleUnitTest {
         )
         assertTrue(active is com.example.auth.StatusCheckResult.Active)
 
+        val runningBanner = com.example.auth.AuthDecisionMapper.evaluateStatusResponse(
+            com.example.auth.ParsedAuthFields(
+                httpCode = 200,
+                status = "running",
+                message = "Bot server running"
+            )
+        )
+        assertTrue(runningBanner is com.example.auth.StatusCheckResult.Active)
+
         val off = com.example.auth.AuthDecisionMapper.evaluateStatusResponse(
             com.example.auth.ParsedAuthFields(
                 httpCode = 403,
@@ -281,6 +312,10 @@ class ExampleUnitTest {
             )
         )
         assertTrue(off is com.example.auth.StatusCheckResult.SystemOff)
+        assertEquals(
+            com.example.auth.AuthMessages.APP_TURNED_OFF,
+            (off as com.example.auth.StatusCheckResult.SystemOff).message
+        )
 
         val revoked = com.example.auth.AuthDecisionMapper.evaluateStatusResponse(
             com.example.auth.ParsedAuthFields(
@@ -291,6 +326,10 @@ class ExampleUnitTest {
             )
         )
         assertTrue(revoked is com.example.auth.StatusCheckResult.Revoked)
+        assertEquals(
+            com.example.auth.AuthMessages.WRONG_PASSWORD,
+            (revoked as com.example.auth.StatusCheckResult.Revoked).message
+        )
 
         val skipped = com.example.auth.AuthDecisionMapper.evaluateStatusResponse(
             com.example.auth.ParsedAuthFields(

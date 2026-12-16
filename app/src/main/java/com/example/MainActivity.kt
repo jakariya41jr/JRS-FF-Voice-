@@ -76,9 +76,11 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
     val snackbarHostState = remember { SnackbarHostState() }
 
     val isAuthenticated by viewModel.isAuthenticated.collectAsStateWithLifecycle()
+    val savedPassword by viewModel.savedPassword.collectAsStateWithLifecycle()
     val isAuthLoading by viewModel.isAuthLoading.collectAsStateWithLifecycle()
     val isCheckingStatus by viewModel.isCheckingStatus.collectAsStateWithLifecycle()
     val authErrorMessage by viewModel.authErrorMessage.collectAsStateWithLifecycle()
+    val authInfoMessage by viewModel.authInfoMessage.collectAsStateWithLifecycle()
     val authIsSystemOff by viewModel.authIsSystemOff.collectAsStateWithLifecycle()
 
     val rootState by viewModel.rootState.collectAsStateWithLifecycle()
@@ -260,10 +262,14 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
                     "login" -> {
                         LoginScreen(
                             deviceUserId = viewModel.deviceUserId,
+                            savedPassword = savedPassword,
                             isLoading = isAuthLoading,
+                            isRefreshing = isCheckingStatus,
                             errorMessage = authErrorMessage,
+                            infoMessage = authInfoMessage,
                             isSystemOff = authIsSystemOff,
                             onLoginSubmit = viewModel::login,
+                            onRefreshConnection = { viewModel.refreshServerConnection(silent = false) },
                             onClearError = viewModel::clearAuthError,
                             onCopyDeviceId = {
                                 snackbarHostState.currentSnackbarData?.dismiss()

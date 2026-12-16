@@ -11,6 +11,19 @@ import java.net.URL
 import java.net.URLEncoder
 import javax.net.ssl.HttpsURLConnection
 
+/**
+ * User-facing Bengali messages — never exposes raw HTTP status codes,
+ * stack traces, or technical backend strings.
+ */
+object AuthMessages {
+    const val WRONG_PASSWORD = "আপনার পাসওয়ার্ড ভুল হয়েছে।"
+    const val APP_TURNED_OFF = "আপাতত JRS FF Voice অ্যাপটি সাময়িক সময়ের জন্য বন্ধ আছে।"
+    const val NETWORK_ERROR =
+        "সার্ভারের সাথে সংযোগ করা যাচ্ছে না। অনুগ্রহ করে ইন্টারনেট সংযোগ পরীক্ষা করে আবার চেষ্টা করুন।"
+    const val EMPTY_PASSWORD = "অনুগ্রহ করে আপনার পাসওয়ার্ড লিখুন।"
+    const val SESSION_ACTIVE = "সেশন সক্রিয় আছে।"
+}
+
 sealed class LoginResult {
     data class Success(val message: String, val sessionToken: String?) : LoginResult()
     data class SystemOff(val message: String) : LoginResult()
@@ -43,35 +56,47 @@ data class ParsedAuthFields(
 
 object AuthDecisionMapper {
     private val offTokens = setOf("off", "disabled", "closed", "inactive", "maintenance", "false", "0")
-    private val onTokens = setOf("on", "enabled", "open", "active", "ok", "true", "1")
+    private val onTokens = setOf(
+        "on", "enabled", "open", "active", "ok", "true", "1", "running", "online", "live", "ready", "success"
+    )
+
+    private fun isRunningBannerMessage(lowerMsg: String): Boolean {
+        return lowerMsg.contains("server running") ||
+            lowerMsg.contains("bot running") ||
+            lowerMsg.contains("is running") ||
+            lowerMsg.contains("bot server") ||
+            lowerMsg.contains("system is on") ||
+            lowerMsg.contains("online")
+    }
+
+    private fun isOffMessage(lowerMsg: String): Boolean {
+        if (lowerMsg.isBlank() || isRunningBannerMessage(lowerMsg)) return false
+        if (lowerMsg.contains("password")) return false
+        return lowerMsg.contains("turned off") ||
+            lowerMsg.contains("system is off") ||
+            lowerMsg.contains("currently off") ||
+            lowerMsg.contains("system off") ||
+            lowerMsg.contains("app is off") ||
+            lowerMsg.contains("disabled") ||
+            lowerMsg.contains("maintenance")
+    }
 
     fun evaluateLoginResponse(fields: ParsedAuthFields): LoginResult {
-        val serverMsg = fields.message?.trim()?.takeIf { it.isNotEmpty() }
-            ?: fields.error?.trim()?.takeIf { it.isNotEmpty() }
+        val rawMsg = (fields.message ?: fields.error).orEmpty().trim().lowercase()
         val normalizedStatus = fields.status?.trim()?.lowercase()
 
-        val messageSuggestsOff = serverMsg?.lowercase()?.let { msg ->
-            (msg.contains("turned off") ||
-                msg.contains("system is off") ||
-                msg.contains("currently off") ||
-                msg.contains("system off") ||
-                msg.contains("disabled") ||
-                msg.contains("maintenance")) &&
-                !msg.contains("password")
-        } == true
-
+        // 1. Remote OFF / disabled check (strictly ignores false "bot server running" banners)
         val isSystemOff = fields.httpCode == 403 ||
             (normalizedStatus != null && normalizedStatus in offTokens) ||
             fields.enabled == false ||
             fields.active == false ||
-            (fields.success == false && messageSuggestsOff)
+            (fields.success == false && isOffMessage(rawMsg))
 
         if (isSystemOff) {
-            return LoginResult.SystemOff(
-                serverMsg ?: "Access is currently turned OFF by the administrator."
-            )
+            return LoginResult.SystemOff(AuthMessages.APP_TURNED_OFF)
         }
 
+        // 2. Valid credentials check
         val isSuccess = fields.httpCode in 200..299 && (
             fields.success == true ||
                 fields.authenticated == true ||
@@ -81,61 +106,69 @@ object AuthDecisionMapper {
 
         if (isSuccess) {
             return LoginResult.Success(
-                message = serverMsg ?: "Authenticated successfully.",
+                message = AuthMessages.SESSION_ACTIVE,
                 sessionToken = fields.token?.takeIf { it.isNotBlank() }
             )
         }
 
+        // 3. Invalid or outdated password check (401 or success=false)
         if (fields.httpCode == 401 ||
             fields.success == false ||
             fields.valid == false ||
             fields.authenticated == false ||
             fields.authorized == false
         ) {
-            return LoginResult.InvalidCredentials(
-                serverMsg ?: "Invalid password. Please check and try again."
-            )
+            return LoginResult.InvalidCredentials(AuthMessages.WRONG_PASSWORD)
         }
 
-        return LoginResult.NetworkError(
-            serverMsg ?: "Unexpected server response (HTTP ${fields.httpCode})."
-        )
+        // 4. Server / gateway error (5xx, 404, 429, malformed HTML response, etc.)
+        return LoginResult.NetworkError(AuthMessages.NETWORK_ERROR)
     }
 
     fun evaluateStatusResponse(fields: ParsedAuthFields): StatusCheckResult {
-        val serverMsg = fields.message?.trim()?.takeIf { it.isNotEmpty() }
-            ?: fields.error?.trim()?.takeIf { it.isNotEmpty() }
+        val rawMsg = (fields.message ?: fields.error).orEmpty().trim().lowercase()
         val normalizedStatus = fields.status?.trim()?.lowercase()
-        val lowerMsg = serverMsg?.lowercase().orEmpty()
+
+        // Positive running/online server health check response should never lock the user out
+        if (fields.httpCode in 200..299 &&
+            normalizedStatus !in offTokens &&
+            fields.enabled != false &&
+            fields.active != false &&
+            fields.revoked != true &&
+            fields.valid != false &&
+            fields.authorized != false &&
+            fields.authenticated != false &&
+            fields.success != false &&
+            (isRunningBannerMessage(rawMsg) ||
+                fields.success == true ||
+                fields.enabled == true ||
+                fields.active == true ||
+                fields.valid == true ||
+                fields.authorized == true ||
+                (normalizedStatus != null && normalizedStatus in onTokens))
+        ) {
+            return StatusCheckResult.Active(AuthMessages.SESSION_ACTIVE)
+        }
 
         val isUnknownAction = (fields.httpCode == 400 || fields.httpCode == 404 || fields.httpCode == 405) &&
-            (lowerMsg.contains("unknown action") ||
-                lowerMsg.contains("invalid action") ||
-                lowerMsg.contains("unsupported") ||
-                lowerMsg.contains("method not allowed") ||
-                lowerMsg.isEmpty())
+            (rawMsg.contains("unknown action") ||
+                rawMsg.contains("invalid action") ||
+                rawMsg.contains("unsupported") ||
+                rawMsg.contains("method not allowed") ||
+                rawMsg.isEmpty())
 
         if (isUnknownAction) {
             return StatusCheckResult.UnsupportedOrSkipped
         }
 
-        val messageSuggestsOff = lowerMsg.contains("turned off") ||
-            lowerMsg.contains("system is off") ||
-            lowerMsg.contains("currently off") ||
-            lowerMsg.contains("system off") ||
-            lowerMsg.contains("disabled") ||
-            lowerMsg.contains("maintenance")
-
         val isSystemOff = fields.httpCode == 403 ||
             (normalizedStatus != null && normalizedStatus in offTokens) ||
             fields.enabled == false ||
             fields.active == false ||
-            (fields.success == false && messageSuggestsOff)
+            (fields.success == false && isOffMessage(rawMsg))
 
         if (isSystemOff) {
-            return StatusCheckResult.SystemOff(
-                serverMsg ?: "System is currently turned OFF by the administrator."
-            )
+            return StatusCheckResult.SystemOff(AuthMessages.APP_TURNED_OFF)
         }
 
         val isRevoked = fields.httpCode == 401 ||
@@ -146,28 +179,21 @@ object AuthDecisionMapper {
             fields.success == false
 
         if (isRevoked) {
-            return StatusCheckResult.Revoked(
-                serverMsg ?: "Access revoked or password updated. Please log in again."
-            )
+            return StatusCheckResult.Revoked(AuthMessages.WRONG_PASSWORD)
         }
 
-        val isActive = fields.httpCode in 200..299 && (
-            fields.success == true ||
-                fields.enabled == true ||
-                fields.active == true ||
-                fields.valid == true ||
-                fields.authorized == true ||
-                (normalizedStatus != null && normalizedStatus in onTokens)
-            )
-
-        if (isActive) {
-            return StatusCheckResult.Active(serverMsg)
+        if (fields.httpCode >= 500) {
+            return StatusCheckResult.NetworkError(AuthMessages.NETWORK_ERROR)
         }
 
         return StatusCheckResult.UnsupportedOrSkipped
     }
 }
 
+/**
+ * Direct client for the Vercel backend (`https://jrs-ff-voice-server.vercel.app/api`).
+ * Never contains or sends any Telegram Bot Token.
+ */
 class AuthApiClient {
     suspend fun login(password: String, userId: String): LoginResult = withContext(Dispatchers.IO) {
         val payload = JSONObject().apply {
@@ -178,11 +204,8 @@ class AuthApiClient {
         try {
             val fields = executePostJson(AUTH_ENDPOINT, payload)
             AuthDecisionMapper.evaluateLoginResponse(fields)
-        } catch (t: Throwable) {
-            LoginResult.NetworkError(
-                t.localizedMessage?.takeIf { it.isNotBlank() }
-                    ?: "Unable to reach authentication server. Check your internet connection."
-            )
+        } catch (_: Throwable) {
+            LoginResult.NetworkError(AuthMessages.NETWORK_ERROR)
         }
     }
 
@@ -205,11 +228,8 @@ class AuthApiClient {
                     mapped = AuthDecisionMapper.evaluateStatusResponse(fields)
                 }
                 mapped
-            } catch (t: Throwable) {
-                StatusCheckResult.NetworkError(
-                    t.localizedMessage?.takeIf { it.isNotBlank() }
-                        ?: "Network unreachable while verifying remote status."
-                )
+            } catch (_: Throwable) {
+                StatusCheckResult.NetworkError(AuthMessages.NETWORK_ERROR)
             }
         }
 
@@ -266,7 +286,8 @@ class AuthApiClient {
             val json = JSONObject(rawBody)
             ParsedAuthFields(
                 httpCode = code,
-                success = json.optNullableBoolean("success"),
+                success = json.optNullableBoolean("success")
+                    ?: json.optNullableBoolean("ok"),
                 status = json.optNullableString("status")
                     ?: json.optNullableString("systemStatus")
                     ?: json.optNullableString("system"),
@@ -300,7 +321,7 @@ class AuthApiClient {
         return when (v) {
             is Boolean -> v
             is String -> when (v.trim().lowercase()) {
-                "true", "1", "yes", "on" -> true
+                "true", "1", "yes", "on", "running", "online" -> true
                 "false", "0", "no", "off" -> false
                 else -> null
             }

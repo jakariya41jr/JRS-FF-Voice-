@@ -7,6 +7,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.UUID
 
+/**
+ * Persistent app preferences stored in private SharedPreferences.
+ * Preserves existing preference keys across app updates so users never need to clear app data.
+ */
 class AppPreferences(context: Context) {
     private val prefs: SharedPreferences =
         context.getSharedPreferences("jrs_ff_voice_prefs", Context.MODE_PRIVATE)
@@ -15,6 +19,9 @@ class AppPreferences(context: Context) {
 
     private val _isAuthenticated = MutableStateFlow(prefs.getBoolean(KEY_IS_AUTHENTICATED, false))
     val isAuthenticated: StateFlow<Boolean> = _isAuthenticated.asStateFlow()
+
+    private val _savedPassword = MutableStateFlow(prefs.getString(KEY_SAVED_PASSWORD, "").orEmpty())
+    val savedPassword: StateFlow<String> = _savedPassword.asStateFlow()
 
     private val _lastAuthNotice = MutableStateFlow(prefs.getString(KEY_LAST_AUTH_NOTICE, null))
     val lastAuthNotice: StateFlow<String?> = _lastAuthNotice.asStateFlow()
@@ -51,13 +58,19 @@ class AppPreferences(context: Context) {
         return created
     }
 
-    fun saveAuthenticatedSession(token: String?) {
-        prefs.edit()
+    fun saveAuthenticatedSession(token: String?, password: String? = null) {
+        val editor = prefs.edit()
             .putBoolean(KEY_IS_AUTHENTICATED, true)
             .putString(KEY_SESSION_TOKEN, token)
             .remove(KEY_LAST_AUTH_NOTICE)
             .putBoolean(KEY_LAST_AUTH_SYSTEM_OFF, false)
-            .apply()
+
+        if (!password.isNullOrEmpty()) {
+            editor.putString(KEY_SAVED_PASSWORD, password)
+            _savedPassword.value = password
+        }
+        editor.apply()
+
         _isAuthenticated.value = true
         _lastAuthNotice.value = null
         _lastAuthSystemOff.value = false
@@ -100,6 +113,7 @@ class AppPreferences(context: Context) {
     companion object {
         private const val KEY_DEVICE_USER_ID = "persistent_device_user_id"
         private const val KEY_IS_AUTHENTICATED = "remote_auth_verified"
+        private const val KEY_SAVED_PASSWORD = "saved_login_password"
         private const val KEY_SESSION_TOKEN = "remote_auth_session_token"
         private const val KEY_LAST_AUTH_NOTICE = "remote_auth_last_notice"
         private const val KEY_LAST_AUTH_SYSTEM_OFF = "remote_auth_system_off"

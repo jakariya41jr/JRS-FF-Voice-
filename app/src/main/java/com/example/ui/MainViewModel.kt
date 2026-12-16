@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.JrsVoiceApp
+import com.example.auth.AuthMessages
 import com.example.auth.LoginResult
 import com.example.auth.StatusCheckResult
 import com.example.backup.PackInspectResult
@@ -22,6 +23,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val container = (application as JrsVoiceApp).container
@@ -32,6 +34,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val rootChecker = container.rootChecker
 
     val isAuthenticated: StateFlow<Boolean> = prefs.isAuthenticated
+    val savedPassword: StateFlow<String> = prefs.savedPassword
     val deviceUserId: String = prefs.deviceUserId
     val rootState: StateFlow<RootAccessState> = rootChecker.rootState
     val audioCapabilities: StateFlow<RootAudioCapabilities> = rootChecker.audioCapabilities
@@ -73,6 +76,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _authIsSystemOff = MutableStateFlow(prefs.lastAuthSystemOff.value)
     val authIsSystemOff: StateFlow<Boolean> = _authIsSystemOff.asStateFlow()
 
+    private val _authInfoMessage = MutableStateFlow<String?>(null)
+    val authInfoMessage: StateFlow<String?> = _authInfoMessage.asStateFlow()
+
     private val _uiMessages = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val uiMessages: SharedFlow<String> = _uiMessages.asSharedFlow()
 
@@ -105,6 +111,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             checkRootOnLaunch()
             if (prefs.isAuthenticated.value) {
                 verifyRemoteSessionStatus(silent = true)
+            } else if (prefs.lastAuthSystemOff.value) {
+                // Re-probe server cleanly on fresh launch so users are never stuck on a stale OFF lock
+                refreshServerConnection(silent = true)
             }
         }
     }
@@ -112,13 +121,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun clearAuthError() {
         _authErrorMessage.value = null
         _authIsSystemOff.value = false
+        _authInfoMessage.value = null
     }
 
     fun login(password: String) {
         val trimmed = password.trim()
         if (trimmed.isEmpty()) {
             _authIsSystemOff.value = false
-            _authErrorMessage.value = "Please enter a password."
+            _authInfoMessage.value = null
+            _authErrorMessage.value = AuthMessages.EMPTY_PASSWORD
             return
         }
         if (_isAuthLoading.value) return
@@ -127,31 +138,77 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _isAuthLoading.value = true
             _authErrorMessage.value = null
             _authIsSystemOff.value = false
+            _authInfoMessage.value = null
             try {
-                when (val result = authApiClient.login(password = trimmed, userId = prefs.deviceUserId)) {
+                val result = withTimeoutOrNull(15_000L) {
+                    authApiClient.login(password = trimmed, userId = prefs.deviceUserId)
+                } ?: LoginResult.NetworkError(AuthMessages.NETWORK_ERROR)
+
+                when (result) {
                     is LoginResult.Success -> {
-                        prefs.saveAuthenticatedSession(result.sessionToken)
+                        prefs.saveAuthenticatedSession(result.sessionToken, password = trimmed)
                         _authIsSystemOff.value = false
                         _authErrorMessage.value = null
+                        _authInfoMessage.value = null
                         checkRootOnLaunch()
                     }
                     is LoginResult.SystemOff -> {
-                        prefs.clearAuthenticatedSession(result.message, isSystemOff = true)
+                        prefs.clearAuthenticatedSession(AuthMessages.APP_TURNED_OFF, isSystemOff = true)
                         _authIsSystemOff.value = true
-                        _authErrorMessage.value = result.message
+                        _authErrorMessage.value = AuthMessages.APP_TURNED_OFF
                     }
                     is LoginResult.InvalidCredentials -> {
-                        prefs.clearAuthenticatedSession(result.message, isSystemOff = false)
+                        prefs.clearAuthenticatedSession(AuthMessages.WRONG_PASSWORD, isSystemOff = false)
                         _authIsSystemOff.value = false
-                        _authErrorMessage.value = result.message
+                        _authErrorMessage.value = AuthMessages.WRONG_PASSWORD
                     }
                     is LoginResult.NetworkError -> {
                         _authIsSystemOff.value = false
-                        _authErrorMessage.value = result.message
+                        _authErrorMessage.value = AuthMessages.NETWORK_ERROR
                     }
                 }
             } finally {
                 _isAuthLoading.value = false
+            }
+        }
+    }
+
+    fun refreshServerConnection(silent: Boolean = false) {
+        if (_isAuthLoading.value || _isCheckingStatus.value) return
+        viewModelScope.launch {
+            _isCheckingStatus.value = true
+            _authErrorMessage.value = null
+            _authIsSystemOff.value = false
+            _authInfoMessage.value = null
+            try {
+                val status = withTimeoutOrNull(14_000L) {
+                    authApiClient.checkStatus(prefs.deviceUserId, prefs.sessionToken)
+                } ?: StatusCheckResult.NetworkError(AuthMessages.NETWORK_ERROR)
+
+                when (status) {
+                    is StatusCheckResult.SystemOff -> {
+                        prefs.clearAuthenticatedSession(AuthMessages.APP_TURNED_OFF, isSystemOff = true)
+                        _authIsSystemOff.value = true
+                        _authErrorMessage.value = AuthMessages.APP_TURNED_OFF
+                    }
+                    is StatusCheckResult.NetworkError -> {
+                        if (!silent) {
+                            _authErrorMessage.value = AuthMessages.NETWORK_ERROR
+                        }
+                    }
+                    is StatusCheckResult.Active,
+                    is StatusCheckResult.UnsupportedOrSkipped,
+                    is StatusCheckResult.Revoked -> {
+                        prefs.clearAuthenticatedSession(noticeMessage = null, isSystemOff = false)
+                        _authIsSystemOff.value = false
+                        _authErrorMessage.value = null
+                        if (!silent) {
+                            _authInfoMessage.value = "সার্ভার সংযোগ সচল আছে। এখন লগইন করতে পারেন।"
+                        }
+                    }
+                }
+            } finally {
+                _isCheckingStatus.value = false
             }
         }
     }
@@ -161,32 +218,69 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _isCheckingStatus.value = true
             try {
-                when (val status = authApiClient.checkStatus(prefs.deviceUserId, prefs.sessionToken)) {
-                    is StatusCheckResult.Active -> {
-                        if (!silent) {
-                            _uiMessages.tryEmit(status.message ?: "Access verified: System is ON.")
+                val currentSavedPassword = prefs.savedPassword.value.trim()
+                if (currentSavedPassword.isNotEmpty()) {
+                    val result = withTimeoutOrNull(15_000L) {
+                        authApiClient.login(password = currentSavedPassword, userId = prefs.deviceUserId)
+                    } ?: LoginResult.NetworkError(AuthMessages.NETWORK_ERROR)
+
+                    when (result) {
+                        is LoginResult.Success -> {
+                            prefs.saveAuthenticatedSession(result.sessionToken, password = currentSavedPassword)
+                            if (!silent) {
+                                _uiMessages.tryEmit(AuthMessages.SESSION_ACTIVE)
+                            }
+                        }
+                        is LoginResult.SystemOff -> {
+                            soundEngine.shutdown()
+                            prefs.clearAuthenticatedSession(AuthMessages.APP_TURNED_OFF, isSystemOff = true)
+                            _authIsSystemOff.value = true
+                            _authErrorMessage.value = AuthMessages.APP_TURNED_OFF
+                        }
+                        is LoginResult.InvalidCredentials -> {
+                            soundEngine.shutdown()
+                            prefs.clearAuthenticatedSession(AuthMessages.WRONG_PASSWORD, isSystemOff = false)
+                            _authIsSystemOff.value = false
+                            _authErrorMessage.value = AuthMessages.WRONG_PASSWORD
+                        }
+                        is LoginResult.NetworkError -> {
+                            if (!silent) {
+                                _uiMessages.tryEmit(AuthMessages.NETWORK_ERROR)
+                            }
                         }
                     }
-                    is StatusCheckResult.SystemOff -> {
-                        soundEngine.shutdown()
-                        prefs.clearAuthenticatedSession(status.message, isSystemOff = true)
-                        _authIsSystemOff.value = true
-                        _authErrorMessage.value = status.message
-                    }
-                    is StatusCheckResult.Revoked -> {
-                        soundEngine.shutdown()
-                        prefs.clearAuthenticatedSession(status.message, isSystemOff = false)
-                        _authIsSystemOff.value = false
-                        _authErrorMessage.value = status.message
-                    }
-                    is StatusCheckResult.UnsupportedOrSkipped -> {
-                        if (!silent) {
-                            _uiMessages.tryEmit("Session active locally.")
+                } else {
+                    val status = withTimeoutOrNull(14_000L) {
+                        authApiClient.checkStatus(prefs.deviceUserId, prefs.sessionToken)
+                    } ?: StatusCheckResult.NetworkError(AuthMessages.NETWORK_ERROR)
+
+                    when (status) {
+                        is StatusCheckResult.Active -> {
+                            if (!silent) {
+                                _uiMessages.tryEmit(AuthMessages.SESSION_ACTIVE)
+                            }
                         }
-                    }
-                    is StatusCheckResult.NetworkError -> {
-                        if (!silent) {
-                            _uiMessages.tryEmit(status.message)
+                        is StatusCheckResult.SystemOff -> {
+                            soundEngine.shutdown()
+                            prefs.clearAuthenticatedSession(AuthMessages.APP_TURNED_OFF, isSystemOff = true)
+                            _authIsSystemOff.value = true
+                            _authErrorMessage.value = AuthMessages.APP_TURNED_OFF
+                        }
+                        is StatusCheckResult.Revoked -> {
+                            soundEngine.shutdown()
+                            prefs.clearAuthenticatedSession(AuthMessages.WRONG_PASSWORD, isSystemOff = false)
+                            _authIsSystemOff.value = false
+                            _authErrorMessage.value = AuthMessages.WRONG_PASSWORD
+                        }
+                        is StatusCheckResult.UnsupportedOrSkipped -> {
+                            if (!silent) {
+                                _uiMessages.tryEmit(AuthMessages.SESSION_ACTIVE)
+                            }
+                        }
+                        is StatusCheckResult.NetworkError -> {
+                            if (!silent) {
+                                _uiMessages.tryEmit(AuthMessages.NETWORK_ERROR)
+                            }
                         }
                     }
                 }
@@ -201,6 +295,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         prefs.clearAuthenticatedSession(noticeMessage = null, isSystemOff = false)
         _authIsSystemOff.value = false
         _authErrorMessage.value = null
+        _authInfoMessage.value = null
     }
 
     fun checkRootOnLaunch() {
