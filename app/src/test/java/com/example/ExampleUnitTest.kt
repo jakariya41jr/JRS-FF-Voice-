@@ -11,6 +11,10 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.io.FileOutputStream
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
 
 class ExampleUnitTest {
     @Test
@@ -71,5 +75,61 @@ class ExampleUnitTest {
         assertEquals("images/001_booyah.png", index.findMatchingImageForAudio("audio/001_booyah.wav"))
         assertNull(index.findMatchingImageForAudio("audio/002_rush.m4a"))
         assertEquals("001 booyah", VoicePackPathHelper.titleFromPath("audio/001_booyah.wav"))
+    }
+
+    @Test
+    fun `real isfile zip archive with manifest and missing image resolves cleanly via ZipFile`() {
+        val packFile = File.createTempFile("funny_voice_pack_test", ".isfile")
+        try {
+            val manifest = """
+                {
+                  "format": "isfile",
+                  "version": 1,
+                  "app": "JRS FF VOICE",
+                  "count": 2,
+                  "cards": [
+                    { "name": "আমি ও বিয়েতে আসতাছি রে", "audio": "audio\\001.wav", "image": "images\\001.jpg" },
+                    { "name": "দিং দিং", "audio": "audio\\002.m4a" }
+                  ]
+                }
+            """.trimIndent()
+
+            ZipOutputStream(FileOutputStream(packFile)).use { zip ->
+                zip.putNextEntry(ZipEntry("manifest.json"))
+                zip.write("\uFEFF$manifest".toByteArray(Charsets.UTF_8))
+                zip.closeEntry()
+
+                zip.putNextEntry(ZipEntry("audio/001.wav"))
+                zip.write(byteArrayOf(1, 2, 3, 4))
+                zip.closeEntry()
+
+                zip.putNextEntry(ZipEntry("audio/002.m4a"))
+                zip.write(byteArrayOf(5, 6, 7, 8))
+                zip.closeEntry()
+
+                zip.putNextEntry(ZipEntry("images/001.jpg"))
+                zip.write(byteArrayOf(9, 10))
+                zip.closeEntry()
+            }
+
+            val entryNames = mutableListOf<String>()
+            ZipFile(packFile).use { zip ->
+                val e = zip.entries()
+                while (e.hasMoreElements()) {
+                    val entry = e.nextElement()
+                    if (!entry.isDirectory) entryNames.add(entry.name)
+                }
+            }
+
+            val index = ArchiveEntryIndex(entryNames)
+            assertEquals("manifest.json", index.findManifestEntry())
+            assertEquals("audio/001.wav", index.resolveEntry("audio\\001.wav", listOf("audio")))
+            assertEquals("audio/002.m4a", index.resolveEntry("audio\\002.m4a", listOf("audio")))
+            assertEquals("images/001.jpg", index.resolveEntry("images\\001.jpg", listOf("images")))
+            assertNull(index.findMatchingImageForAudio("audio/002.m4a"))
+            assertEquals(listOf("audio/001.wav", "audio/002.m4a"), index.collectAudioEntries())
+        } finally {
+            packFile.delete()
+        }
     }
 }

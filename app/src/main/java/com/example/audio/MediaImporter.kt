@@ -267,8 +267,10 @@ class MediaImporter(private val context: Context) {
             var sampleCount = 0L
             var peakNorm = 0.0
             var decodedFrames = 0
+            var loopIterations = 0
 
-            while (!sawOutputEos && decodedFrames < 120) {
+            while (!sawOutputEos && decodedFrames < 120 && loopIterations < 400) {
+                loopIterations++
                 if (!sawInputEos) {
                     val inIdx = codec.dequeueInputBuffer(5000)
                     if (inIdx >= 0) {

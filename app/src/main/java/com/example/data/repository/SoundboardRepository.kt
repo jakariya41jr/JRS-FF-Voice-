@@ -169,4 +169,8 @@ class SoundboardRepository(
         soundDao.insertCards(entities)
         return entities.size
     }
+
+    fun cleanupPendingPack(parsed: ParsedVoicePack?) {
+        voicePackManager.cleanupCachedPack(parsed)
+    }
 }

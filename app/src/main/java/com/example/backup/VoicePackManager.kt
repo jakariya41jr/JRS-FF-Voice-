@@ -31,6 +31,8 @@ data class ParsedPackItem(
 
 data class ParsedVoicePack(
     val sourceUri: Uri,
+    val cachedArchivePath: String?,
+    val ownsCachedFile: Boolean,
     val items: List<ParsedPackItem>
 )
 
@@ -125,13 +127,42 @@ class VoicePackManager(
             }
         }
 
+    fun cleanupCachedPack(pack: ParsedVoicePack?) {
+        if (pack != null && pack.ownsCachedFile && !pack.cachedArchivePath.isNullOrBlank()) {
+            try {
+                File(pack.cachedArchivePath).delete()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
     suspend fun inspectPack(sourceUri: Uri): PackInspectResult = withContext(Dispatchers.IO) {
-        val archiveRead = readArchiveCatalog(sourceUri)
-            ?: return@withContext PackInspectResult.Error("Could not open the selected pack file.")
+        val prepared = prepareArchiveFile(sourceUri)
+        val archiveFile = prepared?.first
+        val ownsCachedFile = prepared?.second ?: false
+
+        val archiveRead = if (archiveFile != null) {
+            readCatalogWithZipFile(archiveFile)
+                ?: readCatalogFromFileStream(archiveFile)
+        } else {
+            try {
+                openUriInputStream(sourceUri)?.use { readCatalogFromZipStream(it) }
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
+        if (archiveRead == null) {
+            if (ownsCachedFile) archiveFile?.delete()
+            return@withContext PackInspectResult.Error(
+                "Could not open the selected file as a ZIP/.isfile/.jrsff archive."
+            )
+        }
 
         if (archiveRead.entryNames.isEmpty()) {
+            if (ownsCachedFile) archiveFile?.delete()
             return@withContext PackInspectResult.Error(
-                "Selected file is not a valid ZIP/.isfile/.jrsff pack or contains no files."
+                "Archive opened (ZIP error: ${archiveRead.diagnosticNote ?: "none"}), but 0 entries were found inside."
             )
         }
 
@@ -144,7 +175,7 @@ class VoicePackManager(
             parsedItems.addAll(parseManifestItems(manifestText, index))
         }
 
-        // Fallback when manifest.json / pack.json is absent, partial, or uses unexpected keys
+        // Fallback: scan all audio files inside the archive when manifest is absent or has unexpected schema
         if (parsedItems.isEmpty()) {
             val audioEntries = index.collectAudioEntries()
             audioEntries.forEach { rawAudioName ->
@@ -165,14 +196,19 @@ class VoicePackManager(
         }
 
         if (parsedItems.isEmpty()) {
+            if (ownsCachedFile) archiveFile?.delete()
+            val audioCount = index.collectAudioEntries().size
+            val manifestState = if (manifestRawName != null) "found ($manifestRawName)" else "missing"
             return@withContext PackInspectResult.Error(
-                "No supported audio files found inside the selected pack."
+                "ZIP opened (${archiveRead.entryNames.size} files, manifest: $manifestState, audio files: $audioCount), but no supported audio clips were found."
             )
         }
 
         PackInspectResult.Success(
             ParsedVoicePack(
                 sourceUri = sourceUri,
+                cachedArchivePath = archiveFile?.absolutePath,
+                ownsCachedFile = ownsCachedFile,
                 items = parsedItems
             )
         )
@@ -180,7 +216,10 @@ class VoicePackManager(
 
     suspend fun importParsedPack(parsed: ParsedVoicePack): List<SoundCardEntity> =
         withContext(Dispatchers.IO) {
-            if (parsed.items.isEmpty()) return@withContext emptyList()
+            if (parsed.items.isEmpty()) {
+                cleanupCachedPack(parsed)
+                return@withContext emptyList()
+            }
 
             val expectedAudio = parsed.items.map { it.audioEntryName }.toSet()
             val expectedThumbs = parsed.items.mapNotNull { it.thumbEntryName }.toSet()
@@ -190,7 +229,7 @@ class VoicePackManager(
 
             try {
                 extractMatchingEntries(
-                    sourceUri = parsed.sourceUri,
+                    parsed = parsed,
                     expectedAudio = expectedAudio,
                     expectedThumbs = expectedThumbs,
                     stamp = stamp,
@@ -252,6 +291,8 @@ class VoicePackManager(
                 }
             } catch (_: Throwable) {
                 emptyList()
+            } finally {
+                cleanupCachedPack(parsed)
             }
         }
 
@@ -267,11 +308,10 @@ class VoicePackManager(
                 JSONArray(cleanText)
             } else {
                 val root = JSONObject(cleanText)
-                root.optJSONArray("cards")
-                    ?: root.optJSONArray("items")
-                    ?: root.optJSONArray("voices")
-                    ?: root.optJSONArray("sounds")
-                    ?: root.optJSONArray("clips")
+                extractItemsArray(root)
+                    ?: listOf("data", "pack", "manifest").firstNotNullOfOrNull { nestedKey ->
+                        root.optJSONObject(nestedKey)?.let { extractItemsArray(it) }
+                    }
             }
         } catch (_: Throwable) {
             null
@@ -286,13 +326,15 @@ class VoicePackManager(
             val rawAudioRef = firstNonBlankString(
                 obj,
                 "audio",
-                "audioEntry",
                 "audioPath",
+                "audioFile",
+                "audioEntry",
                 "audio_path",
                 "file",
                 "sound",
                 "path",
-                "src"
+                "src",
+                "uri"
             )
             val resolvedAudio = index.resolveEntry(
                 rawAudioRef,
@@ -302,9 +344,9 @@ class VoicePackManager(
             val rawThumbRef = firstNonBlankString(
                 obj,
                 "image",
-                "thumbEntry",
                 "imagePath",
                 "image_path",
+                "thumbEntry",
                 "thumbnail",
                 "thumb",
                 "cover",
@@ -358,6 +400,16 @@ class VoicePackManager(
         return result
     }
 
+    private fun extractItemsArray(obj: JSONObject): JSONArray? {
+        return obj.optJSONArray("cards")
+            ?: obj.optJSONArray("items")
+            ?: obj.optJSONArray("voices")
+            ?: obj.optJSONArray("sounds")
+            ?: obj.optJSONArray("tracks")
+            ?: obj.optJSONArray("entries")
+            ?: obj.optJSONArray("clips")
+    }
+
     private fun firstNonBlankString(obj: JSONObject, vararg keys: String): String? {
         for (key in keys) {
             if (!obj.has(key) || obj.isNull(key)) continue
@@ -371,44 +423,31 @@ class VoicePackManager(
 
     private data class ArchiveCatalog(
         val entryNames: List<String>,
-        val manifestContents: Map<String, String>
+        val manifestContents: Map<String, String>,
+        val diagnosticNote: String? = null
     )
 
-    private fun readArchiveCatalog(sourceUri: Uri): ArchiveCatalog? {
-        // 1. Direct file path support when scheme is file:// or raw path
+    private fun prepareArchiveFile(sourceUri: Uri): Pair<File, Boolean>? {
         val directFile = resolveDirectFile(sourceUri)
-        if (directFile != null && directFile.exists() && directFile.isFile) {
-            readCatalogWithZipFile(directFile)?.let { return it }
+        if (directFile != null && directFile.exists() && directFile.isFile && directFile.canRead()) {
+            return directFile to false
         }
 
-        // 2. Stream via ContentResolver -> ZipInputStream
-        val streamCatalog = try {
-            openUriInputStream(sourceUri)?.use { input ->
-                readCatalogFromZipStream(input)
-            }
-        } catch (_: Throwable) {
-            null
-        }
-        if (streamCatalog != null && streamCatalog.entryNames.isNotEmpty()) {
-            return streamCatalog
-        }
-
-        // 3. Fallback: copy URI to a temporary cache file and open with ZipFile (handles data descriptors/central dir quirks)
-        val tempZip = File(context.cacheDir, "inspect_pack_${System.currentTimeMillis()}.zip")
+        val cacheTarget = File(context.cacheDir, "pending_voice_pack_${System.currentTimeMillis()}.zip")
         return try {
             val copied = openUriInputStream(sourceUri)?.use { input ->
-                FileOutputStream(tempZip).use { out -> input.copyTo(out) }
+                FileOutputStream(cacheTarget).use { out -> input.copyTo(out) }
                 true
             } ?: false
-            if (!copied || !tempZip.exists() || tempZip.length() == 0L) {
-                null
+            if (copied && cacheTarget.exists() && cacheTarget.length() > 0L) {
+                cacheTarget to true
             } else {
-                readCatalogWithZipFile(tempZip)
+                cacheTarget.delete()
+                null
             }
         } catch (_: Throwable) {
+            cacheTarget.delete()
             null
-        } finally {
-            tempZip.delete()
         }
     }
 
@@ -440,6 +479,14 @@ class VoicePackManager(
         }
     }
 
+    private fun readCatalogFromFileStream(file: File): ArchiveCatalog? {
+        return try {
+            FileInputStream(file).use { readCatalogFromZipStream(it) }
+        } catch (t: Throwable) {
+            ArchiveCatalog(emptyList(), emptyMap(), diagnosticNote = t.message)
+        }
+    }
+
     private fun readCatalogFromZipStream(input: InputStream): ArchiveCatalog? {
         return try {
             val names = mutableListOf<String>()
@@ -462,70 +509,76 @@ class VoicePackManager(
                 }
             }
             ArchiveCatalog(names, manifests)
-        } catch (_: Throwable) {
-            null
+        } catch (t: Throwable) {
+            ArchiveCatalog(emptyList(), emptyMap(), diagnosticNote = t.message)
         }
     }
 
     private fun extractMatchingEntries(
-        sourceUri: Uri,
+        parsed: ParsedVoicePack,
         expectedAudio: Set<String>,
         expectedThumbs: Set<String>,
         stamp: Long,
         extractedAudio: MutableMap<String, String>,
         extractedThumbs: MutableMap<String, String>
     ) {
-        val directFile = resolveDirectFile(sourceUri)
-        if (directFile != null && directFile.exists() && directFile.isFile) {
-            if (extractWithZipFile(directFile, expectedAudio, expectedThumbs, stamp, extractedAudio, extractedThumbs)) {
+        val cachedFile = parsed.cachedArchivePath?.let { File(it) }
+        if (cachedFile != null && cachedFile.exists() && cachedFile.isFile) {
+            if (extractWithZipFile(cachedFile, expectedAudio, expectedThumbs, stamp, extractedAudio, extractedThumbs)) {
                 return
             }
-        }
-
-        val extractedFromStream = try {
-            openUriInputStream(sourceUri)?.use { input ->
-                var counter = 0
-                ZipInputStream(BufferedInputStream(input)).use { zip ->
-                    var entry: ZipEntry? = zip.nextEntry
-                    while (entry != null) {
-                        val name = entry.name
-                        if (!entry.isDirectory && !name.contains("..")) {
-                            if (name in expectedAudio) {
-                                val cleanExt = VoicePackPathHelper.extensionOf(name).ifBlank { "wav" }
-                                val dest = File(soundsDir, "pack_${stamp}_${counter++}.$cleanExt")
-                                FileOutputStream(dest).use { fos -> zip.copyTo(fos) }
-                                extractedAudio[name] = dest.absolutePath
-                            } else if (name in expectedThumbs) {
-                                val cleanExt = VoicePackPathHelper.extensionOf(name).ifBlank { "jpg" }
-                                val dest = File(thumbsDir, "pack_thumb_${stamp}_${counter++}.$cleanExt")
-                                FileOutputStream(dest).use { fos -> zip.copyTo(fos) }
-                                extractedThumbs[name] = dest.absolutePath
-                            }
-                        }
-                        zip.closeEntry()
-                        entry = zip.nextEntry
+            try {
+                FileInputStream(cachedFile).use { input ->
+                    if (extractWithZipStream(input, expectedAudio, expectedThumbs, stamp, extractedAudio, extractedThumbs)) {
+                        return
                     }
                 }
-                extractedAudio.isNotEmpty()
-            } ?: false
-        } catch (_: Throwable) {
-            false
+            } catch (_: Throwable) {
+            }
         }
 
-        if (extractedFromStream) return
-
-        // Fallback via temp ZipFile
-        val tempZip = File(context.cacheDir, "import_pack_${System.currentTimeMillis()}.zip")
         try {
-            val copied = openUriInputStream(sourceUri)?.use { input ->
-                FileOutputStream(tempZip).use { out -> input.copyTo(out) }
-                true
-            } ?: false
-            if (copied && tempZip.exists() && tempZip.length() > 0L) {
-                extractWithZipFile(tempZip, expectedAudio, expectedThumbs, stamp, extractedAudio, extractedThumbs)
+            openUriInputStream(parsed.sourceUri)?.use { input ->
+                extractWithZipStream(input, expectedAudio, expectedThumbs, stamp, extractedAudio, extractedThumbs)
             }
-        } finally {
-            tempZip.delete()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun extractWithZipStream(
+        input: InputStream,
+        expectedAudio: Set<String>,
+        expectedThumbs: Set<String>,
+        stamp: Long,
+        extractedAudio: MutableMap<String, String>,
+        extractedThumbs: MutableMap<String, String>
+    ): Boolean {
+        return try {
+            var counter = 0
+            ZipInputStream(BufferedInputStream(input)).use { zip ->
+                var entry: ZipEntry? = zip.nextEntry
+                while (entry != null) {
+                    val name = entry.name
+                    if (!entry.isDirectory && !name.contains("..")) {
+                        if (name in expectedAudio) {
+                            val cleanExt = VoicePackPathHelper.extensionOf(name).ifBlank { "wav" }
+                            val dest = File(soundsDir, "pack_${stamp}_${counter++}.$cleanExt")
+                            FileOutputStream(dest).use { fos -> zip.copyTo(fos) }
+                            extractedAudio[name] = dest.absolutePath
+                        } else if (name in expectedThumbs) {
+                            val cleanExt = VoicePackPathHelper.extensionOf(name).ifBlank { "jpg" }
+                            val dest = File(thumbsDir, "pack_thumb_${stamp}_${counter++}.$cleanExt")
+                            FileOutputStream(dest).use { fos -> zip.copyTo(fos) }
+                            extractedThumbs[name] = dest.absolutePath
+                        }
+                    }
+                    zip.closeEntry()
+                    entry = zip.nextEntry
+                }
+            }
+            extractedAudio.isNotEmpty()
+        } catch (_: Throwable) {
+            false
         }
     }
 

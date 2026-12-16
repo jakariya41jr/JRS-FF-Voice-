@@ -227,13 +227,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun inspectVoicePack(sourceUri: Uri) {
+        repository.cleanupPendingPack(_pendingVoicePack.value)
+        _pendingVoicePack.value = null
         viewModelScope.launch {
             _isPackBusy.value = true
             try {
                 when (val result = repository.inspectVoicePack(sourceUri)) {
                     is PackInspectResult.Success -> {
                         if (result.pack.items.isEmpty()) {
-                            _uiMessages.tryEmit("No valid voices found in selected pack file.")
+                            repository.cleanupPendingPack(result.pack)
+                            _uiMessages.tryEmit("Archive opened, but 0 voice entries matched.")
                         } else {
                             _pendingVoicePack.value = result.pack
                         }
@@ -257,7 +260,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val addedCount = repository.mergeVoicePack(pack)
                 _uiMessages.tryEmit(
                     if (addedCount > 0) "Added $addedCount voice(s) to your library."
-                    else "Could not import voices from the selected pack."
+                    else "Could not extract valid audio clips from the selected pack."
                 )
             } finally {
                 _isPackBusy.value = false
@@ -266,6 +269,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun dismissPendingVoicePack() {
+        repository.cleanupPendingPack(_pendingVoicePack.value)
         _pendingVoicePack.value = null
     }
 }
