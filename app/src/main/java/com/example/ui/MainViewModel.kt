@@ -9,6 +9,7 @@ import com.example.backup.PackInspectResult
 import com.example.backup.ParsedVoicePack
 import com.example.data.db.SoundCardEntity
 import com.example.system.RootAccessState
+import com.example.system.RootAudioCapabilities
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -28,6 +29,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val rootChecker = container.rootChecker
 
     val rootState: StateFlow<RootAccessState> = rootChecker.rootState
+    val audioCapabilities: StateFlow<RootAudioCapabilities> = rootChecker.audioCapabilities
     val myVoiceEnabled = soundEngine.myVoiceEnabled
     val playingCardId = soundEngine.playingCardId
     val playingCardTitle = soundEngine.playingCardTitle
@@ -94,6 +96,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 soundEngine.stopAll()
             }
+        }
+    }
+
+    fun reProbeAudioRoute() {
+        viewModelScope.launch {
+            val caps = rootChecker.probeAudioRoutingCapabilities()
+            _uiMessages.tryEmit("Audio Route: ${caps.summaryLabel}")
         }
     }
 

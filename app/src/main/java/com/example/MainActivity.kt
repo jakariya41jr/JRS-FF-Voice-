@@ -68,6 +68,7 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
     val snackbarHostState = remember { SnackbarHostState() }
 
     val rootState by viewModel.rootState.collectAsStateWithLifecycle()
+    val audioCapabilities by viewModel.audioCapabilities.collectAsStateWithLifecycle()
     val isOverlayRunning by viewModel.isOverlayRunning.collectAsStateWithLifecycle()
     val myVoiceEnabled by viewModel.myVoiceEnabled.collectAsStateWithLifecycle()
     val routeState by viewModel.routeState.collectAsStateWithLifecycle()
@@ -231,6 +232,7 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
                 if (isSettingsVisible) {
                     SettingsScreen(
                         rootState = rootState,
+                        audioCapabilities = audioCapabilities,
                         hasOverlayPermission = hasOverlayPermission,
                         isOverlayRunning = isOverlayRunning,
                         rootHalGuard = rootHalGuard,
@@ -240,6 +242,7 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
                         pendingVoicePack = pendingVoicePack,
                         onBack = { showSettings = false },
                         onCheckRoot = viewModel::checkRootOnLaunch,
+                        onReProbeAudioRoute = viewModel::reProbeAudioRoute,
                         onRequestOverlayPermission = ::requestOverlayPermission,
                         onToggleOverlay = ::toggleFloatingPanel,
                         onRootHalGuardChange = viewModel::setRootHalGuard,
@@ -257,6 +260,7 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
                 } else {
                     DashboardScreen(
                         rootState = rootState,
+                        audioCapabilities = audioCapabilities,
                         hasOverlayPermission = hasOverlayPermission,
                         isOverlayRunning = isOverlayRunning,
                         myVoiceEnabled = myVoiceEnabled,

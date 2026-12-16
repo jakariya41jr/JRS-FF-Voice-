@@ -132,4 +132,34 @@ class ExampleUnitTest {
             packFile.delete()
         }
     }
+
+    @Test
+    fun `root audio parser detects alsa loopback card and tinymix uplink controls`() {
+        val procCards = """
+             0 [lahainayupiksnd]: lahaina-yupik- - lahaina-yupik-snd-card
+                                  lahaina-yupik-snd-card
+             1 [Loopback       ]: Loopback - Loopback
+                                  Loopback 1
+        """.trimIndent()
+        assertEquals(1, com.example.system.RootAudioParser.parseLoopbackCardIndex(procCards))
+        assertNull(com.example.system.RootAudioParser.parseLoopbackCardIndex("0 [kona]: kona-snd"))
+
+        val mixOut = """
+            12\tBOOL\t1\tIncall_Music Audio Mixer MultiMedia1\tOff
+            13\tINT\t1\tADC1 Volume\t84
+        """.replace("\\t", "\t")
+        assertEquals(
+            "Incall_Music Audio Mixer MultiMedia1",
+            com.example.system.RootAudioParser.parseIncallOrUplinkControl(mixOut)
+        )
+    }
+
+    @Test
+    fun `pcm soft peak limiter caps overdriven signal without hard clipping`() {
+        val samples = shortArrayOf(1000, 32000, -32000)
+        com.example.audio.PcmLimiterMath.applySteadyGainAndLimit(samples, samples.size, 2.5f)
+        assertTrue(samples[0] in 2400..2600)
+        assertTrue(samples[1] in 28000..32767)
+        assertTrue(samples[2] in -32767..-28000)
+    }
 }

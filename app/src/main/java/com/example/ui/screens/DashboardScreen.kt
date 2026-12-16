@@ -88,6 +88,8 @@ import androidx.compose.ui.unit.dp
 import com.example.audio.AudioRouteState
 import com.example.data.db.SoundCardEntity
 import com.example.system.RootAccessState
+import com.example.system.RootAudioCapabilities
+import com.example.system.VoiceChatRouteMode
 import com.example.ui.components.SoundGridCard
 import com.example.ui.components.pressScale
 import com.example.ui.theme.AmberHighlight
@@ -104,6 +106,7 @@ import kotlin.math.roundToInt
 @Composable
 fun DashboardScreen(
     rootState: RootAccessState,
+    audioCapabilities: RootAudioCapabilities,
     hasOverlayPermission: Boolean,
     isOverlayRunning: Boolean,
     myVoiceEnabled: Boolean,
@@ -188,6 +191,7 @@ fun DashboardScreen(
 
                     ControlDeckCard(
                         isRootGranted = isRootGranted,
+                        audioCapabilities = audioCapabilities,
                         isOverlayRunning = isOverlayRunning,
                         myVoiceEnabled = myVoiceEnabled,
                         routeState = routeState,
@@ -526,6 +530,7 @@ private fun OverlayPermissionBanner(
 @Composable
 private fun ControlDeckCard(
     isRootGranted: Boolean,
+    audioCapabilities: RootAudioCapabilities,
     isOverlayRunning: Boolean,
     myVoiceEnabled: Boolean,
     routeState: AudioRouteState,
@@ -581,9 +586,22 @@ private fun ControlDeckCard(
     )
 
     val statusText = when (routeState) {
-        AudioRouteState.PLAYING_SOUNDBOARD -> "Injecting Clip: ${playingCardTitle ?: "Sound"}"
+        AudioRouteState.PLAYING_SOUNDBOARD -> {
+            when (audioCapabilities.routeMode) {
+                VoiceChatRouteMode.ALSA_LOOPBACK -> "VC Loopback Active: ${playingCardTitle ?: "Sound"}"
+                VoiceChatRouteMode.HAL_INCALL_MIX -> "HAL Uplink Routing: ${playingCardTitle ?: "Sound"}"
+                VoiceChatRouteMode.LOCAL_COMM_FALLBACK -> "Comm Stream Only: ${playingCardTitle ?: "Sound"}"
+                VoiceChatRouteMode.BLOCKED_NO_ROOT -> "Blocked — Root Required"
+            }
+        }
         AudioRouteState.MY_VOICE_ON -> "Live Mic ON — Voice Passing to Stream"
         AudioRouteState.IDLE_MIC_BLOCKED -> "Live Mic Blocked — Default Safe Mode"
+    }
+
+    val routeBadgeColor = when (audioCapabilities.routeMode) {
+        VoiceChatRouteMode.ALSA_LOOPBACK, VoiceChatRouteMode.HAL_INCALL_MIX -> EmeraldActive
+        VoiceChatRouteMode.LOCAL_COMM_FALLBACK -> AmberHighlight
+        VoiceChatRouteMode.BLOCKED_NO_ROOT -> SoftRedStop
     }
 
     Surface(
@@ -633,6 +651,15 @@ private fun ControlDeckCard(
                             )
                         }
                     }
+
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "Voice Chat Path: ${audioCapabilities.summaryLabel}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = routeBadgeColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
 
                     AnimatedVisibility(
                         visible = routeState == AudioRouteState.PLAYING_SOUNDBOARD,

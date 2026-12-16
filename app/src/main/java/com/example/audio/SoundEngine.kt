@@ -2,14 +2,18 @@ package com.example.audio
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioTrack
 import android.media.MediaPlayer
 import android.media.audiofx.DynamicsProcessing
 import android.media.audiofx.LoudnessEnhancer
 import android.os.Build
 import com.example.data.db.SoundCardEntity
 import com.example.data.prefs.AppPreferences
+import com.example.system.RootAudioCapabilities
 import com.example.system.RootChecker
+import com.example.system.VoiceChatRouteMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -20,7 +24,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 
 enum class AudioRouteState {
@@ -30,17 +36,32 @@ enum class AudioRouteState {
 }
 
 class SoundEngine(
-    context: Context,
+    private val context: Context,
     private val prefs: AppPreferences,
     private val rootChecker: RootChecker
 ) {
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
+    @Volatile
+    private var activeTrack: AudioTrack? = null
+
+    @Volatile
     private var activePlayer: MediaPlayer? = null
+
+    @Volatile
+    private var loopbackProcess: Process? = null
+
+    @Volatile
+    private var activeLoopbackWav: File? = null
+
     private var dynamicsProcessing: DynamicsProcessing? = null
     private var loudnessEnhancer: LoudnessEnhancer? = null
+    private var playbackJob: Job? = null
     private var progressJob: Job? = null
+    private var cancelFlag = AtomicBoolean(false)
+
+    val audioCapabilities: StateFlow<RootAudioCapabilities> = rootChecker.audioCapabilities
 
     private val _myVoiceEnabled = MutableStateFlow(false)
     val myVoiceEnabled: StateFlow<Boolean> = _myVoiceEnabled.asStateFlow()
@@ -68,7 +89,6 @@ class SoundEngine(
         _myVoiceEnabled.value = false
         try {
             audioManager.isMicrophoneMute = true
-            // Keep audio mode consistent rather than bouncing between NORMAL & COMMUNICATION
             if (rootChecker.isRootGranted) {
                 audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
             }
@@ -85,12 +105,20 @@ class SoundEngine(
     }
 
     /**
-     * Independent soundboard volume slider: applies perceptual cubic curve to the active player
-     * without disturbing My Voice state or audio routing mode.
+     * Independent soundboard volume slider: applies perceptual cubic curve without
+     * altering My Voice mic pass-through state or audio mode.
      */
     fun updateVolume(volume: Float) {
         prefs.setVolume(volume)
-        applySteadyPlayerGain(activePlayer)
+        val gain = steadyVolumeScalar()
+        try {
+            activeTrack?.setVolume(gain)
+        } catch (_: Throwable) {
+        }
+        try {
+            activePlayer?.setVolume(gain, gain)
+        } catch (_: Throwable) {
+        }
     }
 
     fun setNormalizeVolume(enabled: Boolean) {
@@ -98,8 +126,8 @@ class SoundEngine(
     }
 
     /**
-     * Toggles direct live microphone pass-through ONLY. Never modifies soundboard volume or
-     * bounces AudioManager mode while a clip is playing.
+     * Toggles direct live microphone pass-through ONLY. Keeps soundboard volume steady
+     * and avoids speakerphone feedback loops.
      */
     fun setMyVoiceEnabled(enabled: Boolean): Boolean {
         if (!rootChecker.isRootGranted) {
@@ -138,12 +166,147 @@ class SoundEngine(
             return false
         }
 
+        val currentCancel = AtomicBoolean(false)
+        cancelFlag = currentCancel
+
+        _playingCardId.value = card.id
+        _playingCardTitle.value = card.title
+        _playbackProgress.value = 0f
+        updateRouteState()
+
+        try {
+            audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+            // Keep physical mic muted whenever My Voice is OFF to block live mic & prevent feedback loops
+            audioManager.isMicrophoneMute = !_myVoiceEnabled.value
+            // Avoid forcing speakerphone on while routing communication voice chat
+            if (_myVoiceEnabled.value && audioManager.isSpeakerphoneOn) {
+                audioManager.isSpeakerphoneOn = false
+            }
+            audioManager.setParameters("incall_music_enabled=true")
+        } catch (_: Throwable) {
+        }
+
+        playbackJob = engineScope.launch {
+            rootChecker.applySoundboardInjectionState(
+                injecting = true,
+                keepLiveMicOn = _myVoiceEnabled.value
+            )
+
+            val caps = rootChecker.audioCapabilities.value
+            val streamed = withContext(Dispatchers.IO) {
+                playViaPcmAndVoiceRoute(card, file, caps, currentCancel)
+            }
+
+            if (!currentCancel.get() && !streamed) {
+                // Fallback to MediaPlayer on USAGE_VOICE_COMMUNICATION if MediaCodec cannot decode format
+                val mpStarted = startMediaPlayerFallback(card, file)
+                if (!mpStarted) {
+                    finishPlaybackCleanup()
+                }
+            } else if (!currentCancel.get() && streamed) {
+                finishPlaybackCleanup()
+            }
+        }
+        return true
+    }
+
+    private fun playViaPcmAndVoiceRoute(
+        card: SoundCardEntity,
+        file: File,
+        caps: RootAudioCapabilities,
+        cancelled: AtomicBoolean
+    ): Boolean {
+        val clipGainDb = if (prefs.normalizeVolume.value) card.normalizedGainDb.coerceIn(-9f, 9f) else 0f
+        val clipLinearGain = PcmLimiterMath.dbToLinear(clipGainDb)
+
+        // If kernel exposes ALSA snd_aloop + tinyplay, render normalized WAV and inject directly into loopback card
+        if (caps.routeMode == VoiceChatRouteMode.ALSA_LOOPBACK && !cancelled.get()) {
+            val wavTarget = File(context.cacheDir, "jrs_loopback_${System.currentTimeMillis()}.wav")
+            val loopbackLinear = (clipLinearGain * steadyVolumeScalar()).coerceIn(0f, 3.0f)
+            if (PcmAudioDecoder.renderNormalizedWav(file, wavTarget, loopbackLinear) { cancelled.get() }) {
+                activeLoopbackWav = wavTarget
+                loopbackProcess = rootChecker.startLoopbackPlayback(wavTarget, caps)
+            }
+        }
+
+        var track: AudioTrack? = null
+        var totalDurMs = card.durationMs.coerceAtLeast(1L)
+
+        val decodedInfo = PcmAudioDecoder.streamDecodedPcm(
+            file = file,
+            isCancelled = { cancelled.get() },
+            onFormatReady = { sampleRate, channelCount, probedDurMs ->
+                if (probedDurMs > 0L) totalDurMs = probedDurMs
+                val chConfig = if (channelCount <= 1) {
+                    AudioFormat.CHANNEL_OUT_MONO
+                } else {
+                    AudioFormat.CHANNEL_OUT_STEREO
+                }
+                val minBuf = AudioTrack.getMinBufferSize(
+                    sampleRate,
+                    chConfig,
+                    AudioFormat.ENCODING_PCM_16BIT
+                ).coerceAtLeast(4096)
+
+                val newTrack = AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build()
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(sampleRate)
+                            .setChannelMask(chConfig)
+                            .build()
+                    )
+                    .setBufferSizeInBytes(minBuf * 2)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build()
+
+                newTrack.setVolume(steadyVolumeScalar())
+                newTrack.play()
+                track = newTrack
+                activeTrack = newTrack
+            },
+            onPcmChunk = { samples, count, posMs ->
+                val t = track ?: return@streamDecodedPcm
+                if (cancelled.get()) return@streamDecodedPcm
+                PcmLimiterMath.applySteadyGainAndLimit(samples, count, clipLinearGain)
+                try {
+                    t.setVolume(steadyVolumeScalar())
+                    t.write(samples, 0, count, AudioTrack.WRITE_BLOCKING)
+                } catch (_: Throwable) {
+                    return@streamDecodedPcm
+                }
+                if (totalDurMs > 0L) {
+                    _playbackProgress.value = (posMs.toFloat() / totalDurMs.toFloat()).coerceIn(0f, 1f)
+                }
+            }
+        )
+
+        val finishedTrack = track
+        if (finishedTrack != null) {
+            if (!cancelled.get()) {
+                // Allow brief drain so the final syllable isn't clipped before releasing
+                try {
+                    Thread.sleep(90L)
+                } catch (_: InterruptedException) {
+                }
+            }
+            if (activeTrack === finishedTrack) {
+                activeTrack = null
+            }
+            releaseTrack(finishedTrack)
+        }
+        return decodedInfo != null && decodedInfo.totalFrames > 0L
+    }
+
+    private fun startMediaPlayerFallback(card: SoundCardEntity, file: File): Boolean {
         val player = MediaPlayer()
         return try {
-            // Keep communication mode steady without ducking external streams
-            audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
-            audioManager.isMicrophoneMute = !_myVoiceEnabled.value
-
             player.setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
@@ -152,56 +315,36 @@ class SoundEngine(
             )
             player.setDataSource(file.absolutePath)
             player.setOnCompletionListener {
-                finishPlaybackCleanup(player)
+                finishPlaybackCleanup()
             }
-            player.setOnErrorListener { mp, _, _ ->
-                finishPlaybackCleanup(mp)
+            player.setOnErrorListener { _, _, _ ->
+                finishPlaybackCleanup()
                 true
             }
             player.prepare()
-
-            applySteadyPlayerGain(player)
-            attachLimiterAndNormalization(player.audioSessionId, card.normalizedGainDb)
-
+            val gain = steadyVolumeScalar()
+            player.setVolume(gain, gain)
+            attachFallbackLimiter(player.audioSessionId, card.normalizedGainDb)
             activePlayer = player
-            _playingCardId.value = card.id
-            _playingCardTitle.value = card.title
-            _playbackProgress.value = 0f
-            updateRouteState()
-
-            engineScope.launch {
-                rootChecker.applySoundboardInjectionState(
-                    injecting = true,
-                    keepLiveMicOn = _myVoiceEnabled.value
-                )
-            }
-
             player.start()
-            startProgressTicker(player)
+            startFallbackProgressTicker(player)
             true
         } catch (_: Throwable) {
-            finishPlaybackCleanup(player)
+            releasePlayer(player)
             false
         }
     }
 
-    private fun applySteadyPlayerGain(player: MediaPlayer?) {
-        if (player == null) return
+    private fun steadyVolumeScalar(): Float {
         val v = prefs.volume.value.coerceIn(0f, 1f)
-        // Smooth perceptual taper avoids sudden jumps at low/mid levels
-        val steadyGain = (v * v).coerceIn(0f, 1f)
-        try {
-            player.setVolume(steadyGain, steadyGain)
-        } catch (_: Throwable) {
-        }
+        return (v * v).coerceIn(0f, 1f)
     }
 
-    private fun attachLimiterAndNormalization(audioSessionId: Int, clipGainDb: Float) {
+    private fun attachFallbackLimiter(audioSessionId: Int, clipGainDb: Float) {
         releaseEffects()
         if (audioSessionId == AudioManager.ERROR || audioSessionId == 0) return
 
         val effectiveGainDb = if (prefs.normalizeVolume.value) clipGainDb.coerceIn(-9f, 9f) else 0f
-
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             try {
                 val config = DynamicsProcessing.Config.Builder(
@@ -210,20 +353,14 @@ class SoundEngine(
                     false, 0,
                     false, 0,
                     false, 0,
-                    true // Limiter enabled to prevent loud peaks and uneven spikes
+                    true
                 ).build()
                 val dp = DynamicsProcessing(0, audioSessionId, config).apply {
                     setInputGainAllChannelsTo(effectiveGainDb)
                     setLimiterAllChannelsTo(
                         DynamicsProcessing.Limiter(
-                            true,   // inUse
-                            true,   // enabled
-                            0,      // linkGroup
-                            2.0f,   // attackTime ms
-                            60.0f,  // releaseTime ms
-                            8.0f,   // ratio
-                            -1.5f,  // threshold dBFS (soft peak ceiling)
-                            0.0f    // postGain dB
+                            true, true, 0,
+                            2.0f, 60.0f, 8.0f, -1.5f, 0.0f
                         )
                     )
                     enabled = true
@@ -231,7 +368,6 @@ class SoundEngine(
                 dynamicsProcessing = dp
                 return
             } catch (_: Throwable) {
-                // Fall back to LoudnessEnhancer below on devices without DynamicsProcessing HAL
             }
         }
 
@@ -262,7 +398,7 @@ class SoundEngine(
         loudnessEnhancer = null
     }
 
-    private fun startProgressTicker(player: MediaPlayer) {
+    private fun startFallbackProgressTicker(player: MediaPlayer) {
         progressJob?.cancel()
         progressJob = engineScope.launch {
             while (isActive && activePlayer === player) {
@@ -279,24 +415,8 @@ class SoundEngine(
         }
     }
 
-    private fun finishPlaybackCleanup(player: MediaPlayer) {
-        progressJob?.cancel()
-        progressJob = null
-        releaseEffects()
-        releasePlayer(player)
-        _playingCardId.value = null
-        _playingCardTitle.value = null
-        _playbackProgress.value = 0f
-
-        try {
-            // Keep steady communication mode if My Voice is ON or Overlay is running, preventing gain jumps
-            val keepMic = _myVoiceEnabled.value
-            audioManager.isMicrophoneMute = !keepMic
-            if (keepMic || _isOverlayRunning.value) {
-                audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
-            }
-        } catch (_: Throwable) {
-        }
+    private fun finishPlaybackCleanup() {
+        stopPlaybackResources(resetModeToNormal = false)
         updateRouteState()
         engineScope.launch {
             rootChecker.applySoundboardInjectionState(
@@ -307,30 +427,10 @@ class SoundEngine(
     }
 
     fun stopPlaybackOnly() {
-        progressJob?.cancel()
-        progressJob = null
-        releaseEffects()
-        val player = activePlayer
-        activePlayer = null
-        if (player != null) {
-            try {
-                if (player.isPlaying) player.stop()
-            } catch (_: Throwable) {
-            }
-            releasePlayer(player)
-        }
-        _playingCardId.value = null
-        _playingCardTitle.value = null
-        _playbackProgress.value = 0f
-
-        try {
-            val keepMic = _myVoiceEnabled.value
-            audioManager.isMicrophoneMute = !keepMic
-            if (keepMic || _isOverlayRunning.value) {
-                audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
-            }
-        } catch (_: Throwable) {
-        }
+        cancelFlag.set(true)
+        playbackJob?.cancel()
+        playbackJob = null
+        stopPlaybackResources(resetModeToNormal = false)
         updateRouteState()
         engineScope.launch {
             rootChecker.applySoundboardInjectionState(
@@ -341,31 +441,59 @@ class SoundEngine(
     }
 
     fun stopAll() {
-        progressJob?.cancel()
-        progressJob = null
-        releaseEffects()
-        val player = activePlayer
-        activePlayer = null
-        if (player != null) {
-            try {
-                if (player.isPlaying) player.stop()
-            } catch (_: Throwable) {
-            }
-            releasePlayer(player)
-        }
-        _playingCardId.value = null
-        _playingCardTitle.value = null
-        _playbackProgress.value = 0f
+        cancelFlag.set(true)
+        playbackJob?.cancel()
+        playbackJob = null
         _myVoiceEnabled.value = false
-
-        try {
-            audioManager.isMicrophoneMute = true
-            audioManager.mode = AudioManager.MODE_NORMAL
-        } catch (_: Throwable) {
-        }
+        stopPlaybackResources(resetModeToNormal = true)
         updateRouteState()
         engineScope.launch {
             rootChecker.resetAudioRoutingCleanly()
+        }
+    }
+
+    private fun stopPlaybackResources(resetModeToNormal: Boolean) {
+        progressJob?.cancel()
+        progressJob = null
+        releaseEffects()
+
+        activeTrack?.let { interruptTrack(it) }
+        activeTrack = null
+
+        activePlayer?.let { releasePlayer(it) }
+        activePlayer = null
+
+        val proc = loopbackProcess
+        val wav = activeLoopbackWav
+        loopbackProcess = null
+        activeLoopbackWav = null
+        if (proc != null || wav != null) {
+            engineScope.launch(Dispatchers.IO) {
+                rootChecker.stopLoopbackPlayback(proc, wav)
+                try {
+                    wav?.delete()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+
+        _playingCardId.value = null
+        _playingCardTitle.value = null
+        _playbackProgress.value = 0f
+
+        try {
+            audioManager.setParameters("incall_music_enabled=false")
+            if (resetModeToNormal) {
+                audioManager.isMicrophoneMute = true
+                audioManager.mode = AudioManager.MODE_NORMAL
+            } else {
+                val keepMic = _myVoiceEnabled.value
+                audioManager.isMicrophoneMute = !keepMic
+                if (keepMic || _isOverlayRunning.value) {
+                    audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+                }
+            }
+        } catch (_: Throwable) {
         }
     }
 
@@ -377,7 +505,33 @@ class SoundEngine(
         }
     }
 
+    private fun interruptTrack(track: AudioTrack) {
+        try {
+            if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                track.pause()
+                track.flush()
+                track.stop()
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun releaseTrack(track: AudioTrack) {
+        interruptTrack(track)
+        try {
+            track.release()
+        } catch (_: Throwable) {
+        }
+        if (activeTrack === track) {
+            activeTrack = null
+        }
+    }
+
     private fun releasePlayer(player: MediaPlayer) {
+        try {
+            if (player.isPlaying) player.stop()
+        } catch (_: Throwable) {
+        }
         try {
             player.reset()
             player.release()

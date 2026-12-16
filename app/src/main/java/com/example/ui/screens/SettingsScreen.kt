@@ -63,6 +63,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.backup.ParsedVoicePack
 import com.example.system.RootAccessState
+import com.example.system.RootAudioCapabilities
+import com.example.system.VoiceChatRouteMode
 import com.example.ui.components.pressScale
 import com.example.ui.theme.AmberHighlight
 import com.example.ui.theme.CyanVoice
@@ -77,6 +79,7 @@ import com.example.ui.theme.VioletPlaying
 @Composable
 fun SettingsScreen(
     rootState: RootAccessState,
+    audioCapabilities: RootAudioCapabilities,
     hasOverlayPermission: Boolean,
     isOverlayRunning: Boolean,
     rootHalGuard: Boolean,
@@ -86,6 +89,7 @@ fun SettingsScreen(
     pendingVoicePack: ParsedVoicePack?,
     onBack: () -> Unit,
     onCheckRoot: () -> Unit,
+    onReProbeAudioRoute: () -> Unit,
     onRequestOverlayPermission: () -> Unit,
     onToggleOverlay: () -> Unit,
     onRootHalGuardChange: (Boolean) -> Unit,
@@ -249,6 +253,54 @@ fun SettingsScreen(
                         Icon(Icons.Filled.Refresh, contentDescription = "Re-check Root")
                         Spacer(modifier = Modifier.width(8.dp))
                         Text("Check / Request Root Access")
+                    }
+
+                    // Live Voice Chat Audio Routing Probe Diagnostics
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MutedCard,
+                        border = BorderStroke(
+                            1.dp,
+                            when (audioCapabilities.routeMode) {
+                                VoiceChatRouteMode.ALSA_LOOPBACK, VoiceChatRouteMode.HAL_INCALL_MIX -> EmeraldActive.copy(alpha = 0.55f)
+                                VoiceChatRouteMode.LOCAL_COMM_FALLBACK -> AmberHighlight.copy(alpha = 0.6f)
+                                VoiceChatRouteMode.BLOCKED_NO_ROOT -> MutedBorder
+                            }
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "Voice Chat Route: ${audioCapabilities.summaryLabel}",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = when (audioCapabilities.routeMode) {
+                                    VoiceChatRouteMode.ALSA_LOOPBACK, VoiceChatRouteMode.HAL_INCALL_MIX -> EmeraldActive
+                                    VoiceChatRouteMode.LOCAL_COMM_FALLBACK -> AmberHighlight
+                                    VoiceChatRouteMode.BLOCKED_NO_ROOT -> SoftRedStop
+                                }
+                            )
+                            Text(
+                                text = audioCapabilities.diagnosticDetail,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MutedText
+                            )
+                            OutlinedButton(
+                                onClick = onReProbeAudioRoute,
+                                enabled = isRootGranted,
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("reprobe_audio_route_button")
+                            ) {
+                                Icon(Icons.Filled.Refresh, contentDescription = "Re-probe Audio Route")
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Re-probe Audio Routing")
+                            }
+                        }
                     }
 
                     Surface(

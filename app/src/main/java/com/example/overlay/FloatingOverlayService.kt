@@ -44,6 +44,8 @@ import com.example.MainActivity
 import com.example.R
 import com.example.audio.AudioRouteState
 import com.example.data.db.SoundCardEntity
+import com.example.system.RootAudioCapabilities
+import com.example.system.VoiceChatRouteMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -557,12 +559,19 @@ class FloatingOverlayService : Service() {
                 engine.myVoiceEnabled,
                 engine.routeState
             ) { cards, playingId, playingTitle, myVoice, routeState ->
-                OverlaySnapshot(cards, playingId, playingTitle, myVoice, routeState)
+                OverlaySnapshot(
+                    cards,
+                    playingId,
+                    playingTitle,
+                    myVoice,
+                    routeState,
+                    engine.audioCapabilities.value
+                )
             }.collect { snap ->
                 latestCards = snap.cards
                 latestPlayingId = snap.playingId
 
-                updateBubbleAndHeader(snap.routeState, snap.playingTitle, snap.myVoice)
+                updateBubbleAndHeader(snap.routeState, snap.playingTitle, snap.myVoice, snap.audioCaps)
                 renderSoundGrid(animateSwap = false)
             }
         }
@@ -573,13 +582,15 @@ class FloatingOverlayService : Service() {
         val playingId: Long?,
         val playingTitle: String?,
         val myVoice: Boolean,
-        val routeState: AudioRouteState
+        val routeState: AudioRouteState,
+        val audioCaps: RootAudioCapabilities
     )
 
     private fun updateBubbleAndHeader(
         routeState: AudioRouteState,
         playingTitle: String?,
-        myVoice: Boolean
+        myVoice: Boolean,
+        audioCaps: RootAudioCapabilities
     ) {
         val bubble = bubbleView
         val statusTv = statusLabel
@@ -597,7 +608,13 @@ class FloatingOverlayService : Service() {
                     }
                 }
                 statusTv?.apply {
-                    text = "Playing: ${playingTitle ?: "Audio"}"
+                    val prefix = when (audioCaps.routeMode) {
+                        VoiceChatRouteMode.ALSA_LOOPBACK -> "VC Loopback"
+                        VoiceChatRouteMode.HAL_INCALL_MIX -> "VC Uplink"
+                        VoiceChatRouteMode.LOCAL_COMM_FALLBACK -> "Comm Only"
+                        VoiceChatRouteMode.BLOCKED_NO_ROOT -> "No Root"
+                    }
+                    text = "$prefix: ${playingTitle ?: "Audio"}"
                     setTextColor(Color.parseColor("#F59E0B"))
                 }
             }
@@ -627,7 +644,12 @@ class FloatingOverlayService : Service() {
                     }
                 }
                 statusTv?.apply {
-                    text = "Mic Blocked"
+                    text = when (audioCaps.routeMode) {
+                        VoiceChatRouteMode.ALSA_LOOPBACK -> "Mic Off • Loopback"
+                        VoiceChatRouteMode.HAL_INCALL_MIX -> "Mic Off • HAL Uplink"
+                        VoiceChatRouteMode.LOCAL_COMM_FALLBACK -> "Mic Off • Comm Only"
+                        VoiceChatRouteMode.BLOCKED_NO_ROOT -> "Mic Off • No Root"
+                    }
                     setTextColor(Color.parseColor("#9AA4B2"))
                 }
             }
