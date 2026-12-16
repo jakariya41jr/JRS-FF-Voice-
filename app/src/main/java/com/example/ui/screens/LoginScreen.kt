@@ -43,13 +43,12 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.CheckCircleOutline
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Public
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
@@ -58,7 +57,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -97,27 +95,26 @@ import com.example.ui.theme.MutedSurface
 import com.example.ui.theme.MutedText
 import com.example.ui.theme.SoftRedStop
 import com.example.ui.theme.VioletPlaying
+import kotlinx.coroutines.delay
 
 @Composable
 fun LoginScreen(
     deviceUserId: String,
     savedPassword: String,
     isLoading: Boolean,
-    isRefreshing: Boolean,
     errorMessage: String?,
-    infoMessage: String?,
     isSystemOff: Boolean,
     onLoginSubmit: (String) -> Unit,
-    onRefreshConnection: () -> Unit,
     onClearError: () -> Unit,
     onCopyDeviceId: () -> Unit,
     onOpenDeveloperLink: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    // Pre-fill previously saved password so returning users can tap Login immediately
+    // Pre-fill previously saved valid password so returning users can tap Login directly
     var password by rememberSaveable { mutableStateOf(savedPassword) }
     var passwordVisible by rememberSaveable { mutableStateOf(false) }
     var cardVisible by remember { mutableStateOf(false) }
+    var copiedFeedback by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         cardVisible = true
@@ -129,9 +126,15 @@ fun LoginScreen(
         }
     }
 
+    LaunchedEffect(copiedFeedback) {
+        if (copiedFeedback) {
+            delay(1400)
+            copiedFeedback = false
+        }
+    }
+
     val clipboardManager = LocalClipboardManager.current
     val submitInteraction = remember { MutableInteractionSource() }
-    val refreshInteraction = remember { MutableInteractionSource() }
     val webInteraction = remember { MutableInteractionSource() }
 
     // Subtle dark-mode ambient glow pulse
@@ -150,7 +153,6 @@ fun LoginScreen(
         targetValue = when {
             isSystemOff -> AmberHighlight.copy(alpha = 0.65f)
             !errorMessage.isNullOrBlank() -> SoftRedStop.copy(alpha = 0.65f)
-            !infoMessage.isNullOrBlank() -> EmeraldActive.copy(alpha = 0.65f)
             else -> CyanVoice.copy(alpha = glowAlpha + 0.12f)
         },
         animationSpec = tween(250),
@@ -191,7 +193,7 @@ fun LoginScreen(
         }
 
         Column(modifier = Modifier.fillMaxSize()) {
-            // Top bar with clean JRS FF Voice branding and icon-only website button
+            // Top bar with JRS FF Voice branding and icon-only website button (no visible URL text)
             Surface(
                 color = MutedSurface.copy(alpha = 0.92f),
                 border = BorderStroke(1.dp, MutedBorder),
@@ -311,7 +313,7 @@ fun LoginScreen(
                                 }
                             }
 
-                            // Persistent Device ID pill (kept across app updates without clearing data)
+                            // Persistent Device ID copy row
                             Surface(
                                 shape = RoundedCornerShape(12.dp),
                                 color = MutedCard,
@@ -327,9 +329,9 @@ fun LoginScreen(
                                 ) {
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(
-                                            text = "Device ID",
+                                            text = if (copiedFeedback) "Device ID (কপি হয়েছে)" else "Device ID",
                                             style = MaterialTheme.typography.labelSmall,
-                                            color = MutedText
+                                            color = if (copiedFeedback) EmeraldActive else MutedText
                                         )
                                         Text(
                                             text = deviceUserId,
@@ -343,14 +345,15 @@ fun LoginScreen(
                                     IconButton(
                                         onClick = {
                                             clipboardManager.setText(AnnotatedString(deviceUserId))
+                                            copiedFeedback = true
                                             onCopyDeviceId()
                                         },
                                         modifier = Modifier.testTag("copy_device_id_button")
                                     ) {
                                         Icon(
-                                            imageVector = Icons.Filled.ContentCopy,
+                                            imageVector = if (copiedFeedback) Icons.Filled.Check else Icons.Filled.ContentCopy,
                                             contentDescription = "Copy Device ID",
-                                            tint = CyanVoice,
+                                            tint = if (copiedFeedback) EmeraldActive else CyanVoice,
                                             modifier = Modifier.size(18.dp)
                                         )
                                     }
@@ -361,7 +364,7 @@ fun LoginScreen(
                                 value = password,
                                 onValueChange = {
                                     password = it
-                                    if (!errorMessage.isNullOrBlank() || !infoMessage.isNullOrBlank()) {
+                                    if (!errorMessage.isNullOrBlank()) {
                                         onClearError()
                                     }
                                 },
@@ -416,7 +419,7 @@ fun LoginScreen(
                                     .testTag("login_password_input")
                             )
 
-                            // Friendly Bengali error / system OFF banner (never exposes raw codes or stack traces)
+                            // Friendly Bengali error / system OFF banner
                             AnimatedVisibility(
                                 visible = !errorMessage.isNullOrBlank(),
                                 enter = fadeIn(tween(180)) + expandVertically(tween(200)),
@@ -462,41 +465,7 @@ fun LoginScreen(
                                 }
                             }
 
-                            // Friendly connection-active notice after Refresh
-                            AnimatedVisibility(
-                                visible = !infoMessage.isNullOrBlank() && errorMessage.isNullOrBlank(),
-                                enter = fadeIn(tween(180)) + expandVertically(tween(200)),
-                                exit = fadeOut(tween(140)) + shrinkVertically(tween(160))
-                            ) {
-                                Surface(
-                                    shape = RoundedCornerShape(14.dp),
-                                    color = EmeraldActive.copy(alpha = 0.14f),
-                                    border = BorderStroke(1.dp, EmeraldActive),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .testTag("login_info_banner")
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(12.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Filled.CheckCircleOutline,
-                                            contentDescription = null,
-                                            tint = EmeraldActive,
-                                            modifier = Modifier.size(20.dp)
-                                        )
-                                        Text(
-                                            text = infoMessage.orEmpty(),
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            color = MaterialTheme.colorScheme.onSurface
-                                        )
-                                    }
-                                }
-                            }
-
-                            // Login button stays enabled even after SystemOff so users are never stuck
+                            // Primary Login button: handles server check and retries automatically behind the scenes
                             Button(
                                 onClick = { onLoginSubmit(password) },
                                 interactionSource = submitInteraction,
@@ -547,39 +516,6 @@ fun LoginScreen(
                                             )
                                         }
                                     }
-                                }
-                            }
-
-                            // Reconnect / Refresh server button so users can clear stale locks & retry cleanly
-                            OutlinedButton(
-                                onClick = onRefreshConnection,
-                                interactionSource = refreshInteraction,
-                                enabled = !isLoading && !isRefreshing,
-                                border = BorderStroke(1.dp, MutedBorder),
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = 48.dp)
-                                    .pressScale(refreshInteraction)
-                                    .testTag("login_refresh_button")
-                            ) {
-                                if (isRefreshing) {
-                                    CircularProgressIndicator(
-                                        color = CyanVoice,
-                                        strokeWidth = 2.dp,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Text("সংযোগ পরীক্ষা করা হচ্ছে...", color = MutedText)
-                                } else {
-                                    Icon(
-                                        imageVector = Icons.Filled.Refresh,
-                                        contentDescription = "Refresh Connection",
-                                        tint = CyanVoice,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Text("সার্ভার রিফ্রেশ করুন", color = MaterialTheme.colorScheme.onSurface)
                                 }
                             }
                         }

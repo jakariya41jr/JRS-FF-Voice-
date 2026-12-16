@@ -1,18 +1,18 @@
 package com.example.auth
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
-import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import javax.net.ssl.HttpsURLConnection
 
 /**
- * User-facing Bengali messages — never exposes raw HTTP status codes,
+ * User-facing Bengali messages — never exposes raw HTTP status codes (e.g. 404/500),
  * stack traces, or technical backend strings.
  */
 object AuthMessages {
@@ -43,6 +43,7 @@ data class ParsedAuthFields(
     val httpCode: Int,
     val success: Boolean? = null,
     val status: String? = null,
+    val locked: Boolean? = null,
     val enabled: Boolean? = null,
     val active: Boolean? = null,
     val valid: Boolean? = null,
@@ -66,42 +67,68 @@ object AuthDecisionMapper {
             lowerMsg.contains("is running") ||
             lowerMsg.contains("bot server") ||
             lowerMsg.contains("system is on") ||
+            lowerMsg.contains("access granted") ||
             lowerMsg.contains("online")
     }
 
     private fun isOffMessage(lowerMsg: String): Boolean {
         if (lowerMsg.isBlank() || isRunningBannerMessage(lowerMsg)) return false
-        if (lowerMsg.contains("password")) return false
+        if (lowerMsg.contains("password") ||
+            lowerMsg.contains("পাসওয়ার্ড") ||
+            lowerMsg.contains("পাসওয়ার্ড")
+        ) {
+            return false
+        }
         return lowerMsg.contains("turned off") ||
             lowerMsg.contains("system is off") ||
             lowerMsg.contains("currently off") ||
             lowerMsg.contains("system off") ||
             lowerMsg.contains("app is off") ||
             lowerMsg.contains("disabled") ||
-            lowerMsg.contains("maintenance")
+            lowerMsg.contains("maintenance") ||
+            lowerMsg.contains("সাময়িক") ||
+            lowerMsg.contains("সাময়িক") ||
+            lowerMsg.contains("বন্ধ")
     }
 
     fun evaluateLoginResponse(fields: ParsedAuthFields): LoginResult {
         val rawMsg = (fields.message ?: fields.error).orEmpty().trim().lowercase()
         val normalizedStatus = fields.status?.trim()?.lowercase()
 
-        // 1. Remote OFF / disabled check (strictly ignores false "bot server running" banners)
+        // 1. Remote OFF / disabled check (checked before credential/success flags)
         val isSystemOff = fields.httpCode == 403 ||
             (normalizedStatus != null && normalizedStatus in offTokens) ||
             fields.enabled == false ||
             fields.active == false ||
-            (fields.success == false && isOffMessage(rawMsg))
+            isOffMessage(rawMsg)
 
         if (isSystemOff) {
             return LoginResult.SystemOff(AuthMessages.APP_TURNED_OFF)
         }
 
-        // 2. Valid credentials check
+        // 2. Invalid or outdated password check (handles locked=true + status=ON from /api)
+        val isInvalidCredentials = fields.httpCode == 401 ||
+            fields.locked == true ||
+            fields.revoked == true ||
+            fields.success == false ||
+            fields.valid == false ||
+            fields.authenticated == false ||
+            fields.authorized == false ||
+            rawMsg.contains("wrong password") ||
+            rawMsg.contains("invalid password") ||
+            rawMsg.contains("ভুল পাস")
+
+        if (isInvalidCredentials) {
+            return LoginResult.InvalidCredentials(AuthMessages.WRONG_PASSWORD)
+        }
+
+        // 3. Valid credentials check (e.g. HTTP 200 {"status":"ON","locked":false,"message":"Access Granted"})
         val isSuccess = fields.httpCode in 200..299 && (
             fields.success == true ||
                 fields.authenticated == true ||
                 fields.valid == true ||
-                (fields.success == null && normalizedStatus != null && normalizedStatus in onTokens)
+                fields.locked == false ||
+                (normalizedStatus != null && normalizedStatus in onTokens)
             )
 
         if (isSuccess) {
@@ -111,17 +138,7 @@ object AuthDecisionMapper {
             )
         }
 
-        // 3. Invalid or outdated password check (401 or success=false)
-        if (fields.httpCode == 401 ||
-            fields.success == false ||
-            fields.valid == false ||
-            fields.authenticated == false ||
-            fields.authorized == false
-        ) {
-            return LoginResult.InvalidCredentials(AuthMessages.WRONG_PASSWORD)
-        }
-
-        // 4. Server / gateway error (5xx, 404, 429, malformed HTML response, etc.)
+        // 4. Any unexpected gateway, missing route, or HTML fallback becomes a friendly Bengali connection error
         return LoginResult.NetworkError(AuthMessages.NETWORK_ERROR)
     }
 
@@ -129,22 +146,36 @@ object AuthDecisionMapper {
         val rawMsg = (fields.message ?: fields.error).orEmpty().trim().lowercase()
         val normalizedStatus = fields.status?.trim()?.lowercase()
 
-        // Positive running/online server health check response should never lock the user out
+        val isSystemOff = fields.httpCode == 403 ||
+            (normalizedStatus != null && normalizedStatus in offTokens) ||
+            fields.enabled == false ||
+            fields.active == false ||
+            isOffMessage(rawMsg)
+
+        if (isSystemOff) {
+            return StatusCheckResult.SystemOff(AuthMessages.APP_TURNED_OFF)
+        }
+
+        val isRevoked = fields.httpCode == 401 ||
+            fields.locked == true ||
+            fields.revoked == true ||
+            fields.valid == false ||
+            fields.authorized == false ||
+            fields.authenticated == false ||
+            fields.success == false
+
+        if (isRevoked) {
+            return StatusCheckResult.Revoked(AuthMessages.WRONG_PASSWORD)
+        }
+
         if (fields.httpCode in 200..299 &&
-            normalizedStatus !in offTokens &&
-            fields.enabled != false &&
-            fields.active != false &&
-            fields.revoked != true &&
-            fields.valid != false &&
-            fields.authorized != false &&
-            fields.authenticated != false &&
-            fields.success != false &&
             (isRunningBannerMessage(rawMsg) ||
                 fields.success == true ||
                 fields.enabled == true ||
                 fields.active == true ||
                 fields.valid == true ||
                 fields.authorized == true ||
+                fields.locked == false ||
                 (normalizedStatus != null && normalizedStatus in onTokens))
         ) {
             return StatusCheckResult.Active(AuthMessages.SESSION_ACTIVE)
@@ -161,27 +192,6 @@ object AuthDecisionMapper {
             return StatusCheckResult.UnsupportedOrSkipped
         }
 
-        val isSystemOff = fields.httpCode == 403 ||
-            (normalizedStatus != null && normalizedStatus in offTokens) ||
-            fields.enabled == false ||
-            fields.active == false ||
-            (fields.success == false && isOffMessage(rawMsg))
-
-        if (isSystemOff) {
-            return StatusCheckResult.SystemOff(AuthMessages.APP_TURNED_OFF)
-        }
-
-        val isRevoked = fields.httpCode == 401 ||
-            fields.revoked == true ||
-            fields.valid == false ||
-            fields.authorized == false ||
-            fields.authenticated == false ||
-            fields.success == false
-
-        if (isRevoked) {
-            return StatusCheckResult.Revoked(AuthMessages.WRONG_PASSWORD)
-        }
-
         if (fields.httpCode >= 500) {
             return StatusCheckResult.NetworkError(AuthMessages.NETWORK_ERROR)
         }
@@ -192,68 +202,58 @@ object AuthDecisionMapper {
 
 /**
  * Direct client for the Vercel backend (`https://jrs-ff-voice-server.vercel.app/api`).
+ * Uses GET query requests because POST `/api` serves the Telegram webhook handler.
  * Never contains or sends any Telegram Bot Token.
  */
 class AuthApiClient {
     suspend fun login(password: String, userId: String): LoginResult = withContext(Dispatchers.IO) {
-        val payload = JSONObject().apply {
-            put("action", "login")
-            put("password", password)
-            put("userId", userId)
+        val encodedPassword = URLEncoder.encode(password, "UTF-8")
+        val encodedUserId = URLEncoder.encode(userId, "UTF-8")
+        val requestUrl = "$AUTH_ENDPOINT?action=login&password=$encodedPassword&userId=$encodedUserId"
+
+        var lastResult: LoginResult = LoginResult.NetworkError(AuthMessages.NETWORK_ERROR)
+        repeat(MAX_AUTH_ATTEMPTS) { attempt ->
+            lastResult = try {
+                val fields = executeGet(requestUrl)
+                AuthDecisionMapper.evaluateLoginResponse(fields)
+            } catch (_: Throwable) {
+                LoginResult.NetworkError(AuthMessages.NETWORK_ERROR)
+            }
+            if (lastResult !is LoginResult.NetworkError) {
+                return@withContext lastResult
+            }
+            if (attempt < MAX_AUTH_ATTEMPTS - 1) {
+                delay(RETRY_DELAY_MS)
+            }
         }
-        try {
-            val fields = executePostJson(AUTH_ENDPOINT, payload)
-            AuthDecisionMapper.evaluateLoginResponse(fields)
-        } catch (_: Throwable) {
-            LoginResult.NetworkError(AuthMessages.NETWORK_ERROR)
-        }
+        lastResult
     }
 
     suspend fun checkStatus(userId: String, sessionToken: String? = null): StatusCheckResult =
         withContext(Dispatchers.IO) {
-            val payload = JSONObject().apply {
-                put("action", "status")
-                put("userId", userId)
-                if (!sessionToken.isNullOrBlank()) {
-                    put("token", sessionToken)
-                }
-            }
-            try {
-                var fields = executePostJson(AUTH_ENDPOINT, payload)
-                var mapped = AuthDecisionMapper.evaluateStatusResponse(fields)
-                if (mapped is StatusCheckResult.UnsupportedOrSkipped && fields.httpCode in setOf(400, 404, 405)) {
-                    val encodedId = URLEncoder.encode(userId, "UTF-8")
-                    val getUrl = "$AUTH_ENDPOINT?action=status&userId=$encodedId"
-                    fields = executeGet(getUrl)
-                    mapped = AuthDecisionMapper.evaluateStatusResponse(fields)
-                }
-                mapped
-            } catch (_: Throwable) {
-                StatusCheckResult.NetworkError(AuthMessages.NETWORK_ERROR)
-            }
-        }
+            val encodedId = URLEncoder.encode(userId, "UTF-8")
+            val tokenQuery = sessionToken?.takeIf { it.isNotBlank() }?.let {
+                "&token=${URLEncoder.encode(it, "UTF-8")}"
+            }.orEmpty()
+            val requestUrl = "$AUTH_ENDPOINT?action=status&userId=$encodedId$tokenQuery"
 
-    private fun executePostJson(urlString: String, body: JSONObject): ParsedAuthFields {
-        val conn = (URL(urlString).openConnection() as HttpsURLConnection).apply {
-            requestMethod = "POST"
-            connectTimeout = CONNECT_TIMEOUT_MS
-            readTimeout = READ_TIMEOUT_MS
-            doInput = true
-            doOutput = true
-            useCaches = false
-            setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-            setRequestProperty("Accept", "application/json")
-        }
-        return try {
-            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
-                writer.write(body.toString())
-                writer.flush()
+            var lastResult: StatusCheckResult = StatusCheckResult.NetworkError(AuthMessages.NETWORK_ERROR)
+            repeat(MAX_AUTH_ATTEMPTS) { attempt ->
+                lastResult = try {
+                    val fields = executeGet(requestUrl)
+                    AuthDecisionMapper.evaluateStatusResponse(fields)
+                } catch (_: Throwable) {
+                    StatusCheckResult.NetworkError(AuthMessages.NETWORK_ERROR)
+                }
+                if (lastResult !is StatusCheckResult.NetworkError) {
+                    return@withContext lastResult
+                }
+                if (attempt < MAX_AUTH_ATTEMPTS - 1) {
+                    delay(RETRY_DELAY_MS)
+                }
             }
-            readResponseFields(conn)
-        } finally {
-            conn.disconnect()
+            lastResult
         }
-    }
 
     private fun executeGet(urlString: String): ParsedAuthFields {
         val conn = (URL(urlString).openConnection() as HttpsURLConnection).apply {
@@ -263,6 +263,8 @@ class AuthApiClient {
             doInput = true
             useCaches = false
             setRequestProperty("Accept", "application/json")
+            setRequestProperty("Cache-Control", "no-cache, no-store, must-revalidate")
+            setRequestProperty("Pragma", "no-cache")
         }
         return try {
             readResponseFields(conn)
@@ -291,6 +293,7 @@ class AuthApiClient {
                 status = json.optNullableString("status")
                     ?: json.optNullableString("systemStatus")
                     ?: json.optNullableString("system"),
+                locked = json.optNullableBoolean("locked"),
                 enabled = json.optNullableBoolean("enabled")
                     ?: json.optNullableBoolean("systemEnabled")
                     ?: json.optNullableBoolean("isEnabled"),
@@ -339,5 +342,7 @@ class AuthApiClient {
         const val AUTH_ENDPOINT = "https://jrs-ff-voice-server.vercel.app/api"
         private const val CONNECT_TIMEOUT_MS = 10_000
         private const val READ_TIMEOUT_MS = 12_000
+        private const val MAX_AUTH_ATTEMPTS = 2
+        private const val RETRY_DELAY_MS = 450L
     }
 }

@@ -218,23 +218,49 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun `auth decision mapper handles login success system off invalid password and network errors in bengali`() {
+    fun `auth decision mapper handles live api login responses system off locked password and network errors in bengali`() {
+        // Matches live GET /api?action=login success payload: {"status":"ON","locked":false,"message":"Access Granted"}
         val ok = com.example.auth.AuthDecisionMapper.evaluateLoginResponse(
             com.example.auth.ParsedAuthFields(
                 httpCode = 200,
-                success = true,
-                message = "Welcome",
-                token = "tok_123"
+                status = "ON",
+                locked = false,
+                message = "Access Granted"
             )
         )
         assertTrue(ok is com.example.auth.LoginResult.Success)
-        assertEquals("tok_123", (ok as com.example.auth.LoginResult.Success).sessionToken)
+
+        // Matches live GET /api?action=login wrong password payload: HTTP 401 {"status":"ON","locked":true,"message":"ভুল পাসওয়ার্ড!"}
+        val bad401Locked = com.example.auth.AuthDecisionMapper.evaluateLoginResponse(
+            com.example.auth.ParsedAuthFields(
+                httpCode = 401,
+                status = "ON",
+                locked = true,
+                message = "ভুল পাসওয়ার্ড!"
+            )
+        )
+        assertTrue(bad401Locked is com.example.auth.LoginResult.InvalidCredentials)
+        assertEquals(
+            com.example.auth.AuthMessages.WRONG_PASSWORD,
+            (bad401Locked as com.example.auth.LoginResult.InvalidCredentials).message
+        )
+
+        // Even if server sends HTTP 200 with status=ON and locked=true, it must NEVER grant access
+        val bad200Locked = com.example.auth.AuthDecisionMapper.evaluateLoginResponse(
+            com.example.auth.ParsedAuthFields(
+                httpCode = 200,
+                status = "ON",
+                locked = true,
+                message = "ভুল পাসওয়ার্ড!"
+            )
+        )
+        assertTrue(bad200Locked is com.example.auth.LoginResult.InvalidCredentials)
 
         val off403 = com.example.auth.AuthDecisionMapper.evaluateLoginResponse(
             com.example.auth.ParsedAuthFields(
                 httpCode = 403,
-                success = false,
-                status = "off",
+                status = "OFF",
+                locked = true,
                 message = "Server turned OFF by admin"
             )
         )
@@ -247,9 +273,9 @@ class ExampleUnitTest {
         val off200 = com.example.auth.AuthDecisionMapper.evaluateLoginResponse(
             com.example.auth.ParsedAuthFields(
                 httpCode = 200,
-                success = false,
-                status = "off",
-                message = "Maintenance mode"
+                status = "OFF",
+                locked = true,
+                message = "অ্যাপটি সাময়িকভাবে বন্ধ আছে"
             )
         )
         assertTrue(off200 is com.example.auth.LoginResult.SystemOff)
@@ -258,29 +284,29 @@ class ExampleUnitTest {
             (off200 as com.example.auth.LoginResult.SystemOff).message
         )
 
-        val bad401 = com.example.auth.AuthDecisionMapper.evaluateLoginResponse(
+        // Unconfigured 404 or plain text webhook banner never leaks raw status codes or HTML
+        val err404 = com.example.auth.AuthDecisionMapper.evaluateLoginResponse(
             com.example.auth.ParsedAuthFields(
-                httpCode = 401,
-                success = false,
-                message = "Wrong password"
+                httpCode = 404,
+                message = "The page could not be found"
             )
         )
-        assertTrue(bad401 is com.example.auth.LoginResult.InvalidCredentials)
-        assertEquals(
-            com.example.auth.AuthMessages.WRONG_PASSWORD,
-            (bad401 as com.example.auth.LoginResult.InvalidCredentials).message
-        )
-
-        val err500 = com.example.auth.AuthDecisionMapper.evaluateLoginResponse(
-            com.example.auth.ParsedAuthFields(
-                httpCode = 500,
-                message = "Internal server error"
-            )
-        )
-        assertTrue(err500 is com.example.auth.LoginResult.NetworkError)
+        assertTrue(err404 is com.example.auth.LoginResult.NetworkError)
         assertEquals(
             com.example.auth.AuthMessages.NETWORK_ERROR,
-            (err500 as com.example.auth.LoginResult.NetworkError).message
+            (err404 as com.example.auth.LoginResult.NetworkError).message
+        )
+
+        val errHtmlBanner = com.example.auth.AuthDecisionMapper.evaluateLoginResponse(
+            com.example.auth.ParsedAuthFields(
+                httpCode = 200,
+                message = "Bot Server Running..."
+            )
+        )
+        assertTrue(errHtmlBanner is com.example.auth.LoginResult.NetworkError)
+        assertEquals(
+            com.example.auth.AuthMessages.NETWORK_ERROR,
+            (errHtmlBanner as com.example.auth.LoginResult.NetworkError).message
         )
     }
 
@@ -289,8 +315,9 @@ class ExampleUnitTest {
         val active = com.example.auth.AuthDecisionMapper.evaluateStatusResponse(
             com.example.auth.ParsedAuthFields(
                 httpCode = 200,
-                success = true,
-                status = "on"
+                status = "ON",
+                locked = false,
+                message = "Access Granted"
             )
         )
         assertTrue(active is com.example.auth.StatusCheckResult.Active)
@@ -307,7 +334,8 @@ class ExampleUnitTest {
         val off = com.example.auth.AuthDecisionMapper.evaluateStatusResponse(
             com.example.auth.ParsedAuthFields(
                 httpCode = 403,
-                status = "off",
+                status = "OFF",
+                locked = true,
                 message = "System is OFF"
             )
         )
@@ -320,9 +348,9 @@ class ExampleUnitTest {
         val revoked = com.example.auth.AuthDecisionMapper.evaluateStatusResponse(
             com.example.auth.ParsedAuthFields(
                 httpCode = 401,
-                success = false,
-                revoked = true,
-                message = "Password changed"
+                status = "ON",
+                locked = true,
+                message = "ভুল পাসওয়ার্ড!"
             )
         )
         assertTrue(revoked is com.example.auth.StatusCheckResult.Revoked)

@@ -94,6 +94,11 @@ class AppPreferences(context: Context) {
         _lastAuthSystemOff.value = isSystemOff
     }
 
+    fun clearSavedPassword() {
+        prefs.edit().remove(KEY_SAVED_PASSWORD).apply()
+        _savedPassword.value = ""
+    }
+
     fun setVolume(vol: Float) {
         val clamped = vol.coerceIn(0f, 1f)
         prefs.edit().putFloat(KEY_VOLUME, clamped).apply()

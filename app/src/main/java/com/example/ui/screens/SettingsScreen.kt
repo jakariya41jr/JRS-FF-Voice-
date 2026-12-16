@@ -86,7 +86,6 @@ fun SettingsScreen(
     audioCapabilities: RootAudioCapabilities,
     injectionStatus: InjectionStatus,
     deviceUserId: String,
-    isCheckingRemoteStatus: Boolean,
     hasOverlayPermission: Boolean,
     isOverlayRunning: Boolean,
     rootHalGuard: Boolean,
@@ -98,7 +97,6 @@ fun SettingsScreen(
     onCheckRoot: () -> Unit,
     onReProbeAudioRoute: () -> Unit,
     onToggleInjection: () -> Unit,
-    onCheckRemoteStatus: () -> Unit,
     onLogout: () -> Unit,
     onRequestOverlayPermission: () -> Unit,
     onToggleOverlay: () -> Unit,
@@ -238,53 +236,26 @@ fun SettingsScreen(
                         color = MutedText
                     )
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    Button(
+                        onClick = onLogout,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = SoftRedStop.copy(alpha = 0.18f),
+                            contentColor = SoftRedStop
+                        ),
+                        border = BorderStroke(1.dp, SoftRedStop),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("settings_logout_button")
                     ) {
-                        OutlinedButton(
-                            onClick = onCheckRemoteStatus,
-                            enabled = !isCheckingRemoteStatus,
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 48.dp)
-                                .testTag("settings_check_status_button")
-                        ) {
-                            if (isCheckingRemoteStatus) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(16.dp),
-                                    strokeWidth = 2.dp,
-                                    color = CyanVoice
-                                )
-                            } else {
-                                Icon(Icons.Filled.Refresh, contentDescription = "Check Status", modifier = Modifier.size(18.dp))
-                            }
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Check Status")
-                        }
-
-                        Button(
-                            onClick = onLogout,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = SoftRedStop.copy(alpha = 0.18f),
-                                contentColor = SoftRedStop
-                            ),
-                            border = BorderStroke(1.dp, SoftRedStop),
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier
-                                .weight(0.9f)
-                                .heightIn(min = 48.dp)
-                                .testTag("settings_logout_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.Logout,
-                                contentDescription = "Logout",
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Logout", fontWeight = FontWeight.Bold)
-                        }
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.Logout,
+                            contentDescription = "Logout",
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Logout", fontWeight = FontWeight.Bold)
                     }
                 }
             }

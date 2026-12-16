@@ -78,9 +78,7 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
     val isAuthenticated by viewModel.isAuthenticated.collectAsStateWithLifecycle()
     val savedPassword by viewModel.savedPassword.collectAsStateWithLifecycle()
     val isAuthLoading by viewModel.isAuthLoading.collectAsStateWithLifecycle()
-    val isCheckingStatus by viewModel.isCheckingStatus.collectAsStateWithLifecycle()
     val authErrorMessage by viewModel.authErrorMessage.collectAsStateWithLifecycle()
-    val authInfoMessage by viewModel.authInfoMessage.collectAsStateWithLifecycle()
     val authIsSystemOff by viewModel.authIsSystemOff.collectAsStateWithLifecycle()
 
     val rootState by viewModel.rootState.collectAsStateWithLifecycle()
@@ -264,12 +262,9 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
                             deviceUserId = viewModel.deviceUserId,
                             savedPassword = savedPassword,
                             isLoading = isAuthLoading,
-                            isRefreshing = isCheckingStatus,
                             errorMessage = authErrorMessage,
-                            infoMessage = authInfoMessage,
                             isSystemOff = authIsSystemOff,
                             onLoginSubmit = viewModel::login,
-                            onRefreshConnection = { viewModel.refreshServerConnection(silent = false) },
                             onClearError = viewModel::clearAuthError,
                             onCopyDeviceId = {
                                 snackbarHostState.currentSnackbarData?.dismiss()
@@ -283,7 +278,6 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
                             audioCapabilities = audioCapabilities,
                             injectionStatus = injectionStatus,
                             deviceUserId = viewModel.deviceUserId,
-                            isCheckingRemoteStatus = isCheckingStatus,
                             hasOverlayPermission = hasOverlayPermission,
                             isOverlayRunning = isOverlayRunning,
                             rootHalGuard = rootHalGuard,
@@ -295,7 +289,6 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
                             onCheckRoot = viewModel::checkRootOnLaunch,
                             onReProbeAudioRoute = viewModel::reProbeAudioRoute,
                             onToggleInjection = viewModel::toggleInjection,
-                            onCheckRemoteStatus = { viewModel.verifyRemoteSessionStatus(silent = false) },
                             onLogout = viewModel::logout,
                             onRequestOverlayPermission = ::requestOverlayPermission,
                             onToggleOverlay = ::toggleFloatingPanel,
