@@ -5,6 +5,8 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.JrsVoiceApp
+import com.example.auth.LoginResult
+import com.example.auth.StatusCheckResult
 import com.example.backup.PackInspectResult
 import com.example.backup.ParsedVoicePack
 import com.example.data.db.SoundCardEntity
@@ -24,10 +26,13 @@ import kotlinx.coroutines.launch
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val container = (application as JrsVoiceApp).container
     private val prefs = container.prefs
+    private val authApiClient = container.authApiClient
     private val repository = container.repository
     private val soundEngine = container.soundEngine
     private val rootChecker = container.rootChecker
 
+    val isAuthenticated: StateFlow<Boolean> = prefs.isAuthenticated
+    val deviceUserId: String = prefs.deviceUserId
     val rootState: StateFlow<RootAccessState> = rootChecker.rootState
     val audioCapabilities: StateFlow<RootAudioCapabilities> = rootChecker.audioCapabilities
     val injectionStatus = soundEngine.injectionStatus
@@ -55,6 +60,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _pendingVoicePack = MutableStateFlow<ParsedVoicePack?>(null)
     val pendingVoicePack: StateFlow<ParsedVoicePack?> = _pendingVoicePack.asStateFlow()
+
+    private val _isAuthLoading = MutableStateFlow(false)
+    val isAuthLoading: StateFlow<Boolean> = _isAuthLoading.asStateFlow()
+
+    private val _isCheckingStatus = MutableStateFlow(false)
+    val isCheckingStatus: StateFlow<Boolean> = _isCheckingStatus.asStateFlow()
+
+    private val _authErrorMessage = MutableStateFlow(prefs.lastAuthNotice.value)
+    val authErrorMessage: StateFlow<String?> = _authErrorMessage.asStateFlow()
+
+    private val _authIsSystemOff = MutableStateFlow(prefs.lastAuthSystemOff.value)
+    val authIsSystemOff: StateFlow<Boolean> = _authIsSystemOff.asStateFlow()
 
     private val _uiMessages = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val uiMessages: SharedFlow<String> = _uiMessages.asSharedFlow()
@@ -86,7 +103,104 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             repository.ensureStarterClipsSeeded()
             checkRootOnLaunch()
+            if (prefs.isAuthenticated.value) {
+                verifyRemoteSessionStatus(silent = true)
+            }
         }
+    }
+
+    fun clearAuthError() {
+        _authErrorMessage.value = null
+        _authIsSystemOff.value = false
+    }
+
+    fun login(password: String) {
+        val trimmed = password.trim()
+        if (trimmed.isEmpty()) {
+            _authIsSystemOff.value = false
+            _authErrorMessage.value = "Please enter a password."
+            return
+        }
+        if (_isAuthLoading.value) return
+
+        viewModelScope.launch {
+            _isAuthLoading.value = true
+            _authErrorMessage.value = null
+            _authIsSystemOff.value = false
+            try {
+                when (val result = authApiClient.login(password = trimmed, userId = prefs.deviceUserId)) {
+                    is LoginResult.Success -> {
+                        prefs.saveAuthenticatedSession(result.sessionToken)
+                        _authIsSystemOff.value = false
+                        _authErrorMessage.value = null
+                        checkRootOnLaunch()
+                    }
+                    is LoginResult.SystemOff -> {
+                        prefs.clearAuthenticatedSession(result.message, isSystemOff = true)
+                        _authIsSystemOff.value = true
+                        _authErrorMessage.value = result.message
+                    }
+                    is LoginResult.InvalidCredentials -> {
+                        prefs.clearAuthenticatedSession(result.message, isSystemOff = false)
+                        _authIsSystemOff.value = false
+                        _authErrorMessage.value = result.message
+                    }
+                    is LoginResult.NetworkError -> {
+                        _authIsSystemOff.value = false
+                        _authErrorMessage.value = result.message
+                    }
+                }
+            } finally {
+                _isAuthLoading.value = false
+            }
+        }
+    }
+
+    fun verifyRemoteSessionStatus(silent: Boolean = true) {
+        if (!prefs.isAuthenticated.value || _isCheckingStatus.value) return
+        viewModelScope.launch {
+            _isCheckingStatus.value = true
+            try {
+                when (val status = authApiClient.checkStatus(prefs.deviceUserId, prefs.sessionToken)) {
+                    is StatusCheckResult.Active -> {
+                        if (!silent) {
+                            _uiMessages.tryEmit(status.message ?: "Access verified: System is ON.")
+                        }
+                    }
+                    is StatusCheckResult.SystemOff -> {
+                        soundEngine.shutdown()
+                        prefs.clearAuthenticatedSession(status.message, isSystemOff = true)
+                        _authIsSystemOff.value = true
+                        _authErrorMessage.value = status.message
+                    }
+                    is StatusCheckResult.Revoked -> {
+                        soundEngine.shutdown()
+                        prefs.clearAuthenticatedSession(status.message, isSystemOff = false)
+                        _authIsSystemOff.value = false
+                        _authErrorMessage.value = status.message
+                    }
+                    is StatusCheckResult.UnsupportedOrSkipped -> {
+                        if (!silent) {
+                            _uiMessages.tryEmit("Session active locally.")
+                        }
+                    }
+                    is StatusCheckResult.NetworkError -> {
+                        if (!silent) {
+                            _uiMessages.tryEmit(status.message)
+                        }
+                    }
+                }
+            } finally {
+                _isCheckingStatus.value = false
+            }
+        }
+    }
+
+    fun logout() {
+        soundEngine.shutdown()
+        prefs.clearAuthenticatedSession(noticeMessage = null, isSystemOff = false)
+        _authIsSystemOff.value = false
+        _authErrorMessage.value = null
     }
 
     fun checkRootOnLaunch() {
@@ -139,6 +253,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setInjectionEnabled(enabled: Boolean) {
+        if (!prefs.isAuthenticated.value) return
         if (enabled && !rootChecker.isRootGranted) {
             _uiMessages.tryEmit("Root access via su is required for Voice Chat Injection.")
             return
@@ -147,6 +262,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleInjection() {
+        if (!prefs.isAuthenticated.value) return
         if (!rootChecker.isRootGranted) {
             _uiMessages.tryEmit("Root access via su is required for Voice Chat Injection.")
             return
@@ -155,6 +271,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setMyVoiceEnabled(enabled: Boolean) {
+        if (!prefs.isAuthenticated.value) return
         if (!rootChecker.isRootGranted) {
             _uiMessages.tryEmit("Root access via su is required to route live voice.")
             return
@@ -163,6 +280,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun playOrStopCard(card: SoundCardEntity) {
+        if (!prefs.isAuthenticated.value) return
         if (!rootChecker.isRootGranted) {
             _uiMessages.tryEmit("Root access via su is required to inject soundboard audio.")
             return

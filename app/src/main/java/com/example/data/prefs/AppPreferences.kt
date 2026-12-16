@@ -5,10 +5,28 @@ import android.content.SharedPreferences
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.util.UUID
 
 class AppPreferences(context: Context) {
     private val prefs: SharedPreferences =
         context.getSharedPreferences("jrs_ff_voice_prefs", Context.MODE_PRIVATE)
+
+    val deviceUserId: String = loadOrCreateDeviceUserId()
+
+    private val _isAuthenticated = MutableStateFlow(prefs.getBoolean(KEY_IS_AUTHENTICATED, false))
+    val isAuthenticated: StateFlow<Boolean> = _isAuthenticated.asStateFlow()
+
+    private val _lastAuthNotice = MutableStateFlow(prefs.getString(KEY_LAST_AUTH_NOTICE, null))
+    val lastAuthNotice: StateFlow<String?> = _lastAuthNotice.asStateFlow()
+
+    private val _lastAuthSystemOff = MutableStateFlow(prefs.getBoolean(KEY_LAST_AUTH_SYSTEM_OFF, false))
+    val lastAuthSystemOff: StateFlow<Boolean> = _lastAuthSystemOff.asStateFlow()
+
+    var sessionToken: String?
+        get() = prefs.getString(KEY_SESSION_TOKEN, null)
+        private set(value) {
+            prefs.edit().putString(KEY_SESSION_TOKEN, value).apply()
+        }
 
     private val _volume = MutableStateFlow(prefs.getFloat(KEY_VOLUME, 0.85f).coerceIn(0f, 1f))
     val volume: StateFlow<Float> = _volume.asStateFlow()
@@ -24,6 +42,44 @@ class AppPreferences(context: Context) {
         set(value) {
             prefs.edit().putBoolean(KEY_SEEDED_STARTER, value).apply()
         }
+
+    private fun loadOrCreateDeviceUserId(): String {
+        val existing = prefs.getString(KEY_DEVICE_USER_ID, null)
+        if (!existing.isNullOrBlank()) return existing
+        val created = UUID.randomUUID().toString()
+        prefs.edit().putString(KEY_DEVICE_USER_ID, created).apply()
+        return created
+    }
+
+    fun saveAuthenticatedSession(token: String?) {
+        prefs.edit()
+            .putBoolean(KEY_IS_AUTHENTICATED, true)
+            .putString(KEY_SESSION_TOKEN, token)
+            .remove(KEY_LAST_AUTH_NOTICE)
+            .putBoolean(KEY_LAST_AUTH_SYSTEM_OFF, false)
+            .apply()
+        _isAuthenticated.value = true
+        _lastAuthNotice.value = null
+        _lastAuthSystemOff.value = false
+    }
+
+    fun clearAuthenticatedSession(noticeMessage: String? = null, isSystemOff: Boolean = false) {
+        prefs.edit()
+            .putBoolean(KEY_IS_AUTHENTICATED, false)
+            .remove(KEY_SESSION_TOKEN)
+            .apply {
+                if (noticeMessage.isNullOrBlank()) {
+                    remove(KEY_LAST_AUTH_NOTICE)
+                } else {
+                    putString(KEY_LAST_AUTH_NOTICE, noticeMessage)
+                }
+            }
+            .putBoolean(KEY_LAST_AUTH_SYSTEM_OFF, isSystemOff)
+            .apply()
+        _isAuthenticated.value = false
+        _lastAuthNotice.value = noticeMessage
+        _lastAuthSystemOff.value = isSystemOff
+    }
 
     fun setVolume(vol: Float) {
         val clamped = vol.coerceIn(0f, 1f)
@@ -42,6 +98,11 @@ class AppPreferences(context: Context) {
     }
 
     companion object {
+        private const val KEY_DEVICE_USER_ID = "persistent_device_user_id"
+        private const val KEY_IS_AUTHENTICATED = "remote_auth_verified"
+        private const val KEY_SESSION_TOKEN = "remote_auth_session_token"
+        private const val KEY_LAST_AUTH_NOTICE = "remote_auth_last_notice"
+        private const val KEY_LAST_AUTH_SYSTEM_OFF = "remote_auth_system_off"
         private const val KEY_VOLUME = "soundboard_volume"
         private const val KEY_NORMALIZE_VOLUME = "normalize_volume_enabled"
         private const val KEY_ROOT_HAL_GUARD = "root_hal_guard_enabled"

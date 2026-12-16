@@ -30,6 +30,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Equalizer
 import androidx.compose.material.icons.filled.FolderZip
@@ -38,6 +39,7 @@ import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Upload
+import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -83,6 +85,8 @@ fun SettingsScreen(
     rootState: RootAccessState,
     audioCapabilities: RootAudioCapabilities,
     injectionStatus: InjectionStatus,
+    deviceUserId: String,
+    isCheckingRemoteStatus: Boolean,
     hasOverlayPermission: Boolean,
     isOverlayRunning: Boolean,
     rootHalGuard: Boolean,
@@ -94,6 +98,8 @@ fun SettingsScreen(
     onCheckRoot: () -> Unit,
     onReProbeAudioRoute: () -> Unit,
     onToggleInjection: () -> Unit,
+    onCheckRemoteStatus: () -> Unit,
+    onLogout: () -> Unit,
     onRequestOverlayPermission: () -> Unit,
     onToggleOverlay: () -> Unit,
     onRootHalGuardChange: (Boolean) -> Unit,
@@ -186,6 +192,103 @@ fun SettingsScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
+            // 0. Remote Session & Access Card
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = MutedSurface,
+                border = BorderStroke(1.dp, MutedBorder),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Filled.VerifiedUser,
+                                contentDescription = "Session Status",
+                                tint = EmeraldActive
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Session & Access", style = MaterialTheme.typography.titleMedium)
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = EmeraldActive.copy(alpha = 0.16f),
+                            border = BorderStroke(1.dp, EmeraldActive)
+                        ) {
+                            Text(
+                                text = "VERIFIED",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = EmeraldActive,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = "Device ID: $deviceUserId",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MutedText
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = onCheckRemoteStatus,
+                            enabled = !isCheckingRemoteStatus,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("settings_check_status_button")
+                        ) {
+                            if (isCheckingRemoteStatus) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = CyanVoice
+                                )
+                            } else {
+                                Icon(Icons.Filled.Refresh, contentDescription = "Check Status", modifier = Modifier.size(18.dp))
+                            }
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Check Status")
+                        }
+
+                        Button(
+                            onClick = onLogout,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = SoftRedStop.copy(alpha = 0.18f),
+                                contentColor = SoftRedStop
+                            ),
+                            border = BorderStroke(1.dp, SoftRedStop),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .weight(0.9f)
+                                .heightIn(min = 48.dp)
+                                .testTag("settings_logout_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.Logout,
+                                contentDescription = "Logout",
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Logout", fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+
             // 1. Dedicated Root Permission Section
             Surface(
                 shape = RoundedCornerShape(18.dp),

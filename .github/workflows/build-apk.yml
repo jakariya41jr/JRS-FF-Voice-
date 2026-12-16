@@ -71,15 +71,16 @@ jobs:
               -dname "CN=JRS FF Voice,O=JRS,C=US"
           fi
 
-      - name: Build Debug and Release APKs
+      - name: Run Unit Tests and Build Debug & Release APKs
         env:
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD || 'android' }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || 'android' }}
         run: |
-          if [ -x "./gradlew" ]; then
-            ./gradlew clean assembleDebug assembleRelease --no-daemon --no-configuration-cache --max-workers=1
+          if [ -f "./gradlew" ]; then
+            chmod +x ./gradlew
+            ./gradlew testDebugUnitTest assembleDebug assembleRelease --no-daemon --no-configuration-cache --max-workers=1
           else
-            gradle clean assembleDebug assembleRelease --no-daemon --no-configuration-cache --max-workers=1
+            gradle testDebugUnitTest assembleDebug assembleRelease --no-daemon --no-configuration-cache --max-workers=1
           fi
 
       - name: Upload Debug APK Artifact

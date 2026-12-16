@@ -46,6 +46,7 @@ import com.example.overlay.FloatingOverlayService
 import com.example.system.RootAccessState
 import com.example.ui.MainViewModel
 import com.example.ui.screens.DashboardScreen
+import com.example.ui.screens.LoginScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.theme.JrsFfVoiceTheme
 
@@ -73,6 +74,12 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val snackbarHostState = remember { SnackbarHostState() }
+
+    val isAuthenticated by viewModel.isAuthenticated.collectAsStateWithLifecycle()
+    val isAuthLoading by viewModel.isAuthLoading.collectAsStateWithLifecycle()
+    val isCheckingStatus by viewModel.isCheckingStatus.collectAsStateWithLifecycle()
+    val authErrorMessage by viewModel.authErrorMessage.collectAsStateWithLifecycle()
+    val authIsSystemOff by viewModel.authIsSystemOff.collectAsStateWithLifecycle()
 
     val rootState by viewModel.rootState.collectAsStateWithLifecycle()
     val audioCapabilities by viewModel.audioCapabilities.collectAsStateWithLifecycle()
@@ -103,15 +110,25 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
         )
     }
 
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(lifecycleOwner, isAuthenticated) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 hasOverlayPermission =
                     Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)
+                if (isAuthenticated) {
+                    viewModel.verifyRemoteSessionStatus(silent = true)
+                }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    LaunchedEffect(isAuthenticated) {
+        if (!isAuthenticated) {
+            showSettings = false
+            context.stopService(Intent(context, FloatingOverlayService::class.java))
+        }
     }
 
     LaunchedEffect(Unit) {
@@ -191,7 +208,7 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
     }
 
     fun toggleFloatingPanel() {
-        if (rootState != RootAccessState.GRANTED) return
+        if (!isAuthenticated || rootState != RootAccessState.GRANTED) return
         val serviceIntent = Intent(context, FloatingOverlayService::class.java)
         if (isOverlayRunning) {
             context.stopService(serviceIntent)
@@ -224,50 +241,72 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
             snackbarHost = { SnackbarHost(hostState = snackbarHostState) }
         ) { innerPadding ->
             AnimatedContent(
-                targetState = showSettings,
+                targetState = if (!isAuthenticated) "login" else if (showSettings) "settings" else "dashboard",
                 transitionSpec = {
-                    if (targetState) {
+                    if (targetState == "settings") {
                         (slideInHorizontally(tween(220)) { it / 4 } + fadeIn(tween(200)))
                             .togetherWith(slideOutHorizontally(tween(180)) { -it / 6 } + fadeOut(tween(160)))
-                    } else {
+                    } else if (initialState == "settings" && targetState == "dashboard") {
                         (slideInHorizontally(tween(220)) { -it / 4 } + fadeIn(tween(200)))
                             .togetherWith(slideOutHorizontally(tween(180)) { it / 4 } + fadeOut(tween(160)))
+                    } else {
+                        fadeIn(tween(220)).togetherWith(fadeOut(tween(180)))
                     }
                 },
                 label = "screen_transition",
                 modifier = Modifier.padding(innerPadding)
-            ) { isSettingsVisible ->
-                if (isSettingsVisible) {
-                    SettingsScreen(
-                        rootState = rootState,
-                        audioCapabilities = audioCapabilities,
-                        injectionStatus = injectionStatus,
-                        hasOverlayPermission = hasOverlayPermission,
-                        isOverlayRunning = isOverlayRunning,
-                        rootHalGuard = rootHalGuard,
-                        normalizeVolume = normalizeVolume,
-                        totalCardCount = allCards.size,
-                        isPackBusy = isPackBusy,
-                        pendingVoicePack = pendingVoicePack,
-                        onBack = { showSettings = false },
-                        onCheckRoot = viewModel::checkRootOnLaunch,
-                        onReProbeAudioRoute = viewModel::reProbeAudioRoute,
-                        onToggleInjection = viewModel::toggleInjection,
-                        onRequestOverlayPermission = ::requestOverlayPermission,
-                        onToggleOverlay = ::toggleFloatingPanel,
-                        onRootHalGuardChange = viewModel::setRootHalGuard,
-                        onNormalizeVolumeChange = viewModel::setNormalizeVolume,
-                        onExportVoicePackClick = {
-                            exportPackLauncher.launch("jrs_ff_voice_pack.jrsff")
-                        },
-                        onImportVoicePackClick = {
-                            importPackLauncher.launch(arrayOf("*/*"))
-                        },
-                        onConfirmMergePack = viewModel::confirmMergeVoicePack,
-                        onDismissPendingPack = viewModel::dismissPendingVoicePack,
-                        onOpenDeveloperLink = ::openDeveloperWebsite
-                    )
-                } else {
+            ) { routeKey ->
+                when (routeKey) {
+                    "login" -> {
+                        LoginScreen(
+                            deviceUserId = viewModel.deviceUserId,
+                            isLoading = isAuthLoading,
+                            errorMessage = authErrorMessage,
+                            isSystemOff = authIsSystemOff,
+                            onLoginSubmit = viewModel::login,
+                            onClearError = viewModel::clearAuthError,
+                            onCopyDeviceId = {
+                                snackbarHostState.currentSnackbarData?.dismiss()
+                            },
+                            onOpenDeveloperLink = ::openDeveloperWebsite
+                        )
+                    }
+                    "settings" -> {
+                        SettingsScreen(
+                            rootState = rootState,
+                            audioCapabilities = audioCapabilities,
+                            injectionStatus = injectionStatus,
+                            deviceUserId = viewModel.deviceUserId,
+                            isCheckingRemoteStatus = isCheckingStatus,
+                            hasOverlayPermission = hasOverlayPermission,
+                            isOverlayRunning = isOverlayRunning,
+                            rootHalGuard = rootHalGuard,
+                            normalizeVolume = normalizeVolume,
+                            totalCardCount = allCards.size,
+                            isPackBusy = isPackBusy,
+                            pendingVoicePack = pendingVoicePack,
+                            onBack = { showSettings = false },
+                            onCheckRoot = viewModel::checkRootOnLaunch,
+                            onReProbeAudioRoute = viewModel::reProbeAudioRoute,
+                            onToggleInjection = viewModel::toggleInjection,
+                            onCheckRemoteStatus = { viewModel.verifyRemoteSessionStatus(silent = false) },
+                            onLogout = viewModel::logout,
+                            onRequestOverlayPermission = ::requestOverlayPermission,
+                            onToggleOverlay = ::toggleFloatingPanel,
+                            onRootHalGuardChange = viewModel::setRootHalGuard,
+                            onNormalizeVolumeChange = viewModel::setNormalizeVolume,
+                            onExportVoicePackClick = {
+                                exportPackLauncher.launch("jrs_ff_voice_pack.jrsff")
+                            },
+                            onImportVoicePackClick = {
+                                importPackLauncher.launch(arrayOf("*/*"))
+                            },
+                            onConfirmMergePack = viewModel::confirmMergeVoicePack,
+                            onDismissPendingPack = viewModel::dismissPendingVoicePack,
+                            onOpenDeveloperLink = ::openDeveloperWebsite
+                        )
+                    }
+                    else -> {
                     DashboardScreen(
                         rootState = rootState,
                         injectionStatus = injectionStatus,
@@ -317,6 +356,7 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
                         onRenameCard = viewModel::renameCard,
                         onDeleteCard = viewModel::deleteCard
                     )
+                    }
                 }
             }
         }

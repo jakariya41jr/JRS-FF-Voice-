@@ -106,7 +106,8 @@ class FloatingOverlayService : Service() {
         }
 
         val container = (application as JrsVoiceApp).container
-        if (!container.rootChecker.isRootGranted) {
+        if (!container.prefs.isAuthenticated.value || !container.rootChecker.isRootGranted) {
+            container.soundEngine.shutdown()
             stopSelf()
             return START_NOT_STICKY
         }
@@ -579,6 +580,15 @@ class FloatingOverlayService : Service() {
     private fun observeOverlayState() {
         val container = (application as JrsVoiceApp).container
         val engine = container.soundEngine
+
+        scope.launch {
+            container.prefs.isAuthenticated.collect { authed ->
+                if (!authed) {
+                    engine.shutdown()
+                    stopSelf()
+                }
+            }
+        }
 
         scope.launch {
             combine(
