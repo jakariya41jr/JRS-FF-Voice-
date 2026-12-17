@@ -41,6 +41,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.auth.AuthApiClient
 import com.example.data.db.SoundCardEntity
 import com.example.overlay.FloatingOverlayService
 import com.example.system.RootAccessState
@@ -76,10 +77,9 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
     val snackbarHostState = remember { SnackbarHostState() }
 
     val isAuthenticated by viewModel.isAuthenticated.collectAsStateWithLifecycle()
-    val savedPassword by viewModel.savedPassword.collectAsStateWithLifecycle()
+    val savedAccessKey by viewModel.savedAccessKey.collectAsStateWithLifecycle()
     val isAuthLoading by viewModel.isAuthLoading.collectAsStateWithLifecycle()
     val authErrorMessage by viewModel.authErrorMessage.collectAsStateWithLifecycle()
-    val authIsSystemOff by viewModel.authIsSystemOff.collectAsStateWithLifecycle()
 
     val rootState by viewModel.rootState.collectAsStateWithLifecycle()
     val audioCapabilities by viewModel.audioCapabilities.collectAsStateWithLifecycle()
@@ -116,7 +116,7 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
                 hasOverlayPermission =
                     Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)
                 if (isAuthenticated) {
-                    viewModel.verifyRemoteSessionStatus(silent = true)
+                    viewModel.verifyActiveKeySession(silent = true)
                 }
             }
         }
@@ -234,6 +234,11 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
         runCatching { context.startActivity(intent) }
     }
 
+    fun openGetKeyWebsite() {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(AuthApiClient.GET_KEY_URL))
+        runCatching { context.startActivity(intent) }
+    }
+
     JrsFfVoiceTheme {
         Scaffold(
             modifier = Modifier.fillMaxSize(),
@@ -260,11 +265,11 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
                     "login" -> {
                         LoginScreen(
                             deviceUserId = viewModel.deviceUserId,
-                            savedPassword = savedPassword,
+                            savedAccessKey = savedAccessKey,
                             isLoading = isAuthLoading,
                             errorMessage = authErrorMessage,
-                            isSystemOff = authIsSystemOff,
-                            onLoginSubmit = viewModel::login,
+                            onVerifyKeySubmit = viewModel::verifyAccessKey,
+                            onGetKeyClick = ::openGetKeyWebsite,
                             onClearError = viewModel::clearAuthError,
                             onCopyDeviceId = {
                                 snackbarHostState.currentSnackbarData?.dismiss()

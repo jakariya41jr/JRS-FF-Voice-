@@ -218,153 +218,87 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun `auth decision mapper handles live api login responses system off locked password and network errors in bengali`() {
-        // Matches live GET /api?action=login success payload: {"status":"ON","locked":false,"message":"Access Granted"}
-        val ok = com.example.auth.AuthDecisionMapper.evaluateLoginResponse(
-            com.example.auth.ParsedAuthFields(
+    fun `key verify mapper handles valid invalid expired banned device limit and network errors cleanly`() {
+        val ok = com.example.auth.KeyVerifyMapper.evaluateResponse(
+            com.example.auth.ParsedKeyResponse(
                 httpCode = 200,
-                status = "ON",
-                locked = false,
-                message = "Access Granted"
+                ok = true,
+                valid = true,
+                durationHours = 24,
+                maxDevices = 1,
+                message = "Key verified"
             )
         )
-        assertTrue(ok is com.example.auth.LoginResult.Success)
+        assertTrue(ok is com.example.auth.KeyVerifyResult.Success)
+        assertEquals(24, (ok as com.example.auth.KeyVerifyResult.Success).durationHours)
 
-        // Matches live GET /api?action=login wrong password payload: HTTP 401 {"status":"ON","locked":true,"message":"ভুল পাসওয়ার্ড!"}
-        val bad401Locked = com.example.auth.AuthDecisionMapper.evaluateLoginResponse(
-            com.example.auth.ParsedAuthFields(
-                httpCode = 401,
-                status = "ON",
-                locked = true,
-                message = "ভুল পাসওয়ার্ড!"
+        // Matches live response: {"ok":false,"valid":false,"message":"Key invalid ba inactive"}
+        val invalid = com.example.auth.KeyVerifyMapper.evaluateResponse(
+            com.example.auth.ParsedKeyResponse(
+                httpCode = 200,
+                ok = false,
+                valid = false,
+                message = "Key invalid ba inactive"
             )
         )
-        assertTrue(bad401Locked is com.example.auth.LoginResult.InvalidCredentials)
+        assertTrue(invalid is com.example.auth.KeyVerifyResult.Rejected)
         assertEquals(
-            com.example.auth.AuthMessages.WRONG_PASSWORD,
-            (bad401Locked as com.example.auth.LoginResult.InvalidCredentials).message
+            com.example.auth.KeyVerifyMessages.INVALID_KEY,
+            (invalid as com.example.auth.KeyVerifyResult.Rejected).message
         )
 
-        // Even if server sends HTTP 200 with status=ON and locked=true, it must NEVER grant access
-        val bad200Locked = com.example.auth.AuthDecisionMapper.evaluateLoginResponse(
-            com.example.auth.ParsedAuthFields(
+        val expired = com.example.auth.KeyVerifyMapper.evaluateResponse(
+            com.example.auth.ParsedKeyResponse(
                 httpCode = 200,
-                status = "ON",
-                locked = true,
-                message = "ভুল পাসওয়ার্ড!"
+                ok = false,
+                valid = false,
+                message = "Key expired"
             )
         )
-        assertTrue(bad200Locked is com.example.auth.LoginResult.InvalidCredentials)
+        assertTrue(expired is com.example.auth.KeyVerifyResult.Rejected)
+        assertEquals(
+            com.example.auth.KeyVerifyMessages.EXPIRED_KEY,
+            (expired as com.example.auth.KeyVerifyResult.Rejected).message
+        )
 
-        val off403 = com.example.auth.AuthDecisionMapper.evaluateLoginResponse(
-            com.example.auth.ParsedAuthFields(
+        val limit = com.example.auth.KeyVerifyMapper.evaluateResponse(
+            com.example.auth.ParsedKeyResponse(
                 httpCode = 403,
-                status = "OFF",
-                locked = true,
-                message = "Server turned OFF by admin"
+                ok = false,
+                valid = false,
+                message = "Device limit reached"
             )
         )
-        assertTrue(off403 is com.example.auth.LoginResult.SystemOff)
+        assertTrue(limit is com.example.auth.KeyVerifyResult.Rejected)
         assertEquals(
-            com.example.auth.AuthMessages.APP_TURNED_OFF,
-            (off403 as com.example.auth.LoginResult.SystemOff).message
+            com.example.auth.KeyVerifyMessages.DEVICE_LIMIT_REACHED,
+            (limit as com.example.auth.KeyVerifyResult.Rejected).message
         )
 
-        val off200 = com.example.auth.AuthDecisionMapper.evaluateLoginResponse(
-            com.example.auth.ParsedAuthFields(
-                httpCode = 200,
-                status = "OFF",
-                locked = true,
-                message = "অ্যাপটি সাময়িকভাবে বন্ধ আছে"
-            )
-        )
-        assertTrue(off200 is com.example.auth.LoginResult.SystemOff)
-        assertEquals(
-            com.example.auth.AuthMessages.APP_TURNED_OFF,
-            (off200 as com.example.auth.LoginResult.SystemOff).message
-        )
-
-        // Unconfigured 404 or plain text webhook banner never leaks raw status codes or HTML
-        val err404 = com.example.auth.AuthDecisionMapper.evaluateLoginResponse(
-            com.example.auth.ParsedAuthFields(
-                httpCode = 404,
-                message = "The page could not be found"
-            )
-        )
-        assertTrue(err404 is com.example.auth.LoginResult.NetworkError)
-        assertEquals(
-            com.example.auth.AuthMessages.NETWORK_ERROR,
-            (err404 as com.example.auth.LoginResult.NetworkError).message
-        )
-
-        val errHtmlBanner = com.example.auth.AuthDecisionMapper.evaluateLoginResponse(
-            com.example.auth.ParsedAuthFields(
-                httpCode = 200,
-                message = "Bot Server Running..."
-            )
-        )
-        assertTrue(errHtmlBanner is com.example.auth.LoginResult.NetworkError)
-        assertEquals(
-            com.example.auth.AuthMessages.NETWORK_ERROR,
-            (errHtmlBanner as com.example.auth.LoginResult.NetworkError).message
-        )
-    }
-
-    @Test
-    fun `auth decision mapper handles remote status and avoids false bot server running lock`() {
-        val active = com.example.auth.AuthDecisionMapper.evaluateStatusResponse(
-            com.example.auth.ParsedAuthFields(
-                httpCode = 200,
-                status = "ON",
-                locked = false,
-                message = "Access Granted"
-            )
-        )
-        assertTrue(active is com.example.auth.StatusCheckResult.Active)
-
-        val runningBanner = com.example.auth.AuthDecisionMapper.evaluateStatusResponse(
-            com.example.auth.ParsedAuthFields(
-                httpCode = 200,
-                status = "running",
-                message = "Bot server running"
-            )
-        )
-        assertTrue(runningBanner is com.example.auth.StatusCheckResult.Active)
-
-        val off = com.example.auth.AuthDecisionMapper.evaluateStatusResponse(
-            com.example.auth.ParsedAuthFields(
+        val banned = com.example.auth.KeyVerifyMapper.evaluateResponse(
+            com.example.auth.ParsedKeyResponse(
                 httpCode = 403,
-                status = "OFF",
-                locked = true,
-                message = "System is OFF"
+                ok = false,
+                banned = true,
+                message = "Device banned"
             )
         )
-        assertTrue(off is com.example.auth.StatusCheckResult.SystemOff)
+        assertTrue(banned is com.example.auth.KeyVerifyResult.Rejected)
         assertEquals(
-            com.example.auth.AuthMessages.APP_TURNED_OFF,
-            (off as com.example.auth.StatusCheckResult.SystemOff).message
+            com.example.auth.KeyVerifyMessages.DEVICE_BANNED,
+            (banned as com.example.auth.KeyVerifyResult.Rejected).message
         )
 
-        val revoked = com.example.auth.AuthDecisionMapper.evaluateStatusResponse(
-            com.example.auth.ParsedAuthFields(
-                httpCode = 401,
-                status = "ON",
-                locked = true,
-                message = "ভুল পাসওয়ার্ড!"
+        val network = com.example.auth.KeyVerifyMapper.evaluateResponse(
+            com.example.auth.ParsedKeyResponse(
+                httpCode = 500,
+                message = "Internal Server Error"
             )
         )
-        assertTrue(revoked is com.example.auth.StatusCheckResult.Revoked)
+        assertTrue(network is com.example.auth.KeyVerifyResult.NetworkError)
         assertEquals(
-            com.example.auth.AuthMessages.WRONG_PASSWORD,
-            (revoked as com.example.auth.StatusCheckResult.Revoked).message
+            com.example.auth.KeyVerifyMessages.NETWORK_ERROR,
+            (network as com.example.auth.KeyVerifyResult.NetworkError).message
         )
-
-        val skipped = com.example.auth.AuthDecisionMapper.evaluateStatusResponse(
-            com.example.auth.ParsedAuthFields(
-                httpCode = 400,
-                message = "Unknown action"
-            )
-        )
-        assertTrue(skipped is com.example.auth.StatusCheckResult.UnsupportedOrSkipped)
     }
 }

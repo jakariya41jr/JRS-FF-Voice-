@@ -43,20 +43,21 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.ErrorOutline
-import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.PowerSettingsNew
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Public
-import androidx.compose.material.icons.filled.Visibility
-import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -79,13 +80,11 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.ui.components.pressScale
-import com.example.ui.theme.AmberHighlight
 import com.example.ui.theme.CyanVoice
 import com.example.ui.theme.DeepBg
 import com.example.ui.theme.EmeraldActive
@@ -100,19 +99,18 @@ import kotlinx.coroutines.delay
 @Composable
 fun LoginScreen(
     deviceUserId: String,
-    savedPassword: String,
+    savedAccessKey: String,
     isLoading: Boolean,
     errorMessage: String?,
-    isSystemOff: Boolean,
-    onLoginSubmit: (String) -> Unit,
+    onVerifyKeySubmit: (String) -> Unit,
+    onGetKeyClick: () -> Unit,
     onClearError: () -> Unit,
     onCopyDeviceId: () -> Unit,
     onOpenDeveloperLink: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    // Pre-fill previously saved valid password so returning users can tap Login directly
-    var password by rememberSaveable { mutableStateOf(savedPassword) }
-    var passwordVisible by rememberSaveable { mutableStateOf(false) }
+    // Pre-fill previously verified valid Key so returning users can verify immediately
+    var accessKey by rememberSaveable { mutableStateOf(savedAccessKey) }
     var cardVisible by remember { mutableStateOf(false) }
     var copiedFeedback by remember { mutableStateOf(false) }
 
@@ -120,9 +118,9 @@ fun LoginScreen(
         cardVisible = true
     }
 
-    LaunchedEffect(savedPassword) {
-        if (savedPassword.isNotEmpty() && password.isEmpty()) {
-            password = savedPassword
+    LaunchedEffect(savedAccessKey) {
+        if (savedAccessKey.isNotEmpty() && accessKey.isEmpty()) {
+            accessKey = savedAccessKey
         }
     }
 
@@ -135,6 +133,7 @@ fun LoginScreen(
 
     val clipboardManager = LocalClipboardManager.current
     val submitInteraction = remember { MutableInteractionSource() }
+    val getKeyInteraction = remember { MutableInteractionSource() }
     val webInteraction = remember { MutableInteractionSource() }
 
     // Subtle dark-mode ambient glow pulse
@@ -151,7 +150,6 @@ fun LoginScreen(
 
     val cardBorderColor by animateColorAsState(
         targetValue = when {
-            isSystemOff -> AmberHighlight.copy(alpha = 0.65f)
             !errorMessage.isNullOrBlank() -> SoftRedStop.copy(alpha = 0.65f)
             else -> CyanVoice.copy(alpha = glowAlpha + 0.12f)
         },
@@ -292,8 +290,8 @@ fun LoginScreen(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Filled.Lock,
-                                        contentDescription = "JRS FF Voice Access",
+                                        imageVector = Icons.Filled.Key,
+                                        contentDescription = "JRS FF Voice Key Verification",
                                         tint = CyanVoice,
                                         modifier = Modifier.size(24.dp)
                                     )
@@ -306,7 +304,7 @@ fun LoginScreen(
                                         color = MaterialTheme.colorScheme.onSurface
                                     )
                                     Text(
-                                        text = "প্রবেশ করতে আপনার পাসওয়ার্ড দিন",
+                                        text = "প্রবেশ করতে আপনার ভ্যালিড Key দিন",
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = MutedText
                                     )
@@ -360,49 +358,46 @@ fun LoginScreen(
                                 }
                             }
 
+                            // Key Input Field with 1-tap Paste action
                             OutlinedTextField(
-                                value = password,
+                                value = accessKey,
                                 onValueChange = {
-                                    password = it
+                                    accessKey = it
                                     if (!errorMessage.isNullOrBlank()) {
                                         onClearError()
                                     }
                                 },
-                                label = { Text("Password") },
-                                placeholder = { Text("পাসওয়ার্ড লিখুন", color = MutedText) },
+                                label = { Text("Access Key") },
+                                placeholder = { Text("আপনার Key লিখুন বা পেস্ট করুন", color = MutedText) },
                                 singleLine = true,
                                 enabled = !isLoading,
-                                visualTransformation = if (passwordVisible) {
-                                    VisualTransformation.None
-                                } else {
-                                    PasswordVisualTransformation()
-                                },
                                 keyboardOptions = KeyboardOptions(
-                                    keyboardType = KeyboardType.Password,
+                                    capitalization = KeyboardCapitalization.Characters,
+                                    keyboardType = KeyboardType.Ascii,
                                     imeAction = ImeAction.Done
                                 ),
                                 keyboardActions = KeyboardActions(
                                     onDone = {
-                                        if (!isLoading) onLoginSubmit(password)
+                                        if (!isLoading) onVerifyKeySubmit(accessKey)
                                     }
                                 ),
                                 trailingIcon = {
                                     IconButton(
-                                        onClick = { passwordVisible = !passwordVisible },
-                                        modifier = Modifier.testTag("toggle_password_visibility_button")
+                                        onClick = {
+                                            val clip = clipboardManager.getText()?.text?.trim().orEmpty()
+                                            if (clip.isNotEmpty()) {
+                                                accessKey = clip
+                                                if (!errorMessage.isNullOrBlank()) {
+                                                    onClearError()
+                                                }
+                                            }
+                                        },
+                                        modifier = Modifier.testTag("paste_key_button")
                                     ) {
                                         Icon(
-                                            imageVector = if (passwordVisible) {
-                                                Icons.Filled.VisibilityOff
-                                            } else {
-                                                Icons.Filled.Visibility
-                                            },
-                                            contentDescription = if (passwordVisible) {
-                                                "Hide password"
-                                            } else {
-                                                "Show password"
-                                            },
-                                            tint = MutedText
+                                            imageVector = Icons.Filled.ContentPaste,
+                                            contentDescription = "Paste Key",
+                                            tint = CyanVoice
                                         )
                                     }
                                 },
@@ -416,20 +411,19 @@ fun LoginScreen(
                                 ),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .testTag("login_password_input")
+                                    .testTag("login_key_input")
                             )
 
-                            // Friendly Bengali error / system OFF banner
+                            // Friendly Bengali Key error banner
                             AnimatedVisibility(
                                 visible = !errorMessage.isNullOrBlank(),
                                 enter = fadeIn(tween(180)) + expandVertically(tween(200)),
                                 exit = fadeOut(tween(140)) + shrinkVertically(tween(160))
                             ) {
-                                val accentColor = if (isSystemOff) AmberHighlight else SoftRedStop
                                 Surface(
                                     shape = RoundedCornerShape(14.dp),
-                                    color = accentColor.copy(alpha = 0.14f),
-                                    border = BorderStroke(1.dp, accentColor),
+                                    color = SoftRedStop.copy(alpha = 0.14f),
+                                    border = BorderStroke(1.dp, SoftRedStop),
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .testTag("login_error_banner")
@@ -440,20 +434,16 @@ fun LoginScreen(
                                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                                     ) {
                                         Icon(
-                                            imageVector = if (isSystemOff) {
-                                                Icons.Filled.PowerSettingsNew
-                                            } else {
-                                                Icons.Filled.ErrorOutline
-                                            },
+                                            imageVector = Icons.Filled.ErrorOutline,
                                             contentDescription = null,
-                                            tint = accentColor,
+                                            tint = SoftRedStop,
                                             modifier = Modifier.size(20.dp)
                                         )
                                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                             Text(
-                                                text = if (isSystemOff) "অ্যাপ সাময়িকভাবে বন্ধ" else "লগইন সমস্যা",
+                                                text = "Key যাচাই সমস্যা",
                                                 style = MaterialTheme.typography.labelLarge,
-                                                color = accentColor
+                                                color = SoftRedStop
                                             )
                                             Text(
                                                 text = errorMessage.orEmpty(),
@@ -465,9 +455,9 @@ fun LoginScreen(
                                 }
                             }
 
-                            // Primary Login button: handles server check and retries automatically behind the scenes
+                            // Primary Verify / Login Button
                             Button(
-                                onClick = { onLoginSubmit(password) },
+                                onClick = { onVerifyKeySubmit(accessKey) },
                                 interactionSource = submitInteraction,
                                 enabled = !isLoading,
                                 colors = ButtonDefaults.buttonColors(
@@ -500,23 +490,57 @@ fun LoginScreen(
                                             )
                                             Spacer(modifier = Modifier.width(10.dp))
                                             Text(
-                                                text = "যাচাই করা হচ্ছে...",
+                                                text = "Key যাচাই করা হচ্ছে...",
                                                 fontWeight = FontWeight.Bold
                                             )
                                         } else {
                                             Icon(
-                                                imageVector = Icons.Filled.Lock,
+                                                imageVector = Icons.Filled.VerifiedUser,
                                                 contentDescription = null,
                                                 modifier = Modifier.size(18.dp)
                                             )
                                             Spacer(modifier = Modifier.width(8.dp))
                                             Text(
-                                                text = "লগইন করুন",
+                                                text = "লগইন / ভেরিফাই করুন",
                                                 fontWeight = FontWeight.Bold
                                             )
                                         }
                                     }
                                 }
+                            }
+
+                            // Get Key Button -> opens https://jrs-ff-voice-server.vercel.app in default browser
+                            OutlinedButton(
+                                onClick = onGetKeyClick,
+                                interactionSource = getKeyInteraction,
+                                enabled = !isLoading,
+                                border = BorderStroke(1.dp, VioletPlaying.copy(alpha = 0.75f)),
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .pressScale(getKeyInteraction)
+                                    .testTag("get_key_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Key,
+                                    contentDescription = "Get Key",
+                                    tint = VioletPlaying,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "Get Key",
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                                    contentDescription = null,
+                                    tint = VioletPlaying,
+                                    modifier = Modifier.size(16.dp)
+                                )
                             }
                         }
                     }

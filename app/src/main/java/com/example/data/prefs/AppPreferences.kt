@@ -9,7 +9,7 @@ import java.util.UUID
 
 /**
  * Persistent app preferences stored in private SharedPreferences.
- * Preserves existing preference keys across app updates so users never need to clear app data.
+ * Preserves existing non-auth user preferences and soundboard data across updates.
  */
 class AppPreferences(context: Context) {
     private val prefs: SharedPreferences =
@@ -20,14 +20,11 @@ class AppPreferences(context: Context) {
     private val _isAuthenticated = MutableStateFlow(prefs.getBoolean(KEY_IS_AUTHENTICATED, false))
     val isAuthenticated: StateFlow<Boolean> = _isAuthenticated.asStateFlow()
 
-    private val _savedPassword = MutableStateFlow(prefs.getString(KEY_SAVED_PASSWORD, "").orEmpty())
-    val savedPassword: StateFlow<String> = _savedPassword.asStateFlow()
+    private val _savedAccessKey = MutableStateFlow(prefs.getString(KEY_SAVED_ACCESS_KEY, "").orEmpty())
+    val savedAccessKey: StateFlow<String> = _savedAccessKey.asStateFlow()
 
     private val _lastAuthNotice = MutableStateFlow(prefs.getString(KEY_LAST_AUTH_NOTICE, null))
     val lastAuthNotice: StateFlow<String?> = _lastAuthNotice.asStateFlow()
-
-    private val _lastAuthSystemOff = MutableStateFlow(prefs.getBoolean(KEY_LAST_AUTH_SYSTEM_OFF, false))
-    val lastAuthSystemOff: StateFlow<Boolean> = _lastAuthSystemOff.asStateFlow()
 
     var sessionToken: String?
         get() = prefs.getString(KEY_SESSION_TOKEN, null)
@@ -58,25 +55,23 @@ class AppPreferences(context: Context) {
         return created
     }
 
-    fun saveAuthenticatedSession(token: String?, password: String? = null) {
+    fun saveAuthenticatedSession(token: String?, accessKey: String? = null) {
         val editor = prefs.edit()
             .putBoolean(KEY_IS_AUTHENTICATED, true)
             .putString(KEY_SESSION_TOKEN, token)
             .remove(KEY_LAST_AUTH_NOTICE)
-            .putBoolean(KEY_LAST_AUTH_SYSTEM_OFF, false)
 
-        if (!password.isNullOrEmpty()) {
-            editor.putString(KEY_SAVED_PASSWORD, password)
-            _savedPassword.value = password
+        if (!accessKey.isNullOrEmpty()) {
+            editor.putString(KEY_SAVED_ACCESS_KEY, accessKey)
+            _savedAccessKey.value = accessKey
         }
         editor.apply()
 
         _isAuthenticated.value = true
         _lastAuthNotice.value = null
-        _lastAuthSystemOff.value = false
     }
 
-    fun clearAuthenticatedSession(noticeMessage: String? = null, isSystemOff: Boolean = false) {
+    fun clearAuthenticatedSession(noticeMessage: String? = null) {
         prefs.edit()
             .putBoolean(KEY_IS_AUTHENTICATED, false)
             .remove(KEY_SESSION_TOKEN)
@@ -87,16 +82,14 @@ class AppPreferences(context: Context) {
                     putString(KEY_LAST_AUTH_NOTICE, noticeMessage)
                 }
             }
-            .putBoolean(KEY_LAST_AUTH_SYSTEM_OFF, isSystemOff)
             .apply()
         _isAuthenticated.value = false
         _lastAuthNotice.value = noticeMessage
-        _lastAuthSystemOff.value = isSystemOff
     }
 
-    fun clearSavedPassword() {
-        prefs.edit().remove(KEY_SAVED_PASSWORD).apply()
-        _savedPassword.value = ""
+    fun clearSavedAccessKey() {
+        prefs.edit().remove(KEY_SAVED_ACCESS_KEY).apply()
+        _savedAccessKey.value = ""
     }
 
     fun setVolume(vol: Float) {
@@ -118,10 +111,9 @@ class AppPreferences(context: Context) {
     companion object {
         private const val KEY_DEVICE_USER_ID = "persistent_device_user_id"
         private const val KEY_IS_AUTHENTICATED = "remote_auth_verified"
-        private const val KEY_SAVED_PASSWORD = "saved_login_password"
+        private const val KEY_SAVED_ACCESS_KEY = "saved_license_access_key"
         private const val KEY_SESSION_TOKEN = "remote_auth_session_token"
         private const val KEY_LAST_AUTH_NOTICE = "remote_auth_last_notice"
-        private const val KEY_LAST_AUTH_SYSTEM_OFF = "remote_auth_system_off"
         private const val KEY_VOLUME = "soundboard_volume"
         private const val KEY_NORMALIZE_VOLUME = "normalize_volume_enabled"
         private const val KEY_ROOT_HAL_GUARD = "root_hal_guard_enabled"
