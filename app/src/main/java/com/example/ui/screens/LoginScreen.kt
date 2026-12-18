@@ -18,6 +18,7 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -79,8 +80,10 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
@@ -88,6 +91,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.R
 import com.example.auth.DynamicLinkParser
 import com.example.auth.DynamicLinks
 import com.example.ui.components.pressScale
@@ -209,15 +213,28 @@ fun LoginScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Text(
-                        text = "JRS FF Voice",
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                         modifier = Modifier.weight(1f)
-                    )
+                    ) {
+                        Image(
+                            painter = painterResource(id = R.drawable.jrs_ff_logo),
+                            contentDescription = "JRS FF Voice Logo",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                        )
+                        Text(
+                            text = "JRS FF Voice",
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
 
                     if (websiteUrl != null) {
                         OutlinedButton(
@@ -284,27 +301,29 @@ fun LoginScreen(
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                horizontalArrangement = Arrangement.spacedBy(14.dp)
                             ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(50.dp)
-                                        .clip(RoundedCornerShape(15.dp))
-                                        .background(
-                                            Brush.linearGradient(
-                                                listOf(
-                                                    CyanVoice.copy(alpha = glowAlpha + 0.08f),
-                                                    VioletPlaying.copy(alpha = glowAlpha + 0.12f)
-                                                )
+                                Surface(
+                                    shape = CircleShape,
+                                    color = DeepBg,
+                                    border = BorderStroke(
+                                        1.5.dp,
+                                        Brush.linearGradient(
+                                            listOf(
+                                                VioletPlaying.copy(alpha = 0.9f),
+                                                CyanVoice.copy(alpha = 0.9f)
                                             )
-                                        ),
-                                    contentAlignment = Alignment.Center
+                                        )
+                                    ),
+                                    modifier = Modifier.size(62.dp)
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Filled.Key,
-                                        contentDescription = "Access Verification",
-                                        tint = CyanVoice,
-                                        modifier = Modifier.size(24.dp)
+                                    Image(
+                                        painter = painterResource(id = R.drawable.jrs_ff_logo),
+                                        contentDescription = "JRS FF Voice",
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .clip(CircleShape)
                                     )
                                 }
 
