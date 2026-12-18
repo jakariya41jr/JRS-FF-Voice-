@@ -465,4 +465,96 @@ class ExampleUnitTest {
             com.example.auth.DynamicLinkParser.sanitizeHttpsUrl("  HTTPS://example.com/path  ")
         )
     }
+
+    @Test
+    fun `privilege resolution policy prioritizes root on rooted devices and safely falls back to shizuku or non-root`() {
+        assertEquals(
+            com.example.system.ActivePrivilegeBackend.ROOT,
+            com.example.system.PrivilegeResolutionPolicy.resolveBackend(
+                preference = com.example.system.PrivilegeModePreference.AUTO,
+                isCheckingStartup = false,
+                rootGranted = true,
+                shizukuRunning = true,
+                shizukuGranted = true
+            )
+        )
+
+        assertEquals(
+            com.example.system.ActivePrivilegeBackend.CHECKING,
+            com.example.system.PrivilegeResolutionPolicy.resolveBackend(
+                preference = com.example.system.PrivilegeModePreference.AUTO,
+                isCheckingStartup = true,
+                rootGranted = false,
+                shizukuRunning = true,
+                shizukuGranted = true
+            )
+        )
+
+        assertEquals(
+            com.example.system.ActivePrivilegeBackend.SHIZUKU,
+            com.example.system.PrivilegeResolutionPolicy.resolveBackend(
+                preference = com.example.system.PrivilegeModePreference.AUTO,
+                isCheckingStartup = false,
+                rootGranted = false,
+                shizukuRunning = true,
+                shizukuGranted = true
+            )
+        )
+
+        assertEquals(
+            com.example.system.ActivePrivilegeBackend.NONE,
+            com.example.system.PrivilegeResolutionPolicy.resolveBackend(
+                preference = com.example.system.PrivilegeModePreference.AUTO,
+                isCheckingStartup = false,
+                rootGranted = false,
+                shizukuRunning = true,
+                shizukuGranted = false
+            )
+        )
+
+        assertEquals(
+            com.example.system.ActivePrivilegeBackend.SHIZUKU,
+            com.example.system.PrivilegeResolutionPolicy.resolveBackend(
+                preference = com.example.system.PrivilegeModePreference.SHIZUKU,
+                isCheckingStartup = false,
+                rootGranted = true,
+                shizukuRunning = true,
+                shizukuGranted = true
+            )
+        )
+        assertEquals(
+            com.example.system.ActivePrivilegeBackend.NONE,
+            com.example.system.PrivilegeResolutionPolicy.resolveBackend(
+                preference = com.example.system.PrivilegeModePreference.SHIZUKU,
+                isCheckingStartup = false,
+                rootGranted = true,
+                shizukuRunning = false,
+                shizukuGranted = true
+            )
+        )
+
+        assertEquals(
+            com.example.system.ActivePrivilegeBackend.NONE,
+            com.example.system.PrivilegeResolutionPolicy.resolveBackend(
+                preference = com.example.system.PrivilegeModePreference.ROOT,
+                isCheckingStartup = false,
+                rootGranted = false,
+                shizukuRunning = true,
+                shizukuGranted = true
+            )
+        )
+
+        assertEquals(
+            com.example.system.PrivilegeModePreference.AUTO,
+            com.example.system.PrivilegeModePreference.fromKey(null)
+        )
+        assertEquals(
+            com.example.system.PrivilegeModePreference.SHIZUKU,
+            com.example.system.PrivilegeModePreference.fromKey("shizuku")
+        )
+        assertEquals(
+            com.example.system.PrivilegeModePreference.ROOT,
+            com.example.system.PrivilegeModePreference.fromKey("root")
+        )
+    }
 }

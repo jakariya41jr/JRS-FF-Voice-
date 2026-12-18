@@ -106,7 +106,7 @@ class FloatingOverlayService : Service() {
         }
 
         val container = (application as JrsVoiceApp).container
-        if (!container.authGuard.requireValidAccessOrLock() || !container.rootChecker.isRootGranted) {
+        if (!container.authGuard.requireValidAccessOrLock()) {
             container.soundEngine.shutdown()
             stopSelf()
             return START_NOT_STICKY

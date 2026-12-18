@@ -286,10 +286,25 @@ class SoundEngine(
         return setMyVoiceEnabled(!_myVoiceEnabled.value)
     }
 
-    fun playOrStopCard(card: SoundCardEntity): Boolean {
-        if (!rootChecker.isRootGranted) {
-            return false
+    fun stopInjectionSafelyForPrivilegeLoss() {
+        val mode = _injectionStatus.value.mode
+        if (mode == InjectionMode.OFF) return
+        injectionGeneration.incrementAndGet()
+        _myVoiceEnabled.value = false
+        _injectionStatus.value = InjectionStatus(
+            mode = InjectionMode.OFF,
+            label = "Injection OFF (Speaker Mode)",
+            diagnosticReason = "Privilege disconnected — switched safely to Non-Root playback"
+        )
+        updateRouteState()
+        engineScope.launch(Dispatchers.IO) {
+            injectorClient.stop()
+            stopLoopbackProcessOnly()
+            restoreNormalAudioState()
         }
+    }
+
+    fun playOrStopCard(card: SoundCardEntity): Boolean {
         if (_playingCardId.value == card.id) {
             stopPlaybackOnly()
             return true

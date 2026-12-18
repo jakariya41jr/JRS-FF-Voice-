@@ -10,6 +10,8 @@ import com.example.data.db.AppDatabase
 import com.example.data.prefs.AppPreferences
 import com.example.data.prefs.SecureKeyStore
 import com.example.data.repository.SoundboardRepository
+import com.example.system.ActivePrivilegeBackend
+import com.example.system.PrivilegeManager
 import com.example.system.RootChecker
 
 class AppContainer(app: Application) {
@@ -21,6 +23,16 @@ class AppContainer(app: Application) {
     val rootChecker = RootChecker(prefs, app)
     val database = AppDatabase.getInstance(app)
     val soundEngine = SoundEngine(app, prefs, rootChecker)
+    val privilegeManager = PrivilegeManager(
+        context = app,
+        prefs = prefs,
+        rootChecker = rootChecker,
+        onActiveBackendLostOrChanged = { next ->
+            if (next == ActivePrivilegeBackend.NONE) {
+                soundEngine.stopInjectionSafelyForPrivilegeLoss()
+            }
+        }
+    )
     val authApiClient = AuthApiClient(
         sessionManager = sessionManager,
         onSessionInvalidated = { soundEngine.shutdown() }
@@ -35,5 +47,12 @@ class JrsVoiceApp : Application() {
     override fun onCreate() {
         super.onCreate()
         container = AppContainer(this)
+    }
+
+    override fun onTerminate() {
+        if (::container.isInitialized) {
+            container.privilegeManager.dispose()
+        }
+        super.onTerminate()
     }
 }

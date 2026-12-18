@@ -92,7 +92,9 @@ import com.example.audio.AudioRouteState
 import com.example.audio.InjectionMode
 import com.example.audio.InjectionStatus
 import com.example.data.db.SoundCardEntity
+import com.example.system.ActivePrivilegeBackend
 import com.example.system.RootAccessState
+import com.example.system.ShizukuServiceStatus
 import com.example.ui.components.SoundGridCard
 import com.example.ui.components.pressScale
 import com.example.ui.theme.AmberHighlight
@@ -109,6 +111,8 @@ import kotlin.math.roundToInt
 @Composable
 fun DashboardScreen(
     rootState: RootAccessState,
+    activeBackend: ActivePrivilegeBackend,
+    shizukuStatus: ShizukuServiceStatus,
     injectionStatus: InjectionStatus,
     hasOverlayPermission: Boolean,
     isOverlayRunning: Boolean,
@@ -125,6 +129,7 @@ fun DashboardScreen(
     cards: List<SoundCardEntity>,
     onRetryRoot: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenShizukuSettings: () -> Unit,
     onRequestOverlayPermission: () -> Unit,
     onToggleOverlay: () -> Unit,
     onToggleInjection: () -> Unit,
@@ -143,10 +148,11 @@ fun DashboardScreen(
     onDeleteCard: (SoundCardEntity) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val isRootGranted = rootState == RootAccessState.GRANTED
+    val isRootGranted = activeBackend == ActivePrivilegeBackend.ROOT
     var renamingCard by remember { mutableStateOf<SoundCardEntity?>(null) }
     var renameInput by remember { mutableStateOf("") }
     var showAddAudioDialog by remember { mutableStateOf(false) }
+    var dismissNonRootNotice by remember { mutableStateOf(false) }
 
     Column(
         modifier = modifier
@@ -154,7 +160,7 @@ fun DashboardScreen(
             .background(MaterialTheme.colorScheme.background)
     ) {
         TopBarSection(
-            rootState = rootState,
+            activeBackend = activeBackend,
             onRetryRoot = onRetryRoot,
             onOpenSettings = onOpenSettings
         )
@@ -171,18 +177,21 @@ fun DashboardScreen(
             item(span = { GridItemSpan(maxLineSpan) }) {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     AnimatedVisibility(
-                        visible = !isRootGranted,
+                        visible = activeBackend == ActivePrivilegeBackend.NONE && !dismissNonRootNotice,
                         enter = fadeIn(tween(180)) + expandVertically(tween(200)),
                         exit = fadeOut(tween(140)) + shrinkVertically(tween(180))
                     ) {
-                        RootRequiredBanner(
+                        NonRootNoticeBanner(
                             isChecking = rootState == RootAccessState.CHECKING,
-                            onRetryRoot = onRetryRoot
+                            shizukuRunning = shizukuStatus.isRunning,
+                            onOpenShizukuSettings = onOpenShizukuSettings,
+                            onRetryRoot = onRetryRoot,
+                            onDismiss = { dismissNonRootNotice = true }
                         )
                     }
 
                     AnimatedVisibility(
-                        visible = isRootGranted && !hasOverlayPermission,
+                        visible = !hasOverlayPermission,
                         enter = fadeIn(tween(180)) + expandVertically(tween(200)),
                         exit = fadeOut(tween(140)) + shrinkVertically(tween(180))
                     ) {
@@ -193,6 +202,7 @@ fun DashboardScreen(
 
                     ControlDeckCard(
                         isRootGranted = isRootGranted,
+                        activeBackend = activeBackend,
                         injectionStatus = injectionStatus,
                         isOverlayRunning = isOverlayRunning,
                         myVoiceEnabled = myVoiceEnabled,
@@ -230,7 +240,7 @@ fun DashboardScreen(
                         card = card,
                         isPlaying = card.id == playingCardId,
                         playbackProgress = if (card.id == playingCardId) playbackProgress else 0f,
-                        isRootGranted = isRootGranted,
+                        isRootGranted = true,
                         onPlayStop = { onPlayStopCard(card) },
                         onTogglePin = { onTogglePinCard(card) },
                         onSetCoverClick = { onPickCardThumbnail(card) },
@@ -297,27 +307,29 @@ fun DashboardScreen(
 
 @Composable
 private fun TopBarSection(
-    rootState: RootAccessState,
+    activeBackend: ActivePrivilegeBackend,
     onRetryRoot: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
     val badgeInteraction = remember { MutableInteractionSource() }
     val settingsInteraction = remember { MutableInteractionSource() }
 
-    val badgeTargetColor = when (rootState) {
-        RootAccessState.GRANTED -> EmeraldActive
-        RootAccessState.CHECKING -> AmberHighlight
-        RootAccessState.DENIED -> SoftRedStop
+    val badgeTargetColor = when (activeBackend) {
+        ActivePrivilegeBackend.ROOT -> EmeraldActive
+        ActivePrivilegeBackend.SHIZUKU -> VioletPlaying
+        ActivePrivilegeBackend.CHECKING -> AmberHighlight
+        ActivePrivilegeBackend.NONE -> CyanVoice
     }
     val badgeColor by animateColorAsState(
         targetValue = badgeTargetColor,
         animationSpec = tween(200),
         label = "root_badge_color"
     )
-    val badgeText = when (rootState) {
-        RootAccessState.GRANTED -> "ROOT OK"
-        RootAccessState.CHECKING -> "CHECKING"
-        RootAccessState.DENIED -> "NO ROOT"
+    val badgeText = when (activeBackend) {
+        ActivePrivilegeBackend.ROOT -> "ROOT OK"
+        ActivePrivilegeBackend.SHIZUKU -> "SHIZUKU"
+        ActivePrivilegeBackend.CHECKING -> "CHECKING"
+        ActivePrivilegeBackend.NONE -> "NON-ROOT"
     }
 
     Surface(
@@ -400,55 +412,105 @@ private fun TopBarSection(
 }
 
 @Composable
-private fun RootRequiredBanner(
+private fun NonRootNoticeBanner(
     isChecking: Boolean,
-    onRetryRoot: () -> Unit
+    shizukuRunning: Boolean,
+    onOpenShizukuSettings: () -> Unit,
+    onRetryRoot: () -> Unit,
+    onDismiss: () -> Unit
 ) {
+    val shizukuInteraction = remember { MutableInteractionSource() }
     val retryInteraction = remember { MutableInteractionSource() }
 
     Surface(
         shape = RoundedCornerShape(16.dp),
-        color = SoftRedStop.copy(alpha = 0.14f),
-        border = BorderStroke(1.dp, SoftRedStop),
+        color = MutedSurface.copy(alpha = 0.92f),
+        border = BorderStroke(1.dp, VioletPlaying.copy(alpha = 0.65f)),
         modifier = Modifier
             .fillMaxWidth()
-            .testTag("root_required_banner")
+            .testTag("non_root_notice_banner")
     ) {
         Column(
             modifier = Modifier.padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                    imageVector = Icons.Filled.Security,
-                    contentDescription = "Root Required",
-                    tint = SoftRedStop
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = if (isChecking) "Checking Root (su) Access..." else "Root Access Required",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = SoftRedStop
-                )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Security,
+                        contentDescription = "Non-Root Mode",
+                        tint = CyanVoice
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = if (isChecking) "Root চেক করা হচ্ছে..." else "Non-Root Mode চালু আছে",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = CyanVoice
+                    )
+                }
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.testTag("dismiss_non_root_notice")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = "Dismiss Notice",
+                        tint = MutedText,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
             }
             Text(
-                text = "Overlay panel and Free Fire voice/soundboard routing are blocked until superuser (su) permission is granted.",
+                text = if (shizukuRunning) {
+                    "Root পাওয়া যায়নি, তবে Shizuku চালু আছে। Settings -> Shizuku থেকে পারমিশন দিন।"
+                } else {
+                    "Root পাওয়া যায়নি বা ডিনাই করা হয়েছে। সাউন্ডবোর্ড এখন Non-Root মোডে চলছে — Shizuku সেটআপ করতে Settings -> Shizuku খুলুন।"
+                },
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurface
             )
-            Button(
-                onClick = onRetryRoot,
-                interactionSource = retryInteraction,
-                colors = ButtonDefaults.buttonColors(containerColor = SoftRedStop),
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier
-                    .heightIn(min = 48.dp)
-                    .pressScale(retryInteraction)
-                    .testTag("retry_root_button")
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Icon(Icons.Filled.Refresh, contentDescription = "Check Root")
-                Spacer(modifier = Modifier.width(6.dp))
-                Text("Check Root")
+                Button(
+                    onClick = onOpenShizukuSettings,
+                    interactionSource = shizukuInteraction,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = VioletPlaying,
+                        contentColor = Color.White
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .weight(1.2f)
+                        .heightIn(min = 48.dp)
+                        .pressScale(shizukuInteraction)
+                        .testTag("open_shizuku_from_banner_button")
+                ) {
+                    Text("Settings → Shizuku", fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                OutlinedButton(
+                    onClick = onRetryRoot,
+                    interactionSource = retryInteraction,
+                    border = BorderStroke(1.dp, CyanVoice.copy(alpha = 0.5f)),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .weight(0.8f)
+                        .heightIn(min = 48.dp)
+                        .pressScale(retryInteraction)
+                        .testTag("retry_root_button")
+                ) {
+                    Icon(Icons.Filled.Refresh, contentDescription = "Retry Root", tint = CyanVoice, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Root", color = CyanVoice, maxLines = 1)
+                }
             }
         }
     }
@@ -511,6 +573,7 @@ private fun OverlayPermissionBanner(
 @Composable
 private fun ControlDeckCard(
     isRootGranted: Boolean,
+    activeBackend: ActivePrivilegeBackend,
     injectionStatus: InjectionStatus,
     isOverlayRunning: Boolean,
     myVoiceEnabled: Boolean,
@@ -617,10 +680,15 @@ private fun ControlDeckCard(
             }
         }
         AudioRouteState.IDLE_MIC_BLOCKED -> {
-            if (injectionStatus.mode == InjectionMode.ACTIVE_AUDIOPOLICY) {
-                "Root AudioPolicy Ready — Live Mic Isolated"
-            } else {
-                "Idle — Mic Normal / Soundboard Ready"
+            when {
+                injectionStatus.mode == InjectionMode.ACTIVE_AUDIOPOLICY ->
+                    "Root AudioPolicy Ready — Live Mic Isolated"
+                activeBackend == ActivePrivilegeBackend.SHIZUKU ->
+                    "Shizuku Mode Active — Soundboard Ready"
+                activeBackend == ActivePrivilegeBackend.NONE ->
+                    "Non-Root Mode — Local Soundboard Ready"
+                else ->
+                    "Idle — Mic Normal / Soundboard Ready"
             }
         }
     }
@@ -818,7 +886,7 @@ private fun ControlDeckCard(
                 Button(
                     onClick = onToggleOverlay,
                     interactionSource = overlayInteraction,
-                    enabled = isRootGranted,
+                    enabled = true,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = overlayBtnBg,
                         contentColor = overlayBtnContent,

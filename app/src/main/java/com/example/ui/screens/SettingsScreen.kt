@@ -11,6 +11,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -31,10 +32,13 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Equalizer
 import androidx.compose.material.icons.filled.FolderZip
 import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Upload
@@ -53,8 +57,11 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -65,8 +72,11 @@ import androidx.compose.ui.unit.dp
 import com.example.audio.InjectionMode
 import com.example.audio.InjectionStatus
 import com.example.backup.ParsedVoicePack
+import com.example.system.ActivePrivilegeBackend
+import com.example.system.PrivilegeModePreference
 import com.example.system.RootAccessState
 import com.example.system.RootAudioCapabilities
+import com.example.system.ShizukuServiceStatus
 import com.example.system.VoiceChatRouteMode
 import com.example.ui.components.pressScale
 import com.example.ui.theme.AmberHighlight
@@ -82,6 +92,10 @@ import com.example.ui.theme.VioletPlaying
 @Composable
 fun SettingsScreen(
     rootState: RootAccessState,
+    activeBackend: ActivePrivilegeBackend,
+    privilegeModePreference: PrivilegeModePreference,
+    shizukuStatus: ShizukuServiceStatus,
+    focusShizukuSection: Boolean,
     audioCapabilities: RootAudioCapabilities,
     injectionStatus: InjectionStatus,
     hasOverlayPermission: Boolean,
@@ -93,6 +107,9 @@ fun SettingsScreen(
     pendingVoicePack: ParsedVoicePack?,
     onBack: () -> Unit,
     onCheckRoot: () -> Unit,
+    onPrivilegeModeChange: (PrivilegeModePreference) -> Unit,
+    onRequestShizukuPermission: () -> Unit,
+    onRefreshShizukuStatus: () -> Unit,
     onReProbeAudioRoute: () -> Unit,
     onToggleInjection: () -> Unit,
     onLogout: () -> Unit,
@@ -107,6 +124,17 @@ fun SettingsScreen(
     modifier: Modifier = Modifier
 ) {
     BackHandler(onBack = onBack)
+
+    val scrollState = rememberScrollState()
+    var showShizukuGuide by remember(focusShizukuSection, shizukuStatus.isRunning) {
+        mutableStateOf(focusShizukuSection || !shizukuStatus.isRunning || !shizukuStatus.isPermissionGranted)
+    }
+    LaunchedEffect(Unit) {
+        onRefreshShizukuStatus()
+        if (focusShizukuSection) {
+            scrollState.animateScrollTo(240)
+        }
+    }
 
     val isRootGranted = rootState == RootAccessState.GRANTED
     val backInteraction = remember { MutableInteractionSource() }
@@ -181,7 +209,7 @@ fun SettingsScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .verticalScroll(rememberScrollState())
+                .verticalScroll(scrollState)
                 .navigationBarsPadding()
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
@@ -250,7 +278,20 @@ fun SettingsScreen(
                 }
             }
 
-            // 1. Dedicated Root Permission Section
+            // 1. Shizuku & Execution Mode Section (Root + Non-Root Shizuku)
+            ShizukuAndPrivilegeCard(
+                activeBackend = activeBackend,
+                privilegeModePreference = privilegeModePreference,
+                shizukuStatus = shizukuStatus,
+                highlighted = focusShizukuSection,
+                showGuide = showShizukuGuide,
+                onToggleGuide = { showShizukuGuide = !showShizukuGuide },
+                onPrivilegeModeChange = onPrivilegeModeChange,
+                onRequestShizukuPermission = onRequestShizukuPermission,
+                onRefreshShizukuStatus = onRefreshShizukuStatus
+            )
+
+            // 2. Dedicated Root Permission Section
             Surface(
                 shape = RoundedCornerShape(18.dp),
                 color = MutedSurface,
@@ -297,7 +338,7 @@ fun SettingsScreen(
                         text = if (isRootGranted) {
                             "Superuser (su) access is active. Overlay panel and Free Fire audio routing are unlocked."
                         } else {
-                            "Root access is required. Grant superuser permission to unlock Floating Overlay and Free Fire audio routing."
+                            "Root (su) is inactive. Grant superuser permission for Kernel AudioPolicy Injection, or use Shizuku / Non-Root Mode above."
                         },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MutedText
@@ -367,7 +408,7 @@ fun SettingsScreen(
                             ) {
                                 OutlinedButton(
                                     onClick = onReProbeAudioRoute,
-                                    enabled = isRootGranted,
+                                    enabled = isRootGranted || activeBackend == ActivePrivilegeBackend.SHIZUKU,
                                     shape = RoundedCornerShape(10.dp),
                                     modifier = Modifier
                                         .weight(1f)
@@ -465,7 +506,7 @@ fun SettingsScreen(
                                 OutlinedButton(
                                     onClick = onRequestOverlayPermission,
                                     interactionSource = overlayInteraction,
-                                    enabled = isRootGranted,
+                                    enabled = true,
                                     shape = RoundedCornerShape(12.dp),
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -478,7 +519,7 @@ fun SettingsScreen(
                                 Button(
                                     onClick = onToggleOverlay,
                                     interactionSource = overlayInteraction,
-                                    enabled = isRootGranted,
+                                    enabled = true,
                                     colors = ButtonDefaults.buttonColors(
                                         containerColor = overlayBtnColor,
                                         contentColor = Color(0xFF061318)
@@ -672,5 +713,297 @@ fun SettingsScreen(
                 }
             }
         )
+    }
+}
+
+@Composable
+private fun ShizukuAndPrivilegeCard(
+    activeBackend: ActivePrivilegeBackend,
+    privilegeModePreference: PrivilegeModePreference,
+    shizukuStatus: ShizukuServiceStatus,
+    highlighted: Boolean,
+    showGuide: Boolean,
+    onToggleGuide: () -> Unit,
+    onPrivilegeModeChange: (PrivilegeModePreference) -> Unit,
+    onRequestShizukuPermission: () -> Unit,
+    onRefreshShizukuStatus: () -> Unit
+) {
+    val requestInteraction = remember { MutableInteractionSource() }
+    val serviceColor = if (shizukuStatus.isRunning) EmeraldActive else AmberHighlight
+    val permColor = when {
+        !shizukuStatus.isRunning -> MutedText
+        shizukuStatus.isPermissionGranted -> EmeraldActive
+        shizukuStatus.isPermissionExplicitlyDenied -> SoftRedStop
+        else -> AmberHighlight
+    }
+
+    val activeModeLabel = when (activeBackend) {
+        ActivePrivilegeBackend.ROOT -> "Active Backend: Root (su)"
+        ActivePrivilegeBackend.SHIZUKU -> "Active Backend: Shizuku (Non-Root)"
+        ActivePrivilegeBackend.CHECKING -> "Active Backend: Checking..."
+        ActivePrivilegeBackend.NONE -> "Active Backend: Non-Root Fallback"
+    }
+
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = MutedSurface,
+        border = BorderStroke(
+            1.dp,
+            if (highlighted) VioletPlaying else MutedBorder
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .animateContentSize(tween(180))
+            .testTag("settings_shizuku_section")
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Build,
+                        contentDescription = "Shizuku",
+                        tint = VioletPlaying
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Column {
+                        Text("Shizuku (Non-Root)", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            text = activeModeLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = CyanVoice
+                        )
+                    }
+                }
+                IconButton(
+                    onClick = onRefreshShizukuStatus,
+                    modifier = Modifier.testTag("refresh_shizuku_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Refresh,
+                        contentDescription = "Refresh Shizuku Status",
+                        tint = CyanVoice
+                    )
+                }
+            }
+
+            // Live Shizuku Service & Permission Status Badges
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = serviceColor.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, serviceColor.copy(alpha = 0.65f)),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Column(modifier = Modifier.padding(10.dp)) {
+                        Text("Service", style = MaterialTheme.typography.labelSmall, color = MutedText)
+                        Text(
+                            text = shizukuStatus.serviceStatusLabel,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = serviceColor,
+                            modifier = Modifier.testTag("shizuku_service_status_text")
+                        )
+                    }
+                }
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = permColor.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, permColor.copy(alpha = 0.65f)),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Column(modifier = Modifier.padding(10.dp)) {
+                        Text("Permission", style = MaterialTheme.typography.labelSmall, color = MutedText)
+                        Text(
+                            text = shizukuStatus.permissionStatusLabel,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = permColor,
+                            modifier = Modifier.testTag("shizuku_permission_status_text")
+                        )
+                    }
+                }
+            }
+
+            Button(
+                onClick = onRequestShizukuPermission,
+                interactionSource = requestInteraction,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (shizukuStatus.isPermissionGranted) EmeraldActive else VioletPlaying,
+                    contentColor = if (shizukuStatus.isPermissionGranted) Color(0xFF051A12) else Color.White
+                ),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .pressScale(requestInteraction)
+                    .testTag("request_shizuku_permission_button")
+            ) {
+                Text(
+                    text = if (shizukuStatus.isPermissionGranted) {
+                        "Shizuku Permission Granted"
+                    } else {
+                        "Request Shizuku Permission"
+                    },
+                    fontWeight = FontWeight.Bold
+                )
+            }
+
+            // Mode Selector: Auto / Root / Shizuku
+            Text(
+                text = "Execution Mode",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                PrivilegeModeOptionRow(
+                    title = "Auto (আগে Root, না পেলে Shizuku)",
+                    subtitle = "রুট থাকলে Root মোড, নইলে Shizuku ব্যবহার করবে",
+                    selected = privilegeModePreference == PrivilegeModePreference.AUTO,
+                    onClick = { onPrivilegeModeChange(PrivilegeModePreference.AUTO) },
+                    testTag = "mode_option_auto"
+                )
+                PrivilegeModeOptionRow(
+                    title = "Root Mode",
+                    subtitle = "শুধুমাত্র Superuser (su) অ্যাক্সেস ব্যবহার করবে",
+                    selected = privilegeModePreference == PrivilegeModePreference.ROOT,
+                    onClick = { onPrivilegeModeChange(PrivilegeModePreference.ROOT) },
+                    testTag = "mode_option_root"
+                )
+                PrivilegeModeOptionRow(
+                    title = "Shizuku Mode (Non-Root)",
+                    subtitle = "রুট ছাড়া Shizuku সার্ভিস ব্যবহার করবে",
+                    selected = privilegeModePreference == PrivilegeModePreference.SHIZUKU,
+                    onClick = { onPrivilegeModeChange(PrivilegeModePreference.SHIZUKU) },
+                    testTag = "mode_option_shizuku"
+                )
+            }
+
+            // Non-Root Shizuku Wireless Debugging / ADB Guide
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MutedCard,
+                border = BorderStroke(1.dp, MutedBorder),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(12.dp)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable(onClick = onToggleGuide),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "Shizuku চালু করার সহজ গাইড (Non-Root)",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = CyanVoice,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = if (showGuide) "লুকান" else "দেখুন",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = VioletPlaying
+                        )
+                    }
+
+                    AnimatedVisibility(visible = showGuide) {
+                        Column(
+                            modifier = Modifier.padding(top = 6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = "১. Wireless Debugging (Android 11+, PC ছাড়া):",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "• Shizuku অ্যাপ ইনস্টল করে খুলুন।\n" +
+                                    "• ফোনের Developer Options থেকে Wireless Debugging চালু করুন।\n" +
+                                    "• Shizuku-তে 'Start via Wireless debugging' এ গিয়ে Pair করে Start চাপুন।\n" +
+                                    "• এরপর এখানে এসে 'Request Shizuku Permission' দিন।",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MutedText
+                            )
+                            Text(
+                                text = "২. ADB (PC থেকে):",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "adb shell sh /sdcard/Android/data/moe.shizuku.privileged.api/start.sh",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = CyanVoice
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PrivilegeModeOptionRow(
+    title: String,
+    subtitle: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    testTag: String
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = if (selected) CyanVoice.copy(alpha = 0.12f) else MutedCard,
+        border = BorderStroke(1.dp, if (selected) CyanVoice else MutedBorder),
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 52.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+            .testTag(testTag)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Icon(
+                imageVector = if (selected) Icons.Filled.CheckCircle else Icons.Filled.RadioButtonUnchecked,
+                contentDescription = title,
+                tint = if (selected) CyanVoice else MutedText,
+                modifier = Modifier.size(20.dp)
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = if (selected) CyanVoice else MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MutedText
+                )
+            }
+        }
     }
 }

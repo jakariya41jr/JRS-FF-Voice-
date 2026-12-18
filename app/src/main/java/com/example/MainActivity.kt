@@ -57,9 +57,10 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (savedInstanceState == null) {
-            // Mandatory fresh login on every app start/onCreate
+            // Mandatory fresh login on every app start/onCreate + immediate background Root (su) check
             stopService(Intent(this, FloatingOverlayService::class.java))
             viewModel.requireFreshLoginOnStart()
+            viewModel.checkPrivilegesOnStartup()
         }
         enableEdgeToEdge()
         setContent {
@@ -90,6 +91,9 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
 
     val rootState by viewModel.rootState.collectAsStateWithLifecycle()
     val audioCapabilities by viewModel.audioCapabilities.collectAsStateWithLifecycle()
+    val activeBackend by viewModel.activeBackend.collectAsStateWithLifecycle()
+    val privilegeModePreference by viewModel.privilegeModePreference.collectAsStateWithLifecycle()
+    val shizukuStatus by viewModel.shizukuStatus.collectAsStateWithLifecycle()
     val injectionStatus by viewModel.injectionStatus.collectAsStateWithLifecycle()
     val isOverlayRunning by viewModel.isOverlayRunning.collectAsStateWithLifecycle()
     val myVoiceEnabled by viewModel.myVoiceEnabled.collectAsStateWithLifecycle()
@@ -110,6 +114,7 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
 
     val hasAuthorizedSession = isAuthenticated && runtimeConfig?.validated == true && runtimeConfig?.banned == false
     var showSettings by remember { mutableStateOf(false) }
+    var focusShizukuSection by remember { mutableStateOf(false) }
     var thumbnailTargetCard by remember { mutableStateOf<SoundCardEntity?>(null) }
 
     var hasOverlayPermission by remember {
@@ -123,6 +128,7 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
             if (event == Lifecycle.Event.ON_RESUME) {
                 hasOverlayPermission =
                     Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)
+                viewModel.refreshShizukuStatus()
                 if (hasAuthorizedSession) {
                     viewModel.verifyActiveKeySession(silent = true)
                 }
@@ -216,7 +222,7 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
     }
 
     fun toggleFloatingPanel() {
-        if (!hasAuthorizedSession || rootState != RootAccessState.GRANTED) return
+        if (!hasAuthorizedSession) return
         val serviceIntent = Intent(context, FloatingOverlayService::class.java)
         if (isOverlayRunning) {
             context.stopService(serviceIntent)
@@ -281,6 +287,10 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
                     routeKey == "settings" -> {
                         SettingsScreen(
                             rootState = rootState,
+                            activeBackend = activeBackend,
+                            privilegeModePreference = privilegeModePreference,
+                            shizukuStatus = shizukuStatus,
+                            focusShizukuSection = focusShizukuSection,
                             audioCapabilities = audioCapabilities,
                             injectionStatus = injectionStatus,
                             hasOverlayPermission = hasOverlayPermission,
@@ -290,8 +300,14 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
                             totalCardCount = allCards.size,
                             isPackBusy = isPackBusy,
                             pendingVoicePack = pendingVoicePack,
-                            onBack = { showSettings = false },
+                            onBack = {
+                                focusShizukuSection = false
+                                showSettings = false
+                            },
                             onCheckRoot = viewModel::checkRootOnLaunch,
+                            onPrivilegeModeChange = viewModel::setPrivilegeMode,
+                            onRequestShizukuPermission = viewModel::requestShizukuPermission,
+                            onRefreshShizukuStatus = viewModel::refreshShizukuStatus,
                             onReProbeAudioRoute = viewModel::reProbeAudioRoute,
                             onToggleInjection = viewModel::toggleInjection,
                             onLogout = viewModel::logout,
@@ -312,6 +328,8 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
                     else -> {
                         DashboardScreen(
                             rootState = rootState,
+                            activeBackend = activeBackend,
+                            shizukuStatus = shizukuStatus,
                             injectionStatus = injectionStatus,
                             hasOverlayPermission = hasOverlayPermission,
                             isOverlayRunning = isOverlayRunning,
@@ -327,7 +345,14 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
                             pinnedOnly = pinnedOnly,
                             cards = cards,
                             onRetryRoot = viewModel::checkRootOnLaunch,
-                            onOpenSettings = { showSettings = true },
+                            onOpenSettings = {
+                                focusShizukuSection = false
+                                showSettings = true
+                            },
+                            onOpenShizukuSettings = {
+                                focusShizukuSection = true
+                                showSettings = true
+                            },
                             onRequestOverlayPermission = ::requestOverlayPermission,
                             onToggleOverlay = ::toggleFloatingPanel,
                             onToggleInjection = viewModel::toggleInjection,

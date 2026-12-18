@@ -12,8 +12,13 @@ import com.example.auth.RemoteRuntimeConfig
 import com.example.backup.PackInspectResult
 import com.example.backup.ParsedVoicePack
 import com.example.data.db.SoundCardEntity
+import com.example.system.ActivePrivilegeBackend
+import com.example.system.PrivilegeModePreference
 import com.example.system.RootAccessState
 import com.example.system.RootAudioCapabilities
+import com.example.system.ShizukuPermissionTriggerResult
+import com.example.system.ShizukuServiceStatus
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -39,11 +44,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val repository = container.repository
     private val soundEngine = container.soundEngine
     private val rootChecker = container.rootChecker
+    private val privilegeManager = container.privilegeManager
+    private val startupCheckStarted = AtomicBoolean(false)
 
     val isAuthenticated: StateFlow<Boolean> = sessionManager.isAuthorizedFlow
     val runtimeConfig: StateFlow<RemoteRuntimeConfig?> = sessionManager.runtimeConfig
     val rootState: StateFlow<RootAccessState> = rootChecker.rootState
     val audioCapabilities: StateFlow<RootAudioCapabilities> = rootChecker.audioCapabilities
+    val activeBackend: StateFlow<ActivePrivilegeBackend> = privilegeManager.activeBackend
+    val privilegeModePreference: StateFlow<PrivilegeModePreference> = privilegeManager.modePreference
+    val shizukuStatus: StateFlow<ShizukuServiceStatus> = privilegeManager.shizukuStatus
     val injectionStatus = soundEngine.injectionStatus
     val myVoiceEnabled = soundEngine.myVoiceEnabled
     val playingCardId = soundEngine.playingCardId
@@ -120,6 +130,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         syncDynamicLinks()
+        checkPrivilegesOnStartup()
         viewModelScope.launch {
             sessionManager.sessionNotice.collect { notice ->
                 if (!notice.isNullOrBlank()) {
@@ -206,7 +217,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         _savedAccessKey.value = trimmed
                         _authErrorMessage.value = null
                         repository.ensureStarterClipsSeeded()
-                        checkRootOnLaunch()
+                        if (activeBackend.value == ActivePrivilegeBackend.ROOT) {
+                            soundEngine.enforceDefaultMicBlock()
+                        }
                     }
                     is KeyVerifyResult.Rejected -> {
                         soundEngine.shutdown()
@@ -267,23 +280,58 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         requireFreshLoginOnStart()
     }
 
-    fun checkRootOnLaunch() {
-        if (!authGuard.hasValidAccess()) return
+    fun checkPrivilegesOnStartup() {
+        if (!startupCheckStarted.compareAndSet(false, true)) return
         viewModelScope.launch {
-            val state = rootChecker.checkRootAccess()
-            if (state == RootAccessState.GRANTED && authGuard.hasValidAccess()) {
+            val resolved = privilegeManager.checkPrivilegesOnStartup()
+            if (resolved == ActivePrivilegeBackend.ROOT && authGuard.hasValidAccess()) {
                 soundEngine.enforceDefaultMicBlock()
-            } else {
-                soundEngine.shutdown()
             }
+        }
+    }
+
+    fun checkRootOnLaunch() {
+        viewModelScope.launch {
+            val resolved = privilegeManager.retryRootAccess()
+            if (resolved == ActivePrivilegeBackend.ROOT && authGuard.hasValidAccess()) {
+                soundEngine.enforceDefaultMicBlock()
+            } else if (resolved == ActivePrivilegeBackend.NONE) {
+                soundEngine.stopInjectionSafelyForPrivilegeLoss()
+            }
+        }
+    }
+
+    fun setPrivilegeMode(mode: PrivilegeModePreference) {
+        privilegeManager.setModePreference(mode)
+    }
+
+    fun refreshShizukuStatus() {
+        privilegeManager.refreshShizukuStatusPassively()
+    }
+
+    fun requestShizukuPermission() {
+        when (val result = privilegeManager.requestShizukuPermission()) {
+            ShizukuPermissionTriggerResult.AlreadyGranted ->
+                _uiMessages.tryEmit("Shizuku পারমিশন ইতিমধ্যে অনুমোদিত আছে।")
+            ShizukuPermissionTriggerResult.PromptShown -> Unit
+            ShizukuPermissionTriggerResult.ServiceNotRunning ->
+                _uiMessages.tryEmit("Shizuku সার্ভিস চালু নেই। অনুগ্রহ করে প্রথমে Shizuku অ্যাপ থেকে সার্ভিস চালু করুন।")
+            is ShizukuPermissionTriggerResult.Failed ->
+                _uiMessages.tryEmit(result.reason)
         }
     }
 
     fun reProbeAudioRoute() {
         if (!requireProtectedAccess()) return
         viewModelScope.launch {
-            val caps = rootChecker.probeAudioRoutingCapabilities()
-            _uiMessages.tryEmit("Audio Route: ${caps.summaryLabel}")
+            if (activeBackend.value == ActivePrivilegeBackend.SHIZUKU) {
+                val (code, uidOut) = privilegeManager.executeCommand("id -u")
+                val label = if (code == 0) "Shizuku Shell Active (uid=${uidOut.trim()})" else "Shizuku Unavailable"
+                _uiMessages.tryEmit(label)
+            } else {
+                val caps = rootChecker.probeAudioRoutingCapabilities()
+                _uiMessages.tryEmit("Audio Route: ${caps.summaryLabel}")
+            }
         }
     }
 
@@ -326,7 +374,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setInjectionEnabled(enabled: Boolean) {
         if (!requireProtectedAccess()) return
         if (enabled && !rootChecker.isRootGranted) {
-            _uiMessages.tryEmit("Root access via su is required for Voice Chat Injection.")
+            val msg = if (activeBackend.value == ActivePrivilegeBackend.SHIZUKU) {
+                "Shizuku মোড চালু আছে। কার্নেল ভয়েস-ইনজেকশনের জন্য Root (su) প্রয়োজন, তবে সাউন্ডবোর্ড স্বাভাবিকভাবে চলবে।"
+            } else {
+                "ইনজেকশনের জন্য Root প্রয়োজন। নন-রুট সেটআপের জন্য Settings -> Shizuku দেখুন।"
+            }
+            _uiMessages.tryEmit(msg)
             return
         }
         soundEngine.setInjectionEnabled(enabled)
@@ -335,7 +388,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun toggleInjection() {
         if (!requireProtectedAccess()) return
         if (!rootChecker.isRootGranted) {
-            _uiMessages.tryEmit("Root access via su is required for Voice Chat Injection.")
+            val msg = if (activeBackend.value == ActivePrivilegeBackend.SHIZUKU) {
+                "Shizuku মোড চালু আছে। কার্নেল ভয়েস-ইনজেকশনের জন্য Root (su) প্রয়োজন, তবে সাউন্ডবোর্ড স্বাভাবিকভাবে চলবে।"
+            } else {
+                "ইনজেকশনের জন্য Root প্রয়োজন। নন-রুট সেটআপের জন্য Settings -> Shizuku দেখুন।"
+            }
+            _uiMessages.tryEmit(msg)
             return
         }
         soundEngine.toggleInjection()
@@ -344,7 +402,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setMyVoiceEnabled(enabled: Boolean) {
         if (!requireProtectedAccess()) return
         if (!rootChecker.isRootGranted) {
-            _uiMessages.tryEmit("Root access via su is required to route live voice.")
+            _uiMessages.tryEmit("লাইভ মাইক রাউটিং-এর জন্য Root (su) অ্যাক্সেস প্রয়োজন।")
             return
         }
         soundEngine.setMyVoiceEnabled(enabled)
@@ -352,10 +410,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun playOrStopCard(card: SoundCardEntity) {
         if (!requireProtectedAccess()) return
-        if (!rootChecker.isRootGranted) {
-            _uiMessages.tryEmit("Root access via su is required to inject soundboard audio.")
-            return
-        }
         val ok = soundEngine.playOrStopCard(card)
         if (!ok) {
             _uiMessages.tryEmit("Unable to play audio file.")

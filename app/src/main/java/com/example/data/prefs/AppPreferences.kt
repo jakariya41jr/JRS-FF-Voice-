@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import com.example.auth.DynamicLinkParser
 import com.example.auth.DynamicLinks
 import com.example.network.BackendConfig
+import com.example.system.PrivilegeModePreference
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -38,6 +39,17 @@ class AppPreferences(context: Context) {
 
     private val _rootHalGuard = MutableStateFlow(prefs.getBoolean(KEY_ROOT_HAL_GUARD, true))
     val rootHalGuard: StateFlow<Boolean> = _rootHalGuard.asStateFlow()
+
+    private val _privilegeMode = MutableStateFlow(
+        PrivilegeModePreference.fromKey(prefs.getString(KEY_PRIVILEGE_MODE, null))
+    )
+    val privilegeMode: StateFlow<PrivilegeModePreference> = _privilegeMode.asStateFlow()
+
+    var hasSavedRootMode: Boolean
+        get() = prefs.getBoolean(KEY_HAS_SAVED_ROOT_MODE, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_HAS_SAVED_ROOT_MODE, value).apply()
+        }
 
     var hasSeededStarter: Boolean
         get() = prefs.getBoolean(KEY_SEEDED_STARTER, false)
@@ -88,10 +100,17 @@ class AppPreferences(context: Context) {
         _rootHalGuard.value = enabled
     }
 
+    fun setPrivilegeMode(mode: PrivilegeModePreference) {
+        prefs.edit().putString(KEY_PRIVILEGE_MODE, mode.storageKey).apply()
+        _privilegeMode.value = mode
+    }
+
     companion object {
         private const val KEY_VOLUME = "soundboard_volume"
         private const val KEY_NORMALIZE_VOLUME = "normalize_volume_enabled"
         private const val KEY_ROOT_HAL_GUARD = "root_hal_guard_enabled"
+        private const val KEY_PRIVILEGE_MODE = "privilege_execution_mode"
+        private const val KEY_HAS_SAVED_ROOT_MODE = "has_saved_root_mode"
         private const val KEY_SEEDED_STARTER = "seeded_starter_clips_v3"
 
         private const val KEY_CACHED_YOUTUBE_URL = "cached_dynamic_youtube_url"

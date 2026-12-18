@@ -170,6 +170,17 @@ class RootChecker(
         state
     }
 
+    fun markCheckingSkippedForNonRoot() {
+        if (!isRootGranted) {
+            _rootState.value = RootAccessState.DENIED
+            _audioCapabilities.value = RootAudioCapabilities(
+                routeMode = VoiceChatRouteMode.BLOCKED_NO_ROOT,
+                summaryLabel = "Non-Root Mode",
+                diagnosticDetail = "Using Non-Root / Shizuku configuration."
+            )
+        }
+    }
+
     private fun resolveSuBinary(): String? {
         for (candidate in RootAudioParser.SU_CANDIDATE_PATHS) {
             if (candidate != "su" && !File(candidate).exists()) {
