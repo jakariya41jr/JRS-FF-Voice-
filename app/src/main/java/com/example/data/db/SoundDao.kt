@@ -29,6 +29,21 @@ interface SoundDao {
     @Query("UPDATE sound_cards SET thumbnailPath = :thumbnailPath WHERE id = :id")
     suspend fun updateThumbnail(id: Long, thumbnailPath: String?)
 
+    @Query(
+        "UPDATE sound_cards SET title = :title, filePath = :filePath, format = :format, " +
+            "durationMs = :durationMs, thumbnailPath = :thumbnailPath, normalizedGainDb = :gainDb " +
+            "WHERE id = :id"
+    )
+    suspend fun updateCardMediaPreservingPin(
+        id: Long,
+        title: String,
+        filePath: String,
+        format: String,
+        durationMs: Long,
+        thumbnailPath: String?,
+        gainDb: Float
+    )
+
     @Query("DELETE FROM sound_cards WHERE id = :id")
     suspend fun deleteCardById(id: Long)
 }

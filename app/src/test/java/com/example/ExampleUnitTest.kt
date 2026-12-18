@@ -581,4 +581,107 @@ class ExampleUnitTest {
         val folderAndQuery = com.example.data.repository.LibraryFilterHelper.filterCards(cards, "ogg", true, 20L, mapping)
         assertEquals(listOf(3L), folderAndQuery.map { it.id })
     }
+
+    @Test
+    fun `folder tab order helper reorders serializes and appends new folders cleanly`() {
+        val fFunny = com.example.data.db.SoundFolderEntity(id = 1L, name = "Funny", colorIndex = 1)
+        val fRush = com.example.data.db.SoundFolderEntity(id = 2L, name = "Rush", colorIndex = 2)
+        val initial = com.example.data.repository.FolderTabOrderHelper.resolveOrderedKeys(
+            storedOrder = emptyList(),
+            folders = listOf(fFunny, fRush)
+        )
+        assertEquals(
+            listOf(
+                com.example.data.repository.FolderTabOrderHelper.KEY_ALL_SOUNDS,
+                com.example.data.repository.FolderTabOrderHelper.KEY_PINNED,
+                "folder:1",
+                "folder:2"
+            ),
+            initial
+        )
+
+        // Move Funny to #1, Pinned to #2, Rush to #3, All Sounds to the end
+        val desired = listOf(
+            "folder:1",
+            com.example.data.repository.FolderTabOrderHelper.KEY_PINNED,
+            "folder:2",
+            com.example.data.repository.FolderTabOrderHelper.KEY_ALL_SOUNDS
+        )
+        val serialized = com.example.data.repository.FolderTabOrderHelper.serialize(desired)
+        val restored = com.example.data.repository.FolderTabOrderHelper.deserialize(serialized)
+        assertEquals(desired, restored)
+
+        // Deleting folder:2 drops stale key; adding folder:3 appends it without disturbing saved order
+        val fSquad = com.example.data.db.SoundFolderEntity(id = 3L, name = "Squad", colorIndex = 3)
+        val reconciled = com.example.data.repository.FolderTabOrderHelper.resolveOrderedKeys(
+            storedOrder = restored,
+            folders = listOf(fFunny, fSquad)
+        )
+        assertEquals(
+            listOf(
+                "folder:1",
+                com.example.data.repository.FolderTabOrderHelper.KEY_PINNED,
+                com.example.data.repository.FolderTabOrderHelper.KEY_ALL_SOUNDS,
+                "folder:3"
+            ),
+            reconciled
+        )
+    }
+
+    @Test
+    fun `voice pack manifest helper deduplicates by sha256 or fallback and resolves folders`() {
+        val tempAudio = File.createTempFile("jrs_hash_test", ".wav")
+        try {
+            WavSynth.writeChimePad(tempAudio)
+            val sha1 = com.example.backup.VoicePackManifestHelper.computeSha256(tempAudio)
+            val sha2 = com.example.backup.VoicePackManifestHelper.computeSha256(tempAudio)
+            assertEquals(64, sha1?.length)
+            assertEquals(sha1, sha2)
+
+            val matchBySha = com.example.backup.VoicePackManifestHelper.findMatchingCardId(
+                audioSha256 = sha1,
+                title = "Different Renamed Title",
+                durationMs = 0L,
+                byteSize = 0L,
+                existingBySha = mapOf(sha1!!.lowercase() to 42L),
+                existingByFallback = emptyMap()
+            )
+            assertEquals(42L, matchBySha)
+
+            val fb = com.example.backup.VoicePackManifestHelper.fallbackFingerprint("Rush Signal", 1250L, 4096L)
+            val matchByMeta = com.example.backup.VoicePackManifestHelper.findMatchingCardId(
+                audioSha256 = null,
+                title = "  rush   signal  ",
+                durationMs = 1280L,
+                byteSize = 4096L,
+                existingBySha = emptyMap(),
+                existingByFallback = mapOf(fb to 7L)
+            )
+            assertEquals(7L, matchByMeta)
+
+            val packFolders = listOf(
+                com.example.backup.PackFolderSpec(key = "f_funny_1", name = "Funny", colorIndex = 1, sortOrder = 0)
+            )
+            val resolved = com.example.backup.VoicePackManifestHelper.resolveItemFolders(
+                itemFolderKeys = listOf("f_funny_1"),
+                itemFolderNames = listOf("Funny", "Squad"),
+                packFolders = packFolders
+            )
+            assertEquals(listOf("Funny", "Squad"), resolved.map { it.name })
+            assertEquals(1, resolved.first().colorIndex)
+
+            val msg = com.example.backup.PackImportSummary(
+                addedCount = 2,
+                replacedCount = 0,
+                skippedDuplicateCount = 3,
+                foldersCreatedCount = 1,
+                folderLinksRestoredCount = 4
+            ).toUserMessage()
+            assertTrue(msg.contains("New added: 2"))
+            assertTrue(msg.contains("Duplicates skipped: 3"))
+            assertTrue(msg.contains("Folder links restored: 4"))
+        } finally {
+            tempAudio.delete()
+        }
+    }
 }

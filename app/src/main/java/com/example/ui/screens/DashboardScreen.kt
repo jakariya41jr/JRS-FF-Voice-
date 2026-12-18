@@ -15,7 +15,7 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -82,26 +82,41 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInParent
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import com.example.R
 import com.example.audio.AudioRouteState
 import com.example.audio.InjectionMode
 import com.example.audio.InjectionStatus
 import com.example.data.db.SoundCardEntity
 import com.example.data.db.SoundFolderEntity
+import com.example.data.repository.FolderTabOrderHelper
+import kotlinx.coroutines.launch
 import com.example.system.ActivePrivilegeBackend
 import com.example.system.RootAccessState
 import com.example.system.ShizukuServiceStatus
@@ -144,6 +159,7 @@ fun DashboardScreen(
     selectedFolderId: Long?,
     cardToFolderIds: Map<Long, Set<Long>>,
     folderToCardCount: Map<Long, Int>,
+    filterTabOrder: List<String>,
     cards: List<SoundCardEntity>,
     onRetryRoot: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -164,6 +180,7 @@ fun DashboardScreen(
     onRenameFolder: (folderId: Long, newName: String) -> Unit,
     onDeleteFolder: (folderId: Long) -> Unit,
     onSetCardInFolder: (cardId: Long, folderId: Long, included: Boolean) -> Unit,
+    onFilterTabOrderChange: (List<String>) -> Unit,
     onPlayStopCard: (SoundCardEntity) -> Unit,
     onTogglePinCard: (SoundCardEntity) -> Unit,
     onPickCardThumbnail: (SoundCardEntity) -> Unit,
@@ -258,6 +275,7 @@ fun DashboardScreen(
                         folders = folders,
                         selectedFolderId = selectedFolderId,
                         folderToCardCount = folderToCardCount,
+                        filterTabOrder = filterTabOrder,
                         totalVisibleCount = cards.size,
                         onVolumeChange = onVolumeChange,
                         onAddAudioClick = { showAddAudioDialog = true },
@@ -270,7 +288,8 @@ fun DashboardScreen(
                             showCreateFolderDialog = true
                         },
                         onRenameFolderClick = { folder -> renamingFolder = folder },
-                        onDeleteFolderClick = { folder -> deletingFolder = folder }
+                        onDeleteFolderClick = { folder -> deletingFolder = folder },
+                        onFilterTabOrderChange = onFilterTabOrderChange
                     )
                 }
             }
@@ -1081,6 +1100,7 @@ private fun SoundLibraryHeader(
     folders: List<SoundFolderEntity>,
     selectedFolderId: Long?,
     folderToCardCount: Map<Long, Int>,
+    filterTabOrder: List<String>,
     totalVisibleCount: Int,
     onVolumeChange: (Float) -> Unit,
     onAddAudioClick: () -> Unit,
@@ -1090,7 +1110,8 @@ private fun SoundLibraryHeader(
     onSelectFolder: (Long?) -> Unit,
     onCreateFolderClick: () -> Unit,
     onRenameFolderClick: (SoundFolderEntity) -> Unit,
-    onDeleteFolderClick: (SoundFolderEntity) -> Unit
+    onDeleteFolderClick: (SoundFolderEntity) -> Unit,
+    onFilterTabOrderChange: (List<String>) -> Unit
 ) {
     val addAudioInteraction = remember { MutableInteractionSource() }
     val allTabInteraction = remember { MutableInteractionSource() }
@@ -1098,6 +1119,28 @@ private fun SoundLibraryHeader(
     val addFolderInteraction = remember { MutableInteractionSource() }
     val activeFolder = remember(folders, selectedFolderId) {
         folders.firstOrNull { it.id == selectedFolderId }
+    }
+    val foldersById = remember(folders) { folders.associateBy { it.id } }
+    val resolvedOrder = remember(filterTabOrder, folders) {
+        FolderTabOrderHelper.resolveOrderedKeys(filterTabOrder, folders)
+    }
+    var localOrder by remember { mutableStateOf(resolvedOrder) }
+    var draggedKey by remember { mutableStateOf<String?>(null) }
+    var dragOffsetX by remember { mutableFloatStateOf(0f) }
+    val itemWidthsPx = remember { mutableStateMapOf<String, Float>() }
+    val itemLeftPx = remember { mutableStateMapOf<String, Float>() }
+    val rowScrollState = rememberScrollState()
+    val coroutineScope = rememberCoroutineScope()
+    val haptic = LocalHapticFeedback.current
+    val spacingPx = with(LocalDensity.current) { 8.dp.toPx() }
+    val latestOrder by rememberUpdatedState(localOrder)
+    val latestOnOrderChange by rememberUpdatedState(onFilterTabOrderChange)
+    val latestResolvedOrder by rememberUpdatedState(resolvedOrder)
+
+    LaunchedEffect(resolvedOrder, draggedKey) {
+        if (draggedKey == null) {
+            localOrder = resolvedOrder
+        }
     }
 
     Surface(
@@ -1241,110 +1284,250 @@ private fun SoundLibraryHeader(
                     .testTag("sound_search_input")
             )
 
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                FilterChip(
-                    selected = !pinnedOnly && selectedFolderId == null,
-                    onClick = onResetFilters,
-                    interactionSource = allTabInteraction,
-                    label = { Text("All Sounds") },
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = CyanVoice,
-                        selectedLabelColor = Color(0xFF061318)
-                    ),
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(
                     modifier = Modifier
-                        .heightIn(min = 48.dp)
-                        .pressScale(allTabInteraction, pressedScale = 0.96f)
-                        .testTag("filter_all_sounds")
-                )
-                FilterChip(
-                    selected = pinnedOnly,
-                    onClick = { onPinnedFilterChange(!pinnedOnly) },
-                    interactionSource = pinnedTabInteraction,
-                    label = { Text("Pinned to Overlay") },
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = AmberHighlight,
-                        selectedLabelColor = Color(0xFF11151B)
-                    ),
-                    modifier = Modifier
-                        .heightIn(min = 48.dp)
-                        .pressScale(pinnedTabInteraction, pressedScale = 0.96f)
-                        .testTag("filter_pinned_overlay")
-                )
+                        .fillMaxWidth()
+                        .horizontalScroll(rowScrollState, enabled = draggedKey == null),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    localOrder.forEach { tabKey ->
+                        val isDragging = draggedKey == tabKey
+                        Box(
+                            modifier = Modifier
+                                .zIndex(if (isDragging) 10f else 0f)
+                                .onGloballyPositioned { coords ->
+                                    itemWidthsPx[tabKey] = coords.size.width.toFloat()
+                                    itemLeftPx[tabKey] = coords.positionInParent().x
+                                }
+                                .graphicsLayer {
+                                    translationX = if (isDragging) dragOffsetX else 0f
+                                    scaleX = if (isDragging) 1.06f else 1f
+                                    scaleY = if (isDragging) 1.06f else 1f
+                                    alpha = if (isDragging) 0.94f else 1f
+                                    shadowElevation = if (isDragging) 12f else 0f
+                                }
+                                .pointerInput(tabKey) {
+                                    detectDragGesturesAfterLongPress(
+                                        onDragStart = {
+                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            draggedKey = tabKey
+                                            dragOffsetX = 0f
+                                        },
+                                        onDrag = { change, dragAmount ->
+                                            change.consume()
+                                            dragOffsetX += dragAmount.x
+                                            val curOrder = latestOrder
+                                            val curIdx = curOrder.indexOf(tabKey)
+                                            if (curIdx >= 0) {
+                                                val myLeft = itemLeftPx[tabKey] ?: 0f
+                                                val myWidth = itemWidthsPx[tabKey] ?: 0f
+                                                val myCenter = myLeft + dragOffsetX + (myWidth / 2f)
 
-                folders.forEach { folder ->
-                    val isSelected = selectedFolderId == folder.id
-                    val accent = folderAccentColor(folder.colorIndex)
-                    val count = folderToCardCount[folder.id] ?: 0
-                    Surface(
+                                                // Edge auto-scroll when dragging near ends of the horizontal bar
+                                                val viewLeft = rowScrollState.value.toFloat()
+                                                val viewRight = viewLeft + size.width * 3f
+                                                if (myLeft + dragOffsetX < viewLeft + 24f && rowScrollState.value > 0) {
+                                                    coroutineScope.launch {
+                                                        rowScrollState.scrollTo((rowScrollState.value - 24).coerceAtLeast(0))
+                                                    }
+                                                } else if (myCenter > viewRight && rowScrollState.value < rowScrollState.maxValue) {
+                                                    coroutineScope.launch {
+                                                        rowScrollState.scrollTo(
+                                                            (rowScrollState.value + 24).coerceAtMost(rowScrollState.maxValue)
+                                                        )
+                                                    }
+                                                }
+
+                                                if (curIdx < curOrder.lastIndex) {
+                                                    val nextKey = curOrder[curIdx + 1]
+                                                    val nextLeft = itemLeftPx[nextKey] ?: (myLeft + myWidth + spacingPx)
+                                                    val nextWidth = itemWidthsPx[nextKey] ?: myWidth
+                                                    val nextCenter = nextLeft + (nextWidth / 2f)
+                                                    if (myCenter > nextCenter) {
+                                                        localOrder = FolderTabOrderHelper.moveItem(curOrder, curIdx, curIdx + 1)
+                                                        dragOffsetX -= (nextWidth + spacingPx)
+                                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                    }
+                                                }
+
+                                                val updatedOrder = latestOrder
+                                                val updatedIdx = updatedOrder.indexOf(tabKey)
+                                                if (updatedIdx > 0) {
+                                                    val prevKey = updatedOrder[updatedIdx - 1]
+                                                    val prevLeft = itemLeftPx[prevKey] ?: (myLeft - myWidth - spacingPx)
+                                                    val prevWidth = itemWidthsPx[prevKey] ?: myWidth
+                                                    val prevCenter = prevLeft + (prevWidth / 2f)
+                                                    if (myCenter < prevCenter) {
+                                                        localOrder = FolderTabOrderHelper.moveItem(updatedOrder, updatedIdx, updatedIdx - 1)
+                                                        dragOffsetX += (prevWidth + spacingPx)
+                                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        onDragEnd = {
+                                            val finalOrder = latestOrder
+                                            draggedKey = null
+                                            dragOffsetX = 0f
+                                            latestOnOrderChange(finalOrder)
+                                        },
+                                        onDragCancel = {
+                                            draggedKey = null
+                                            dragOffsetX = 0f
+                                            localOrder = latestResolvedOrder
+                                        }
+                                    )
+                                }
+                        ) {
+                            when (tabKey) {
+                                FolderTabOrderHelper.KEY_ALL_SOUNDS -> {
+                                    FilterChip(
+                                        selected = !pinnedOnly && selectedFolderId == null,
+                                        onClick = { if (draggedKey == null) onResetFilters() },
+                                        interactionSource = allTabInteraction,
+                                        label = { Text("All Sounds") },
+                                        border = if (isDragging) {
+                                            FilterChipDefaults.filterChipBorder(
+                                                enabled = true,
+                                                selected = !pinnedOnly && selectedFolderId == null,
+                                                borderColor = CyanVoice,
+                                                borderWidth = 1.5.dp
+                                            )
+                                        } else {
+                                            FilterChipDefaults.filterChipBorder(
+                                                enabled = true,
+                                                selected = !pinnedOnly && selectedFolderId == null
+                                            )
+                                        },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = CyanVoice,
+                                            selectedLabelColor = Color(0xFF061318)
+                                        ),
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .pressScale(allTabInteraction, pressedScale = 0.96f)
+                                            .testTag("filter_all_sounds")
+                                    )
+                                }
+                                FolderTabOrderHelper.KEY_PINNED -> {
+                                    FilterChip(
+                                        selected = pinnedOnly,
+                                        onClick = { if (draggedKey == null) onPinnedFilterChange(!pinnedOnly) },
+                                        interactionSource = pinnedTabInteraction,
+                                        label = { Text("Pinned to Overlay") },
+                                        border = if (isDragging) {
+                                            FilterChipDefaults.filterChipBorder(
+                                                enabled = true,
+                                                selected = pinnedOnly,
+                                                borderColor = AmberHighlight,
+                                                borderWidth = 1.5.dp
+                                            )
+                                        } else {
+                                            FilterChipDefaults.filterChipBorder(
+                                                enabled = true,
+                                                selected = pinnedOnly
+                                            )
+                                        },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = AmberHighlight,
+                                            selectedLabelColor = Color(0xFF11151B)
+                                        ),
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .pressScale(pinnedTabInteraction, pressedScale = 0.96f)
+                                            .testTag("filter_pinned_overlay")
+                                    )
+                                }
+                                else -> {
+                                    val fId = FolderTabOrderHelper.parseFolderId(tabKey)
+                                    val folder = fId?.let { foldersById[it] }
+                                    if (folder != null) {
+                                        val isSelected = selectedFolderId == folder.id
+                                        val accent = folderAccentColor(folder.colorIndex)
+                                        val count = folderToCardCount[folder.id] ?: 0
+                                        Surface(
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = if (isSelected) accent else MutedCard,
+                                            border = BorderStroke(
+                                                width = if (isDragging) 1.5.dp else 1.dp,
+                                                color = if (isSelected || isDragging) accent else accent.copy(alpha = 0.45f)
+                                            ),
+                                            modifier = Modifier
+                                                .heightIn(min = 48.dp)
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .clickable {
+                                                    if (draggedKey == null) onSelectFolder(folder.id)
+                                                }
+                                                .testTag("filter_folder_${folder.id}")
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(8.dp)
+                                                        .clip(CircleShape)
+                                                        .background(if (isSelected) Color(0xFF0A1014) else accent)
+                                                )
+                                                Text(
+                                                    text = "${folder.name} ($count)",
+                                                    style = MaterialTheme.typography.labelLarge,
+                                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                                    color = if (isSelected) Color(0xFF0A1014) else MaterialTheme.colorScheme.onSurface,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    OutlinedButton(
+                        onClick = onCreateFolderClick,
+                        interactionSource = addFolderInteraction,
+                        border = BorderStroke(1.dp, CyanVoice.copy(alpha = 0.55f)),
                         shape = RoundedCornerShape(10.dp),
-                        color = if (isSelected) accent else MutedCard,
-                        border = BorderStroke(
-                            width = 1.dp,
-                            color = if (isSelected) accent else accent.copy(alpha = 0.45f)
-                        ),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                         modifier = Modifier
                             .heightIn(min = 48.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .combinedClickable(
-                                onClick = { onSelectFolder(folder.id) },
-                                onLongClick = { onRenameFolderClick(folder) }
-                            )
-                            .testTag("filter_folder_${folder.id}")
+                            .pressScale(addFolderInteraction, pressedScale = 0.96f)
+                            .testTag("add_folder_chip")
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(8.dp)
-                                    .clip(CircleShape)
-                                    .background(if (isSelected) Color(0xFF0A1014) else accent)
-                            )
-                            Text(
-                                text = "${folder.name} ($count)",
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                color = if (isSelected) Color(0xFF0A1014) else MaterialTheme.colorScheme.onSurface,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
+                        Icon(
+                            imageVector = Icons.Filled.CreateNewFolder,
+                            contentDescription = "New Folder",
+                            tint = CyanVoice,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = "+ Folder",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = CyanVoice,
+                            maxLines = 1
+                        )
                     }
                 }
 
-                OutlinedButton(
-                    onClick = onCreateFolderClick,
-                    interactionSource = addFolderInteraction,
-                    border = BorderStroke(1.dp, CyanVoice.copy(alpha = 0.55f)),
-                    shape = RoundedCornerShape(10.dp),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                    modifier = Modifier
-                        .heightIn(min = 48.dp)
-                        .pressScale(addFolderInteraction, pressedScale = 0.96f)
-                        .testTag("add_folder_chip")
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.CreateNewFolder,
-                        contentDescription = "New Folder",
-                        tint = CyanVoice,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(5.dp))
-                    Text(
-                        text = "+ Folder",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = CyanVoice,
-                        maxLines = 1
-                    )
-                }
+                Text(
+                    text = if (draggedKey != null) {
+                        "ডানে-বামে সরিয়ে ছেড়ে দিন..."
+                    } else {
+                        "ট্যাব সাজাতে যেকোনো চিপ চেপে ধরে ডানে-বামে সরান"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (draggedKey != null) CyanVoice else MutedText.copy(alpha = 0.72f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 2.dp)
+                )
             }
 
             AnimatedVisibility(

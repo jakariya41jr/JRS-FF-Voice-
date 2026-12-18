@@ -113,6 +113,7 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
     val folders by viewModel.folders.collectAsStateWithLifecycle()
     val cardToFolderIds by viewModel.cardToFolderIds.collectAsStateWithLifecycle()
     val folderToCardCount by viewModel.folderToCardCount.collectAsStateWithLifecycle()
+    val filterTabOrder by viewModel.filterTabOrder.collectAsStateWithLifecycle()
     val allCards by viewModel.allCards.collectAsStateWithLifecycle()
     val cards by viewModel.filteredCards.collectAsStateWithLifecycle()
 
@@ -351,6 +352,7 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
                             selectedFolderId = selectedFolderId,
                             cardToFolderIds = cardToFolderIds,
                             folderToCardCount = folderToCardCount,
+                            filterTabOrder = filterTabOrder,
                             cards = cards,
                             onRetryRoot = viewModel::checkRootOnLaunch,
                             onOpenSettings = {
@@ -383,6 +385,7 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
                             onRenameFolder = viewModel::renameFolder,
                             onDeleteFolder = viewModel::deleteFolder,
                             onSetCardInFolder = viewModel::setCardInFolder,
+                            onFilterTabOrderChange = viewModel::saveFilterTabOrder,
                             onPlayStopCard = viewModel::playOrStopCard,
                             onTogglePinCard = viewModel::togglePinned,
                             onPickCardThumbnail = { card ->

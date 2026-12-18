@@ -11,8 +11,14 @@ interface SoundFolderDao {
     @Query("SELECT * FROM sound_folders ORDER BY createdAt ASC, id ASC")
     fun observeAllFolders(): Flow<List<SoundFolderEntity>>
 
+    @Query("SELECT * FROM sound_folders ORDER BY createdAt ASC, id ASC")
+    suspend fun getAllFoldersOnce(): List<SoundFolderEntity>
+
     @Query("SELECT * FROM sound_card_folder_cross_ref")
     fun observeAllCrossRefs(): Flow<List<SoundCardFolderCrossRef>>
+
+    @Query("SELECT * FROM sound_card_folder_cross_ref")
+    suspend fun getAllCrossRefsOnce(): List<SoundCardFolderCrossRef>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertFolder(folder: SoundFolderEntity): Long

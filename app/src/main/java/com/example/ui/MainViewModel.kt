@@ -9,6 +9,7 @@ import com.example.auth.DynamicLinks
 import com.example.auth.KeyVerifyMessages
 import com.example.auth.KeyVerifyResult
 import com.example.auth.RemoteRuntimeConfig
+import com.example.backup.DuplicateImportMode
 import com.example.backup.PackInspectResult
 import com.example.backup.ParsedVoicePack
 import com.example.data.db.SoundCardEntity
@@ -75,6 +76,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _selectedFolderId = MutableStateFlow<Long?>(null)
     val selectedFolderId: StateFlow<Long?> = _selectedFolderId.asStateFlow()
+
+    val filterTabOrder: StateFlow<List<String>> = prefs.filterTabOrder
 
     private val _isImporting = MutableStateFlow(false)
     val isImporting: StateFlow<Boolean> = _isImporting.asStateFlow()
@@ -441,6 +444,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun saveFilterTabOrder(order: List<String>) {
+        if (!requireProtectedAccess()) return
+        prefs.saveFilterTabOrder(order)
+    }
+
     fun updateVolume(vol: Float) {
         if (!requireProtectedAccess()) return
         soundEngine.updateVolume(vol)
@@ -586,13 +594,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun exportVoicePack(targetUri: Uri) {
-        if (!requireProtectedAccess()) return
+        if (!requireProtectedAccess() || _isPackBusy.value) return
         viewModelScope.launch {
             _isPackBusy.value = true
             try {
                 val exportedCount = repository.exportVoicePack(targetUri)
                 when {
-                    exportedCount > 0 -> _uiMessages.tryEmit("Exported $exportedCount voice(s) into pack.")
+                    exportedCount > 0 -> _uiMessages.tryEmit("Exported $exportedCount voice(s) with folder mapping.")
                     exportedCount == 0 -> _uiMessages.tryEmit("No soundboard clips available to export.")
                     else -> _uiMessages.tryEmit("Failed to export voice pack.")
                 }
@@ -603,7 +611,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun inspectVoicePack(sourceUri: Uri) {
-        if (!requireProtectedAccess()) return
+        if (!requireProtectedAccess() || _isPackBusy.value) return
         repository.cleanupPendingPack(_pendingVoicePack.value)
         _pendingVoicePack.value = null
         viewModelScope.launch {
@@ -628,18 +636,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun confirmMergeVoicePack() {
-        if (!requireProtectedAccess()) return
+    fun confirmMergeVoicePack(
+        duplicateMode: DuplicateImportMode = DuplicateImportMode.SKIP_DUPLICATES
+    ) {
+        if (!requireProtectedAccess() || _isPackBusy.value) return
         val pack = _pendingVoicePack.value ?: return
         _pendingVoicePack.value = null
         viewModelScope.launch {
             _isPackBusy.value = true
             try {
-                val addedCount = repository.mergeVoicePack(pack)
-                _uiMessages.tryEmit(
-                    if (addedCount > 0) "Added $addedCount voice(s) to your library."
-                    else "Could not extract valid audio clips from the selected pack."
-                )
+                val summary = repository.mergeVoicePack(pack, duplicateMode)
+                _uiMessages.tryEmit(summary.toUserMessage())
             } finally {
                 _isPackBusy.value = false
             }

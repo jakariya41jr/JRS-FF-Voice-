@@ -51,6 +51,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -71,6 +73,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.audio.InjectionMode
 import com.example.audio.InjectionStatus
+import com.example.backup.DuplicateImportMode
 import com.example.backup.ParsedVoicePack
 import com.example.system.ActivePrivilegeBackend
 import com.example.system.PrivilegeModePreference
@@ -119,7 +122,7 @@ fun SettingsScreen(
     onNormalizeVolumeChange: (Boolean) -> Unit,
     onExportVoicePackClick: () -> Unit,
     onImportVoicePackClick: () -> Unit,
-    onConfirmMergePack: () -> Unit,
+    onConfirmMergePack: (DuplicateImportMode) -> Unit,
     onDismissPendingPack: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -683,28 +686,110 @@ fun SettingsScreen(
         }
     }
 
-    // Confirmation dialog showing count of voices found in selected pack
+    // Confirmation dialog showing Found / New / Already in library counts + duplicate mode selector
     if (pendingVoicePack != null) {
-        val count = pendingVoicePack.items.size
+        val totalCount = pendingVoicePack.items.size
+        val newCount = pendingVoicePack.newCount
+        val dupCount = pendingVoicePack.duplicateCount
+        val folderCount = pendingVoicePack.folders.size
+        var selectedMode by remember(pendingVoicePack) {
+            mutableStateOf(DuplicateImportMode.SKIP_DUPLICATES)
+        }
+
+        val confirmLabel = when {
+            dupCount == 0 -> "Add $totalCount Voice(s)"
+            selectedMode == DuplicateImportMode.SKIP_DUPLICATES ->
+                if (newCount > 0) "Add $newCount New (Skip $dupCount)" else "Restore Folder Links"
+            selectedMode == DuplicateImportMode.REPLACE_EXISTING ->
+                "Import & Replace ($totalCount)"
+            else -> "Keep Both ($totalCount)"
+        }
+
         AlertDialog(
             onDismissRequest = onDismissPendingPack,
             containerColor = MutedSurface,
             title = { Text("Import Voice Pack") },
             text = {
-                Text(
-                    "Found $count voice(s) in this pack. Add them to your library without deleting existing sounds?"
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MutedCard,
+                        border = BorderStroke(1.dp, MutedBorder),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = "Found $totalCount voice(s)",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "New: $newCount, Already in library: $dupCount",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = if (dupCount > 0) AmberHighlight else EmeraldActive,
+                                modifier = Modifier.testTag("import_pack_counts_text")
+                            )
+                            if (folderCount > 0) {
+                                Text(
+                                    text = "Custom folders in pack: $folderCount",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = CyanVoice
+                                )
+                            }
+                        }
+                    }
+
+                    if (dupCount > 0) {
+                        Text(
+                            text = "Duplicate Handling",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        DuplicateModeOptionRow(
+                            title = "Skip duplicates (Default)",
+                            subtitle = "Keeps existing clips & Pin, restores folder links",
+                            selected = selectedMode == DuplicateImportMode.SKIP_DUPLICATES,
+                            onClick = { selectedMode = DuplicateImportMode.SKIP_DUPLICATES },
+                            testTag = "dup_mode_skip"
+                        )
+                        DuplicateModeOptionRow(
+                            title = "Replace existing",
+                            subtitle = "Updates audio/cover without losing Pin status",
+                            selected = selectedMode == DuplicateImportMode.REPLACE_EXISTING,
+                            onClick = { selectedMode = DuplicateImportMode.REPLACE_EXISTING },
+                            testTag = "dup_mode_replace"
+                        )
+                        DuplicateModeOptionRow(
+                            title = "Keep both",
+                            subtitle = "Adds an extra copy alongside existing clip",
+                            selected = selectedMode == DuplicateImportMode.KEEP_BOTH,
+                            onClick = { selectedMode = DuplicateImportMode.KEEP_BOTH },
+                            testTag = "dup_mode_keep_both"
+                        )
+                    } else {
+                        Text(
+                            text = "Existing sounds, Pin status, and custom folders will stay safe.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MutedText
+                        )
+                    }
+                }
             },
             confirmButton = {
                 Button(
-                    onClick = onConfirmMergePack,
+                    onClick = { onConfirmMergePack(selectedMode) },
+                    enabled = !isPackBusy,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = CyanVoice,
                         contentColor = Color(0xFF061318)
                     ),
                     modifier = Modifier.testTag("confirm_import_pack_button")
                 ) {
-                    Text("Add $count Voice(s)", fontWeight = FontWeight.Bold)
+                    Text(confirmLabel, fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {
@@ -713,6 +798,54 @@ fun SettingsScreen(
                 }
             }
         )
+    }
+}
+
+@Composable
+private fun DuplicateModeOptionRow(
+    title: String,
+    subtitle: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    testTag: String
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = if (selected) CyanVoice.copy(alpha = 0.12f) else MutedCard,
+        border = BorderStroke(1.dp, if (selected) CyanVoice else MutedBorder),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+            .testTag(testTag)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            RadioButton(
+                selected = selected,
+                onClick = onClick,
+                colors = RadioButtonDefaults.colors(
+                    selectedColor = CyanVoice,
+                    unselectedColor = MutedText
+                )
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = if (selected) CyanVoice else MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MutedText
+                )
+            }
+        }
     }
 }
 

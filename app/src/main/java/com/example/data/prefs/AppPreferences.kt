@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import com.example.auth.DynamicLinkParser
 import com.example.auth.DynamicLinks
+import com.example.data.repository.FolderTabOrderHelper
 import com.example.network.BackendConfig
 import com.example.system.PrivilegeModePreference
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -44,6 +45,11 @@ class AppPreferences(context: Context) {
         PrivilegeModePreference.fromKey(prefs.getString(KEY_PRIVILEGE_MODE, null))
     )
     val privilegeMode: StateFlow<PrivilegeModePreference> = _privilegeMode.asStateFlow()
+
+    private val _filterTabOrder = MutableStateFlow(
+        FolderTabOrderHelper.deserialize(prefs.getString(KEY_FILTER_TAB_ORDER, null))
+    )
+    val filterTabOrder: StateFlow<List<String>> = _filterTabOrder.asStateFlow()
 
     var hasSavedRootMode: Boolean
         get() = prefs.getBoolean(KEY_HAS_SAVED_ROOT_MODE, false)
@@ -105,11 +111,18 @@ class AppPreferences(context: Context) {
         _privilegeMode.value = mode
     }
 
+    fun saveFilterTabOrder(order: List<String>) {
+        val clean = order.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        prefs.edit().putString(KEY_FILTER_TAB_ORDER, FolderTabOrderHelper.serialize(clean)).apply()
+        _filterTabOrder.value = clean
+    }
+
     companion object {
         private const val KEY_VOLUME = "soundboard_volume"
         private const val KEY_NORMALIZE_VOLUME = "normalize_volume_enabled"
         private const val KEY_ROOT_HAL_GUARD = "root_hal_guard_enabled"
         private const val KEY_PRIVILEGE_MODE = "privilege_execution_mode"
+        private const val KEY_FILTER_TAB_ORDER = "library_filter_tab_order_v1"
         private const val KEY_HAS_SAVED_ROOT_MODE = "has_saved_root_mode"
         private const val KEY_SEEDED_STARTER = "seeded_starter_clips_v3"
 
