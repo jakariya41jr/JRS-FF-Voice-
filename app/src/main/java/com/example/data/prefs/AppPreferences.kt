@@ -2,21 +2,23 @@ package com.example.data.prefs
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.example.auth.DynamicLinkParser
+import com.example.auth.DynamicLinks
+import com.example.network.BackendConfig
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import java.util.UUID
 
 /**
- * Non-auth local user preferences (device ID, audio volume, normalization, HAL guard).
- * Authentication tokens and sessions are never persisted on disk so every launch requires fresh login.
+ * Non-auth local user preferences and offline fallback cache for dynamic links.
+ * Never stores auth session tokens or Gate Keys (Keys live solely in SecureKeyStore).
  */
 class AppPreferences(context: Context) {
     private val prefs: SharedPreferences =
         context.getSharedPreferences("jrs_ff_voice_prefs", Context.MODE_PRIVATE)
 
     init {
-        // Ensure no legacy persistent auto-login flags or tokens remain stored
+        // Ensure no legacy plaintext auth flags, passwords, tokens, or random UUIDs remain stored
         prefs.edit()
             .remove(LEGACY_IS_AUTHENTICATED)
             .remove(LEGACY_SAVED_PASSWORD)
@@ -24,10 +26,9 @@ class AppPreferences(context: Context) {
             .remove(LEGACY_SESSION_TOKEN)
             .remove(LEGACY_LAST_AUTH_NOTICE)
             .remove(LEGACY_LAST_AUTH_SYSTEM_OFF)
+            .remove(LEGACY_DEVICE_USER_ID)
             .apply()
     }
-
-    val deviceUserId: String = loadOrCreateDeviceUserId()
 
     private val _volume = MutableStateFlow(prefs.getFloat(KEY_VOLUME, 0.85f).coerceIn(0f, 1f))
     val volume: StateFlow<Float> = _volume.asStateFlow()
@@ -44,12 +45,31 @@ class AppPreferences(context: Context) {
             prefs.edit().putBoolean(KEY_SEEDED_STARTER, value).apply()
         }
 
-    private fun loadOrCreateDeviceUserId(): String {
-        val existing = prefs.getString(KEY_DEVICE_USER_ID, null)
-        if (!existing.isNullOrBlank()) return existing
-        val created = UUID.randomUUID().toString()
-        prefs.edit().putString(KEY_DEVICE_USER_ID, created).apply()
-        return created
+    fun getCachedDynamicLinks(): DynamicLinks {
+        val getKeyStored = prefs.getString(KEY_CACHED_GET_KEY_URL, null)
+        return DynamicLinks(
+            youtubeUrl = DynamicLinkParser.sanitizeHttpsUrl(prefs.getString(KEY_CACHED_YOUTUBE_URL, null)),
+            telegramUrl = DynamicLinkParser.sanitizeHttpsUrl(prefs.getString(KEY_CACHED_TELEGRAM_URL, null)),
+            websiteUrl = DynamicLinkParser.sanitizeHttpsUrl(prefs.getString(KEY_CACHED_WEBSITE_URL, null)),
+            getKeyUrl = if (getKeyStored != null) {
+                DynamicLinkParser.sanitizeHttpsUrl(getKeyStored)
+            } else {
+                DynamicLinkParser.sanitizeHttpsUrl(BackendConfig.getKeyPortalUrl)
+            }
+        )
+    }
+
+    /**
+     * Updates only cached dynamic links (offline/timeout fallback) without touching
+     * any saved Gate Key in SecureKeyStore or any active auth token in SessionManager.
+     */
+    fun saveCachedDynamicLinks(links: DynamicLinks) {
+        prefs.edit()
+            .putString(KEY_CACHED_YOUTUBE_URL, links.youtubeUrl.orEmpty())
+            .putString(KEY_CACHED_TELEGRAM_URL, links.telegramUrl.orEmpty())
+            .putString(KEY_CACHED_WEBSITE_URL, links.websiteUrl.orEmpty())
+            .putString(KEY_CACHED_GET_KEY_URL, links.getKeyUrl.orEmpty())
+            .apply()
     }
 
     fun setVolume(vol: Float) {
@@ -69,11 +89,15 @@ class AppPreferences(context: Context) {
     }
 
     companion object {
-        private const val KEY_DEVICE_USER_ID = "persistent_device_user_id"
         private const val KEY_VOLUME = "soundboard_volume"
         private const val KEY_NORMALIZE_VOLUME = "normalize_volume_enabled"
         private const val KEY_ROOT_HAL_GUARD = "root_hal_guard_enabled"
         private const val KEY_SEEDED_STARTER = "seeded_starter_clips_v3"
+
+        private const val KEY_CACHED_YOUTUBE_URL = "cached_dynamic_youtube_url"
+        private const val KEY_CACHED_TELEGRAM_URL = "cached_dynamic_telegram_url"
+        private const val KEY_CACHED_WEBSITE_URL = "cached_dynamic_website_url"
+        private const val KEY_CACHED_GET_KEY_URL = "cached_dynamic_get_key_url"
 
         private const val LEGACY_IS_AUTHENTICATED = "remote_auth_verified"
         private const val LEGACY_SAVED_PASSWORD = "saved_login_password"
@@ -81,5 +105,6 @@ class AppPreferences(context: Context) {
         private const val LEGACY_SESSION_TOKEN = "remote_auth_session_token"
         private const val LEGACY_LAST_AUTH_NOTICE = "remote_auth_last_notice"
         private const val LEGACY_LAST_AUTH_SYSTEM_OFF = "remote_auth_system_off"
+        private const val LEGACY_DEVICE_USER_ID = "persistent_device_user_id"
     }
 }

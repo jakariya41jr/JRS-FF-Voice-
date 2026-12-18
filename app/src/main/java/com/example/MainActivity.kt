@@ -41,8 +41,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.auth.DynamicLinkParser
 import com.example.data.db.SoundCardEntity
-import com.example.network.BackendConfig
 import com.example.overlay.FloatingOverlayService
 import com.example.system.RootAccessState
 import com.example.ui.MainViewModel
@@ -85,6 +85,8 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
     val runtimeConfig by viewModel.runtimeConfig.collectAsStateWithLifecycle()
     val isAuthLoading by viewModel.isAuthLoading.collectAsStateWithLifecycle()
     val authErrorMessage by viewModel.authErrorMessage.collectAsStateWithLifecycle()
+    val savedAccessKey by viewModel.savedAccessKey.collectAsStateWithLifecycle()
+    val dynamicLinks by viewModel.dynamicLinks.collectAsStateWithLifecycle()
 
     val rootState by viewModel.rootState.collectAsStateWithLifecycle()
     val audioCapabilities by viewModel.audioCapabilities.collectAsStateWithLifecycle()
@@ -235,8 +237,9 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
         ContextCompat.startForegroundService(context, serviceIntent)
     }
 
-    fun openGetKeyWebsite() {
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(BackendConfig.getKeyPortalUrl))
+    fun openExternalHttpsUrl(rawUrl: String) {
+        val validUrl = DynamicLinkParser.sanitizeHttpsUrl(rawUrl) ?: return
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(validUrl))
         runCatching { context.startActivity(intent) }
     }
 
@@ -265,15 +268,14 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
                 when {
                     !hasAuthorizedSession || routeKey == "login" -> {
                         LoginScreen(
-                            deviceUserId = viewModel.deviceUserId,
+                            savedAccessKey = savedAccessKey,
+                            dynamicLinks = dynamicLinks,
                             isLoading = isAuthLoading,
                             errorMessage = authErrorMessage,
+                            onSyncDynamicLinks = viewModel::syncDynamicLinks,
                             onVerifyKeySubmit = viewModel::verifyAccessKey,
-                            onGetKeyClick = ::openGetKeyWebsite,
-                            onClearError = viewModel::clearAuthError,
-                            onCopyDeviceId = {
-                                snackbarHostState.currentSnackbarData?.dismiss()
-                            }
+                            onOpenExternalUrl = ::openExternalHttpsUrl,
+                            onClearError = viewModel::clearAuthError
                         )
                     }
                     routeKey == "settings" -> {
@@ -281,7 +283,6 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
                             rootState = rootState,
                             audioCapabilities = audioCapabilities,
                             injectionStatus = injectionStatus,
-                            deviceUserId = viewModel.deviceUserId,
                             hasOverlayPermission = hasOverlayPermission,
                             isOverlayRunning = isOverlayRunning,
                             rootHalGuard = rootHalGuard,

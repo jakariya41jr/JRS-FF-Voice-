@@ -230,7 +230,7 @@ class ExampleUnitTest {
                 message = "Key verified"
             ),
             fallbackCredential = "JRS-AUTO-1234",
-            deviceId = "dev_1",
+            deviceHash = "dev_1",
             nowMillis = 1_000_000L
         )
         assertTrue(ok is com.example.auth.KeyVerifyResult.Success)
@@ -253,6 +253,7 @@ class ExampleUnitTest {
             com.example.auth.KeyVerifyMessages.INVALID_KEY,
             (invalid as com.example.auth.KeyVerifyResult.Rejected).message
         )
+        assertTrue(invalid.shouldClearSavedKey)
 
         val expired = com.example.auth.KeyVerifyMapper.evaluateResponse(
             com.example.auth.ParsedKeyResponse(
@@ -267,20 +268,23 @@ class ExampleUnitTest {
             com.example.auth.KeyVerifyMessages.EXPIRED_KEY,
             (expired as com.example.auth.KeyVerifyResult.Rejected).message
         )
+        assertTrue(expired.shouldClearSavedKey)
 
         val limit = com.example.auth.KeyVerifyMapper.evaluateResponse(
             com.example.auth.ParsedKeyResponse(
                 httpCode = 403,
                 ok = false,
                 valid = false,
-                message = "Device limit reached"
+                deviceMismatch = true,
+                message = "Used on another device"
             )
         )
         assertTrue(limit is com.example.auth.KeyVerifyResult.Rejected)
         assertEquals(
-            com.example.auth.KeyVerifyMessages.DEVICE_LIMIT_REACHED,
+            com.example.auth.KeyVerifyMessages.DEVICE_LOCKED_MISMATCH,
             (limit as com.example.auth.KeyVerifyResult.Rejected).message
         )
+        assertTrue(limit.shouldClearSavedKey)
 
         val banned = com.example.auth.KeyVerifyMapper.evaluateResponse(
             com.example.auth.ParsedKeyResponse(
@@ -377,5 +381,88 @@ class ExampleUnitTest {
         assertFalse(authGuard.hasValidAccess())
         assertNull(sessionManager.currentTokenOrNull())
         assertEquals(com.example.auth.KeyVerifyMessages.EXPIRED_KEY, invalidatedNotice)
+    }
+
+    @Test
+    fun `device fingerprint computes deterministic sha256 hash across reinstalls and separates distinct devices`() {
+        val hashA1 = com.example.auth.DeviceFingerprint.computeHardwareHash(
+            board = "kona",
+            brand = "Redmi",
+            device = "alioth",
+            hardware = "qcom",
+            model = "M2012K11AG",
+            manufacturer = "Xiaomi",
+            androidId = "9774d56d682e549c"
+        )
+        val hashA2 = com.example.auth.DeviceFingerprint.computeHardwareHash(
+            board = " KONA ",
+            brand = "redmi",
+            device = "alioth",
+            hardware = "qcom",
+            model = "m2012k11ag",
+            manufacturer = "xiaomi",
+            androidId = "9774D56D682E549C"
+        )
+        val hashOtherDevice = com.example.auth.DeviceFingerprint.computeHardwareHash(
+            board = "kona",
+            brand = "Redmi",
+            device = "alioth",
+            hardware = "qcom",
+            model = "M2012K11AG",
+            manufacturer = "Xiaomi",
+            androidId = "1122334455667788"
+        )
+        assertEquals(64, hashA1.length)
+        assertEquals(hashA1, hashA2)
+        assertFalse(hashA1 == hashOtherDevice)
+    }
+
+    @Test
+    fun `dynamic link parser syncs config and public_config schemas while blocking non-https urls`() {
+        val directConfig = """
+            {
+              "youtube_url": "https://youtube.com/@updated_channel",
+              "telegram_url": "https://t.me/updated_jrs",
+              "website_url": "https://jakariya41jr.xyz",
+              "get_key_url": "https://jrs-ff-voice-server.vercel.app/get-key"
+            }
+        """.trimIndent()
+
+        val parsedDirect = com.example.auth.DynamicLinkParser.parseConfigResponse(
+            rawJson = directConfig,
+            fallbackGetKeyPortalUrl = "https://jrs-ff-voice-server.vercel.app"
+        )!!
+        assertEquals("https://youtube.com/@updated_channel", parsedDirect.youtubeUrl)
+        assertEquals("https://t.me/updated_jrs", parsedDirect.telegramUrl)
+        assertEquals("https://jakariya41jr.xyz", parsedDirect.websiteUrl)
+        assertEquals("https://jrs-ff-voice-server.vercel.app/get-key", parsedDirect.getKeyUrl)
+
+        val publicConfig = """
+            {
+              "ok": true,
+              "banned": false,
+              "links": {
+                "telegramLink": "https://t.me/JRSFFVoice",
+                "youtubeLink": "https://youtube.com/@jakariya41jr"
+              }
+            }
+        """.trimIndent()
+
+        val parsedPublic = com.example.auth.DynamicLinkParser.parseConfigResponse(
+            rawJson = publicConfig,
+            fallbackGetKeyPortalUrl = "https://jrs-ff-voice-server.vercel.app"
+        )!!
+        assertEquals("https://youtube.com/@jakariya41jr", parsedPublic.youtubeUrl)
+        assertEquals("https://t.me/JRSFFVoice", parsedPublic.telegramUrl)
+        assertNull(parsedPublic.websiteUrl)
+        assertEquals("https://jrs-ff-voice-server.vercel.app", parsedPublic.getKeyUrl)
+
+        assertNull(com.example.auth.DynamicLinkParser.sanitizeHttpsUrl(""))
+        assertNull(com.example.auth.DynamicLinkParser.sanitizeHttpsUrl("http://insecure.example.com"))
+        assertNull(com.example.auth.DynamicLinkParser.sanitizeHttpsUrl("javascript:alert(1)"))
+        assertEquals(
+            "https://example.com/path",
+            com.example.auth.DynamicLinkParser.sanitizeHttpsUrl("  HTTPS://example.com/path  ")
+        )
     }
 }

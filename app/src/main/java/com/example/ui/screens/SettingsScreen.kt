@@ -84,7 +84,6 @@ fun SettingsScreen(
     rootState: RootAccessState,
     audioCapabilities: RootAudioCapabilities,
     injectionStatus: InjectionStatus,
-    deviceUserId: String,
     hasOverlayPermission: Boolean,
     isOverlayRunning: Boolean,
     rootHalGuard: Boolean,
@@ -226,12 +225,6 @@ fun SettingsScreen(
                             )
                         }
                     }
-
-                    Text(
-                        text = "Device ID: $deviceUserId",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MutedText
-                    )
 
                     Button(
                         onClick = onLogout,

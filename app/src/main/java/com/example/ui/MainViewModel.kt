@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.JrsVoiceApp
+import com.example.auth.DynamicLinks
 import com.example.auth.KeyVerifyMessages
 import com.example.auth.KeyVerifyResult
 import com.example.auth.RemoteRuntimeConfig
@@ -30,6 +31,8 @@ import kotlinx.coroutines.withTimeoutOrNull
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val container = (application as JrsVoiceApp).container
     private val prefs = container.prefs
+    private val secureKeyStore = container.secureKeyStore
+    private val deviceHash = container.deviceHash
     private val sessionManager = container.sessionManager
     private val authGuard = container.authGuard
     private val authApiClient = container.authApiClient
@@ -39,7 +42,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val isAuthenticated: StateFlow<Boolean> = sessionManager.isAuthorizedFlow
     val runtimeConfig: StateFlow<RemoteRuntimeConfig?> = sessionManager.runtimeConfig
-    val deviceUserId: String = prefs.deviceUserId
     val rootState: StateFlow<RootAccessState> = rootChecker.rootState
     val audioCapabilities: StateFlow<RootAudioCapabilities> = rootChecker.audioCapabilities
     val injectionStatus = soundEngine.injectionStatus
@@ -76,6 +78,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _authErrorMessage = MutableStateFlow<String?>(null)
     val authErrorMessage: StateFlow<String?> = _authErrorMessage.asStateFlow()
 
+    private val _savedAccessKey = MutableStateFlow(secureKeyStore.getSavedKey())
+    val savedAccessKey: StateFlow<String> = _savedAccessKey.asStateFlow()
+
+    private val _dynamicLinks = MutableStateFlow(prefs.getCachedDynamicLinks())
+    val dynamicLinks: StateFlow<DynamicLinks> = _dynamicLinks.asStateFlow()
+
+    private val _isSyncingLinks = MutableStateFlow(false)
+
     private val _uiMessages = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val uiMessages: SharedFlow<String> = _uiMessages.asSharedFlow()
 
@@ -109,10 +119,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     )
 
     init {
+        syncDynamicLinks()
         viewModelScope.launch {
             sessionManager.sessionNotice.collect { notice ->
                 if (!notice.isNullOrBlank()) {
                     soundEngine.shutdown()
+                    if (notice == KeyVerifyMessages.EXPIRED_KEY ||
+                        notice == KeyVerifyMessages.DEVICE_LOCKED_MISMATCH ||
+                        notice == KeyVerifyMessages.DEVICE_BANNED
+                    ) {
+                        clearSavedKeyOnRejection()
+                    }
                     _authErrorMessage.value = notice
                 }
             }
@@ -121,10 +138,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             while (isActive) {
                 delay(SESSION_WATCHDOG_INTERVAL_MS)
                 if (sessionManager.session.value != null && !authGuard.requireValidAccessOrLock { soundEngine.shutdown() }) {
+                    clearSavedKeyOnRejection()
                     _authErrorMessage.value = KeyVerifyMessages.EXPIRED_KEY
                 }
             }
         }
+    }
+
+    fun syncDynamicLinks() {
+        if (_isSyncingLinks.value) return
+        viewModelScope.launch {
+            _isSyncingLinks.value = true
+            try {
+                val freshLinks = withTimeoutOrNull(14_000L) {
+                    authApiClient.fetchDynamicLinks(deviceHash)
+                }
+                if (freshLinks != null) {
+                    prefs.saveCachedDynamicLinks(freshLinks)
+                    _dynamicLinks.value = freshLinks
+                }
+            } finally {
+                _isSyncingLinks.value = false
+            }
+        }
+    }
+
+    private fun clearSavedKeyOnRejection() {
+        secureKeyStore.clearSavedKey()
+        _savedAccessKey.value = ""
     }
 
     fun requireFreshLoginOnStart() {
@@ -156,11 +197,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             sessionManager.clearNotice()
             try {
                 val result = withTimeoutOrNull(22_000L) {
-                    authApiClient.verifyAndStartSession(keyCode = trimmed, deviceId = prefs.deviceUserId)
+                    authApiClient.verifyAndStartSession(keyCode = trimmed, deviceHash = deviceHash)
                 } ?: KeyVerifyResult.NetworkError(KeyVerifyMessages.NETWORK_ERROR)
 
                 when (result) {
                     is KeyVerifyResult.Success -> {
+                        secureKeyStore.saveKey(trimmed)
+                        _savedAccessKey.value = trimmed
                         _authErrorMessage.value = null
                         repository.ensureStarterClipsSeeded()
                         checkRootOnLaunch()
@@ -168,6 +211,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     is KeyVerifyResult.Rejected -> {
                         soundEngine.shutdown()
                         sessionManager.clearSession(result.message)
+                        if (result.shouldClearSavedKey) {
+                            clearSavedKeyOnRejection()
+                        }
                         _authErrorMessage.value = result.message
                     }
                     is KeyVerifyResult.NetworkError -> {
@@ -200,6 +246,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     is KeyVerifyResult.Rejected -> {
                         soundEngine.shutdown()
                         sessionManager.clearSession(result.message)
+                        if (result.shouldClearSavedKey) {
+                            clearSavedKeyOnRejection()
+                        }
                         _authErrorMessage.value = result.message
                     }
                     is KeyVerifyResult.NetworkError -> {

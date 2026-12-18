@@ -19,14 +19,17 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -36,17 +39,18 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -68,60 +72,74 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.auth.DynamicLinkParser
+import com.example.auth.DynamicLinks
 import com.example.ui.components.pressScale
 import com.example.ui.theme.CyanVoice
 import com.example.ui.theme.DeepBg
-import com.example.ui.theme.EmeraldActive
 import com.example.ui.theme.MutedBorder
 import com.example.ui.theme.MutedCard
 import com.example.ui.theme.MutedSurface
 import com.example.ui.theme.MutedText
 import com.example.ui.theme.SoftRedStop
 import com.example.ui.theme.VioletPlaying
-import kotlinx.coroutines.delay
+
+private val YouTubeBrandRed = Color(0xFFFF0033)
+private val TelegramBrandBlue = Color(0xFF2AABEE)
 
 @Composable
 fun LoginScreen(
-    deviceUserId: String,
+    savedAccessKey: String,
+    dynamicLinks: DynamicLinks,
     isLoading: Boolean,
     errorMessage: String?,
+    onSyncDynamicLinks: () -> Unit,
     onVerifyKeySubmit: (String) -> Unit,
-    onGetKeyClick: () -> Unit,
+    onOpenExternalUrl: (String) -> Unit,
     onClearError: () -> Unit,
-    onCopyDeviceId: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    // Starts blank on every app launch so mandatory login is enforced
-    var accessKey by remember { mutableStateOf("") }
+    var accessKey by remember { mutableStateOf(savedAccessKey) }
     var cardVisible by remember { mutableStateOf(false) }
-    var copiedFeedback by remember { mutableStateOf(false) }
 
+    // Sync auto-filled key whenever EncryptedSharedPreferences loads or clears it
+    LaunchedEffect(savedAccessKey) {
+        accessKey = savedAccessKey
+    }
+
+    // Fetch latest dynamic links immediately every time LoginScreen opens
     LaunchedEffect(Unit) {
         cardVisible = true
+        onSyncDynamicLinks()
     }
 
-    LaunchedEffect(copiedFeedback) {
-        if (copiedFeedback) {
-            delay(1400)
-            copiedFeedback = false
-        }
-    }
+    val websiteUrl = DynamicLinkParser.sanitizeHttpsUrl(dynamicLinks.websiteUrl)
+    val getKeyUrl = DynamicLinkParser.sanitizeHttpsUrl(dynamicLinks.getKeyUrl)
+    val youtubeUrl = DynamicLinkParser.sanitizeHttpsUrl(dynamicLinks.youtubeUrl)
+    val telegramUrl = DynamicLinkParser.sanitizeHttpsUrl(dynamicLinks.telegramUrl)
 
     val clipboardManager = LocalClipboardManager.current
     val submitInteraction = remember { MutableInteractionSource() }
     val getKeyInteraction = remember { MutableInteractionSource() }
+    val websiteInteraction = remember { MutableInteractionSource() }
+    val youtubeInteraction = remember { MutableInteractionSource() }
+    val telegramInteraction = remember { MutableInteractionSource() }
 
     val infiniteTransition = rememberInfiniteTransition(label = "login_ambient_glow")
     val glowAlpha by infiniteTransition.animateFloat(
@@ -177,6 +195,7 @@ fun LoginScreen(
         }
 
         Column(modifier = Modifier.fillMaxSize()) {
+            // Top Bar: App title on the left, dynamic Website button on the right
             Surface(
                 color = MutedSurface.copy(alpha = 0.78f),
                 border = BorderStroke(1.dp, MutedBorder.copy(alpha = 0.75f)),
@@ -186,42 +205,63 @@ fun LoginScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .statusBarsPadding()
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
                         text = "JRS FF Voice",
                         style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
                     )
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = CyanVoice.copy(alpha = 0.14f),
-                        border = BorderStroke(1.dp, CyanVoice.copy(alpha = 0.5f))
-                    ) {
-                        Text(
-                            text = "SECURE ACCESS",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = CyanVoice,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                        )
+
+                    if (websiteUrl != null) {
+                        OutlinedButton(
+                            onClick = { onOpenExternalUrl(websiteUrl) },
+                            interactionSource = websiteInteraction,
+                            border = BorderStroke(1.dp, CyanVoice.copy(alpha = 0.55f)),
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .pressScale(websiteInteraction)
+                                .testTag("login_website_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Language,
+                                contentDescription = "Website",
+                                tint = CyanVoice,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Website",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = CyanVoice
+                            )
+                        }
                     }
                 }
             }
 
-            Box(
+            // Center Gate-Key Card + Bottom Channel Links Footer
+            Column(
                 modifier = Modifier
                     .fillMaxSize()
                     .navigationBarsPadding()
                     .imePadding()
                     .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 18.dp, vertical = 24.dp),
-                contentAlignment = Alignment.Center
+                    .padding(horizontal = 18.dp, vertical = 20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.SpaceBetween
             ) {
+                Spacer(modifier = Modifier.height(8.dp))
+
                 androidx.compose.animation.AnimatedVisibility(
                     visible = cardVisible,
                     enter = fadeIn(tween(320)) + slideInVertically(
@@ -231,7 +271,7 @@ fun LoginScreen(
                 ) {
                     Surface(
                         shape = RoundedCornerShape(24.dp),
-                        color = MutedSurface.copy(alpha = 0.84f),
+                        color = MutedSurface.copy(alpha = 0.86f),
                         border = BorderStroke(1.dp, cardBorderColor),
                         modifier = Modifier
                             .fillMaxWidth()
@@ -275,56 +315,10 @@ fun LoginScreen(
                                         color = MaterialTheme.colorScheme.onSurface
                                     )
                                     Text(
-                                        text = "প্রবেশ করতে আপনার ভ্যালিড Key বা পাসওয়ার্ড দিন",
+                                        text = "প্রবেশ করতে আপনার ভ্যালিড Access Key দিন",
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = MutedText
                                     )
-                                }
-                            }
-
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = MutedCard.copy(alpha = 0.85f),
-                                border = BorderStroke(1.dp, MutedBorder),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = if (copiedFeedback) "Device ID (কপি হয়েছে)" else "Device ID",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = if (copiedFeedback) EmeraldActive else MutedText
-                                        )
-                                        Text(
-                                            text = deviceUserId,
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = MaterialTheme.colorScheme.onSurface,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.testTag("login_device_id_text")
-                                        )
-                                    }
-                                    IconButton(
-                                        onClick = {
-                                            clipboardManager.setText(AnnotatedString(deviceUserId))
-                                            copiedFeedback = true
-                                            onCopyDeviceId()
-                                        },
-                                        modifier = Modifier.testTag("copy_device_id_button")
-                                    ) {
-                                        Icon(
-                                            imageVector = if (copiedFeedback) Icons.Filled.Check else Icons.Filled.ContentCopy,
-                                            contentDescription = "Copy Device ID",
-                                            tint = if (copiedFeedback) EmeraldActive else CyanVoice,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                    }
                                 }
                             }
 
@@ -336,7 +330,7 @@ fun LoginScreen(
                                         onClearError()
                                     }
                                 },
-                                label = { Text("Access Key / Password") },
+                                label = { Text("Access Key") },
                                 placeholder = { Text("আপনার Key লিখুন বা পেস্ট করুন", color = MutedText) },
                                 singleLine = true,
                                 enabled = !isLoading,
@@ -457,7 +451,7 @@ fun LoginScreen(
                                             )
                                             Spacer(modifier = Modifier.width(10.dp))
                                             Text(
-                                                text = "সেশন যাচাই করা হচ্ছে...",
+                                                text = "Key যাচাই করা হচ্ছে...",
                                                 fontWeight = FontWeight.Bold
                                             )
                                         } else {
@@ -468,7 +462,7 @@ fun LoginScreen(
                                             )
                                             Spacer(modifier = Modifier.width(8.dp))
                                             Text(
-                                                text = "লগইন / ভেরিফাই করুন",
+                                                text = "Login",
                                                 fontWeight = FontWeight.Bold
                                             )
                                         }
@@ -476,42 +470,169 @@ fun LoginScreen(
                                 }
                             }
 
-                            OutlinedButton(
-                                onClick = onGetKeyClick,
-                                interactionSource = getKeyInteraction,
-                                enabled = !isLoading,
-                                border = BorderStroke(1.dp, VioletPlaying.copy(alpha = 0.75f)),
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = 48.dp)
-                                    .pressScale(getKeyInteraction)
-                                    .testTag("get_key_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Key,
-                                    contentDescription = "Get Key",
-                                    tint = VioletPlaying,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = "Get Key",
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Filled.OpenInNew,
-                                    contentDescription = null,
-                                    tint = VioletPlaying,
-                                    modifier = Modifier.size(16.dp)
-                                )
+                            if (getKeyUrl != null) {
+                                OutlinedButton(
+                                    onClick = { onOpenExternalUrl(getKeyUrl) },
+                                    interactionSource = getKeyInteraction,
+                                    enabled = !isLoading,
+                                    border = BorderStroke(1.dp, VioletPlaying.copy(alpha = 0.75f)),
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp)
+                                        .pressScale(getKeyInteraction)
+                                        .testTag("get_key_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Key,
+                                        contentDescription = "Get Key",
+                                        tint = VioletPlaying,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = "Get Key",
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                                        contentDescription = null,
+                                        tint = VioletPlaying,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
                             }
                         }
                     }
                 }
+
+                // Bottom / Footer: YouTube & Telegram channel buttons with brand logos & Bengali labels
+                if (youtubeUrl != null || telegramUrl != null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .widthIn(max = 520.dp)
+                            .padding(top = 18.dp, bottom = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (youtubeUrl != null) {
+                            ChannelFooterButton(
+                                label = "YouTube চ্যানেল",
+                                accentColor = YouTubeBrandRed,
+                                interactionSource = youtubeInteraction,
+                                onClick = { onOpenExternalUrl(youtubeUrl) },
+                                icon = { YouTubeBadgeIcon() },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("login_youtube_button")
+                            )
+                        }
+                        if (telegramUrl != null) {
+                            ChannelFooterButton(
+                                label = "Telegram চ্যানেল",
+                                accentColor = TelegramBrandBlue,
+                                interactionSource = telegramInteraction,
+                                onClick = { onOpenExternalUrl(telegramUrl) },
+                                icon = { TelegramBadgeIcon() },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("login_telegram_button")
+                            )
+                        }
+                    }
+                } else {
+                    Spacer(modifier = Modifier.height(8.dp))
+                }
             }
         }
+    }
+}
+
+@Composable
+private fun ChannelFooterButton(
+    label: String,
+    accentColor: Color,
+    interactionSource: MutableInteractionSource,
+    onClick: () -> Unit,
+    icon: @Composable () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MutedSurface.copy(alpha = 0.84f),
+        border = BorderStroke(1.dp, accentColor.copy(alpha = 0.45f)),
+        modifier = modifier
+            .heightIn(min = 78.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .pressScale(interactionSource)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = androidx.compose.material3.ripple(color = accentColor),
+                onClick = onClick
+            )
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            icon()
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center
+            )
+        }
+    }
+}
+
+@Composable
+private fun YouTubeBadgeIcon() {
+    Canvas(modifier = Modifier.size(width = 40.dp, height = 28.dp)) {
+        drawRoundRect(
+            color = YouTubeBrandRed,
+            cornerRadius = CornerRadius(x = size.height * 0.30f, y = size.height * 0.30f),
+            size = Size(size.width, size.height)
+        )
+        val triWidth = size.width * 0.28f
+        val triHeight = size.height * 0.44f
+        val left = (size.width - triWidth) / 2f + size.width * 0.03f
+        val top = (size.height - triHeight) / 2f
+        val playPath = Path().apply {
+            moveTo(left, top)
+            lineTo(left + triWidth, top + triHeight / 2f)
+            lineTo(left, top + triHeight)
+            close()
+        }
+        drawPath(path = playPath, color = Color.White)
+    }
+}
+
+@Composable
+private fun TelegramBadgeIcon() {
+    Box(
+        modifier = Modifier
+            .size(30.dp)
+            .clip(CircleShape)
+            .background(TelegramBrandBlue),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            imageVector = Icons.AutoMirrored.Filled.Send,
+            contentDescription = "Telegram",
+            tint = Color.White,
+            modifier = Modifier
+                .size(16.dp)
+                .rotate(-20f)
+        )
     }
 }

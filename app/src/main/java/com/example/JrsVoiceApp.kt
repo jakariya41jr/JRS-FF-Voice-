@@ -4,14 +4,18 @@ import android.app.Application
 import com.example.audio.SoundEngine
 import com.example.auth.AuthApiClient
 import com.example.auth.AuthGuard
+import com.example.auth.DeviceFingerprint
 import com.example.auth.SessionManager
 import com.example.data.db.AppDatabase
 import com.example.data.prefs.AppPreferences
+import com.example.data.prefs.SecureKeyStore
 import com.example.data.repository.SoundboardRepository
 import com.example.system.RootChecker
 
 class AppContainer(app: Application) {
     val prefs = AppPreferences(app)
+    val secureKeyStore = SecureKeyStore(app)
+    val deviceHash: String = DeviceFingerprint.getPersistentDeviceHash(app)
     val sessionManager = SessionManager()
     val authGuard = AuthGuard(sessionManager)
     val rootChecker = RootChecker(prefs, app)

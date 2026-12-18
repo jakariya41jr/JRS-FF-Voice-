@@ -7,6 +7,7 @@ import com.example.BuildConfig
  */
 object BackendConfig {
     val baseUrl: String = BuildConfig.AUTH_BASE_URL.trimEnd('/')
+    val configEndpoint: String = "$baseUrl/config"
     val verifyKeyEndpoint: String = "$baseUrl/api/index"
     val publicConfigEndpoint: String = "$baseUrl/api/index"
     val getKeyPortalUrl: String = baseUrl
