@@ -8,29 +8,26 @@ import kotlinx.coroutines.flow.asStateFlow
 import java.util.UUID
 
 /**
- * Persistent app preferences stored in private SharedPreferences.
- * Preserves existing non-auth user preferences and soundboard data across updates.
+ * Non-auth local user preferences (device ID, audio volume, normalization, HAL guard).
+ * Authentication tokens and sessions are never persisted on disk so every launch requires fresh login.
  */
 class AppPreferences(context: Context) {
     private val prefs: SharedPreferences =
         context.getSharedPreferences("jrs_ff_voice_prefs", Context.MODE_PRIVATE)
 
+    init {
+        // Ensure no legacy persistent auto-login flags or tokens remain stored
+        prefs.edit()
+            .remove(LEGACY_IS_AUTHENTICATED)
+            .remove(LEGACY_SAVED_PASSWORD)
+            .remove(LEGACY_SAVED_ACCESS_KEY)
+            .remove(LEGACY_SESSION_TOKEN)
+            .remove(LEGACY_LAST_AUTH_NOTICE)
+            .remove(LEGACY_LAST_AUTH_SYSTEM_OFF)
+            .apply()
+    }
+
     val deviceUserId: String = loadOrCreateDeviceUserId()
-
-    private val _isAuthenticated = MutableStateFlow(prefs.getBoolean(KEY_IS_AUTHENTICATED, false))
-    val isAuthenticated: StateFlow<Boolean> = _isAuthenticated.asStateFlow()
-
-    private val _savedAccessKey = MutableStateFlow(prefs.getString(KEY_SAVED_ACCESS_KEY, "").orEmpty())
-    val savedAccessKey: StateFlow<String> = _savedAccessKey.asStateFlow()
-
-    private val _lastAuthNotice = MutableStateFlow(prefs.getString(KEY_LAST_AUTH_NOTICE, null))
-    val lastAuthNotice: StateFlow<String?> = _lastAuthNotice.asStateFlow()
-
-    var sessionToken: String?
-        get() = prefs.getString(KEY_SESSION_TOKEN, null)
-        private set(value) {
-            prefs.edit().putString(KEY_SESSION_TOKEN, value).apply()
-        }
 
     private val _volume = MutableStateFlow(prefs.getFloat(KEY_VOLUME, 0.85f).coerceIn(0f, 1f))
     val volume: StateFlow<Float> = _volume.asStateFlow()
@@ -55,43 +52,6 @@ class AppPreferences(context: Context) {
         return created
     }
 
-    fun saveAuthenticatedSession(token: String?, accessKey: String? = null) {
-        val editor = prefs.edit()
-            .putBoolean(KEY_IS_AUTHENTICATED, true)
-            .putString(KEY_SESSION_TOKEN, token)
-            .remove(KEY_LAST_AUTH_NOTICE)
-
-        if (!accessKey.isNullOrEmpty()) {
-            editor.putString(KEY_SAVED_ACCESS_KEY, accessKey)
-            _savedAccessKey.value = accessKey
-        }
-        editor.apply()
-
-        _isAuthenticated.value = true
-        _lastAuthNotice.value = null
-    }
-
-    fun clearAuthenticatedSession(noticeMessage: String? = null) {
-        prefs.edit()
-            .putBoolean(KEY_IS_AUTHENTICATED, false)
-            .remove(KEY_SESSION_TOKEN)
-            .apply {
-                if (noticeMessage.isNullOrBlank()) {
-                    remove(KEY_LAST_AUTH_NOTICE)
-                } else {
-                    putString(KEY_LAST_AUTH_NOTICE, noticeMessage)
-                }
-            }
-            .apply()
-        _isAuthenticated.value = false
-        _lastAuthNotice.value = noticeMessage
-    }
-
-    fun clearSavedAccessKey() {
-        prefs.edit().remove(KEY_SAVED_ACCESS_KEY).apply()
-        _savedAccessKey.value = ""
-    }
-
     fun setVolume(vol: Float) {
         val clamped = vol.coerceIn(0f, 1f)
         prefs.edit().putFloat(KEY_VOLUME, clamped).apply()
@@ -110,13 +70,16 @@ class AppPreferences(context: Context) {
 
     companion object {
         private const val KEY_DEVICE_USER_ID = "persistent_device_user_id"
-        private const val KEY_IS_AUTHENTICATED = "remote_auth_verified"
-        private const val KEY_SAVED_ACCESS_KEY = "saved_license_access_key"
-        private const val KEY_SESSION_TOKEN = "remote_auth_session_token"
-        private const val KEY_LAST_AUTH_NOTICE = "remote_auth_last_notice"
         private const val KEY_VOLUME = "soundboard_volume"
         private const val KEY_NORMALIZE_VOLUME = "normalize_volume_enabled"
         private const val KEY_ROOT_HAL_GUARD = "root_hal_guard_enabled"
         private const val KEY_SEEDED_STARTER = "seeded_starter_clips_v3"
+
+        private const val LEGACY_IS_AUTHENTICATED = "remote_auth_verified"
+        private const val LEGACY_SAVED_PASSWORD = "saved_login_password"
+        private const val LEGACY_SAVED_ACCESS_KEY = "saved_license_access_key"
+        private const val LEGACY_SESSION_TOKEN = "remote_auth_session_token"
+        private const val LEGACY_LAST_AUTH_NOTICE = "remote_auth_last_notice"
+        private const val LEGACY_LAST_AUTH_SYSTEM_OFF = "remote_auth_system_off"
     }
 }

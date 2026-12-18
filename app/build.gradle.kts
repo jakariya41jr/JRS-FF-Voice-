@@ -16,6 +16,8 @@ android {
     versionName = "1.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    val authBaseUrl = System.getenv("JRS_AUTH_BASE_URL") ?: "https://jrs-ff-voice-server.vercel.app"
+    buildConfigField("String", "AUTH_BASE_URL", "\"$authBaseUrl\"")
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,

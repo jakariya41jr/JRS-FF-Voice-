@@ -224,15 +224,22 @@ class ExampleUnitTest {
                 httpCode = 200,
                 ok = true,
                 valid = true,
+                token = "srv_tok_abc",
                 durationHours = 24,
                 maxDevices = 1,
                 message = "Key verified"
-            )
+            ),
+            fallbackCredential = "JRS-AUTO-1234",
+            deviceId = "dev_1",
+            nowMillis = 1_000_000L
         )
         assertTrue(ok is com.example.auth.KeyVerifyResult.Success)
-        assertEquals(24, (ok as com.example.auth.KeyVerifyResult.Success).durationHours)
+        val success = ok as com.example.auth.KeyVerifyResult.Success
+        assertEquals("srv_tok_abc", success.session.token)
+        assertEquals(24, success.session.durationHours)
+        assertTrue(success.session.isValid(1_000_000L))
+        assertFalse(success.session.isValid(1_000_000L + 24 * 3_600_000L + 1))
 
-        // Matches live response: {"ok":false,"valid":false,"message":"Key invalid ba inactive"}
         val invalid = com.example.auth.KeyVerifyMapper.evaluateResponse(
             com.example.auth.ParsedKeyResponse(
                 httpCode = 200,
@@ -300,5 +307,75 @@ class ExampleUnitTest {
             com.example.auth.KeyVerifyMessages.NETWORK_ERROR,
             (network as com.example.auth.KeyVerifyResult.NetworkError).message
         )
+    }
+
+    @Test
+    fun `session manager auth guard and network interceptors enforce token and expire cleanly`() {
+        val sessionManager = com.example.auth.SessionManager()
+        val authGuard = com.example.auth.AuthGuard(sessionManager)
+
+        // Starts unauthenticated with zero persistent auto-login
+        assertFalse(authGuard.hasValidAccess())
+        assertNull(sessionManager.currentTokenOrNull())
+
+        val validConfig = com.example.auth.RemoteRuntimeConfig(
+            validated = true,
+            banned = false,
+            durationHours = 24,
+            maxDevices = 1,
+            totalSteps = 6,
+            keyPrefix = "JRS-AUTO"
+        )
+        val activeSession = com.example.auth.AuthSession(
+            token = "tok_live_999",
+            credentialCode = "JRS-AUTO-999",
+            deviceId = "dev_test",
+            issuedAtMillis = System.currentTimeMillis(),
+            expiresAtMillis = System.currentTimeMillis() + 60_000L,
+            durationHours = 24,
+            maxDevices = 1
+        )
+        sessionManager.startSession(activeSession, validConfig)
+        assertTrue(authGuard.hasValidAccess())
+
+        // AuthTokenInterceptor injects Bearer and X-Auth-Token headers automatically
+        var capturedAuthHeader: String? = null
+        var capturedCustomHeader: String? = null
+        var invalidatedNotice: String? = null
+
+        val tokenInterceptor = com.example.network.AuthTokenInterceptor(sessionManager)
+        val enforcementInterceptor = com.example.network.SessionEnforcementInterceptor(sessionManager) {
+            invalidatedNotice = it
+        }
+
+        val req = com.example.network.ApiRequest(
+            url = "https://example.invalid/api/index",
+            method = "POST",
+            body = "{}",
+            requiresAuthToken = true,
+            deviceId = "dev_test"
+        )
+
+        val chain = com.example.network.RealNetworkChain(
+            interceptors = listOf(tokenInterceptor, enforcementInterceptor),
+            index = 0,
+            request = req
+        ) { forwarded ->
+            capturedAuthHeader = forwarded.headers["Authorization"]
+            capturedCustomHeader = forwarded.headers["X-Auth-Token"]
+            com.example.network.ApiResponse(
+                httpCode = 401,
+                body = """{"ok":false,"expired":true,"message":"Token expired"}"""
+            )
+        }
+
+        chain.proceed(req)
+        assertEquals("Bearer tok_live_999", capturedAuthHeader)
+        assertEquals("tok_live_999", capturedCustomHeader)
+
+        // SessionEnforcementInterceptor must immediately clear session & lock AuthGuard on 401/expired
+        assertFalse(authGuard.hasValidAccess())
+        assertNull(sessionManager.currentTokenOrNull())
+        assertEquals(com.example.auth.KeyVerifyMessages.EXPIRED_KEY, invalidatedNotice)
     }
 }

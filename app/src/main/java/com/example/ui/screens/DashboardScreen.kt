@@ -44,7 +44,6 @@ import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
-import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Security
@@ -121,7 +120,6 @@ fun DashboardScreen(
     pinnedOnly: Boolean,
     cards: List<SoundCardEntity>,
     onRetryRoot: () -> Unit,
-    onOpenDeveloperLink: () -> Unit,
     onOpenSettings: () -> Unit,
     onRequestOverlayPermission: () -> Unit,
     onToggleOverlay: () -> Unit,
@@ -154,7 +152,6 @@ fun DashboardScreen(
         TopBarSection(
             rootState = rootState,
             onRetryRoot = onRetryRoot,
-            onOpenDeveloperLink = onOpenDeveloperLink,
             onOpenSettings = onOpenSettings
         )
 
@@ -298,11 +295,9 @@ fun DashboardScreen(
 private fun TopBarSection(
     rootState: RootAccessState,
     onRetryRoot: () -> Unit,
-    onOpenDeveloperLink: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
     val badgeInteraction = remember { MutableInteractionSource() }
-    val webInteraction = remember { MutableInteractionSource() }
     val settingsInteraction = remember { MutableInteractionSource() }
 
     val badgeTargetColor = when (rootState) {
@@ -370,51 +365,23 @@ private fun TopBarSection(
                         )
                     }
                 }
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = "Md Jakariya Hasan",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MutedText,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                // Clean icon button that opens developer link with zero visible URL text
-                IconButton(
-                    onClick = onOpenDeveloperLink,
-                    interactionSource = webInteraction,
-                    modifier = Modifier
-                        .size(48.dp)
-                        .pressScale(webInteraction, pressedScale = 0.90f)
-                        .clip(CircleShape)
-                        .background(MutedCard)
-                        .testTag("developer_link_icon_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.Public,
-                        contentDescription = "Md Jakariya Hasan",
-                        tint = CyanVoice
-                    )
-                }
-
-                IconButton(
-                    onClick = onOpenSettings,
-                    interactionSource = settingsInteraction,
-                    modifier = Modifier
-                        .size(48.dp)
-                        .pressScale(settingsInteraction, pressedScale = 0.90f)
-                        .clip(CircleShape)
-                        .background(MutedCard)
-                        .testTag("open_settings_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.Settings,
-                        contentDescription = "Settings",
-                        tint = MaterialTheme.colorScheme.onSurface
-                    )
-                }
+            IconButton(
+                onClick = onOpenSettings,
+                interactionSource = settingsInteraction,
+                modifier = Modifier
+                    .size(48.dp)
+                    .pressScale(settingsInteraction, pressedScale = 0.90f)
+                    .clip(CircleShape)
+                    .background(MutedCard)
+                    .testTag("open_settings_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Settings,
+                    contentDescription = "Settings",
+                    tint = MaterialTheme.colorScheme.onSurface
+                )
             }
         }
     }

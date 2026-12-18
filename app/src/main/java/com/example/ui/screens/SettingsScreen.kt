@@ -35,7 +35,6 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Equalizer
 import androidx.compose.material.icons.filled.FolderZip
 import androidx.compose.material.icons.filled.Layers
-import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Upload
@@ -106,7 +105,6 @@ fun SettingsScreen(
     onImportVoicePackClick: () -> Unit,
     onConfirmMergePack: () -> Unit,
     onDismissPendingPack: () -> Unit,
-    onOpenDeveloperLink: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     BackHandler(onBack = onBack)
@@ -117,7 +115,6 @@ fun SettingsScreen(
     val overlayInteraction = remember { MutableInteractionSource() }
     val exportInteraction = remember { MutableInteractionSource() }
     val importInteraction = remember { MutableInteractionSource() }
-    val webInteraction = remember { MutableInteractionSource() }
 
     val rootStatusTarget = when (rootState) {
         RootAccessState.GRANTED -> EmeraldActive
@@ -647,50 +644,6 @@ fun SettingsScreen(
                         ),
                         modifier = Modifier.testTag("settings_normalize_switch")
                     )
-                }
-            }
-
-            // 4. Developer Attribution Card (Clean icon button with zero visible URL text)
-            Surface(
-                shape = RoundedCornerShape(18.dp),
-                color = MutedSurface,
-                border = BorderStroke(1.dp, MutedBorder),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "JRS FF Voice",
-                            style = MaterialTheme.typography.titleMedium
-                        )
-                        Text(
-                            text = "Developer: Md Jakariya Hasan",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MutedText
-                        )
-                    }
-                    IconButton(
-                        onClick = onOpenDeveloperLink,
-                        interactionSource = webInteraction,
-                        modifier = Modifier
-                            .size(48.dp)
-                            .pressScale(webInteraction, pressedScale = 0.90f)
-                            .clip(CircleShape)
-                            .background(MutedCard)
-                            .testTag("settings_developer_icon_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Public,
-                            contentDescription = "Md Jakariya Hasan",
-                            tint = CyanVoice
-                        )
-                    }
                 }
             }
         }

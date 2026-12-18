@@ -1,6 +1,6 @@
 {
   "name": "JRS FF Voice",
-  "description": "Root-only Free Fire soundboard and voice chat audio router with floating overlay panel by Md Jakariya Hasan.",
+  "description": "Root-only Free Fire soundboard and voice chat audio router with floating overlay panel.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

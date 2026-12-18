@@ -7,11 +7,13 @@ import androidx.lifecycle.viewModelScope
 import com.example.JrsVoiceApp
 import com.example.auth.KeyVerifyMessages
 import com.example.auth.KeyVerifyResult
+import com.example.auth.RemoteRuntimeConfig
 import com.example.backup.PackInspectResult
 import com.example.backup.ParsedVoicePack
 import com.example.data.db.SoundCardEntity
 import com.example.system.RootAccessState
 import com.example.system.RootAudioCapabilities
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -21,19 +23,22 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val container = (application as JrsVoiceApp).container
     private val prefs = container.prefs
+    private val sessionManager = container.sessionManager
+    private val authGuard = container.authGuard
     private val authApiClient = container.authApiClient
     private val repository = container.repository
     private val soundEngine = container.soundEngine
     private val rootChecker = container.rootChecker
 
-    val isAuthenticated: StateFlow<Boolean> = prefs.isAuthenticated
-    val savedAccessKey: StateFlow<String> = prefs.savedAccessKey
+    val isAuthenticated: StateFlow<Boolean> = sessionManager.isAuthorizedFlow
+    val runtimeConfig: StateFlow<RemoteRuntimeConfig?> = sessionManager.runtimeConfig
     val deviceUserId: String = prefs.deviceUserId
     val rootState: StateFlow<RootAccessState> = rootChecker.rootState
     val audioCapabilities: StateFlow<RootAudioCapabilities> = rootChecker.audioCapabilities
@@ -68,13 +73,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _isCheckingStatus = MutableStateFlow(false)
 
-    private val _authErrorMessage = MutableStateFlow(prefs.lastAuthNotice.value)
+    private val _authErrorMessage = MutableStateFlow<String?>(null)
     val authErrorMessage: StateFlow<String?> = _authErrorMessage.asStateFlow()
 
     private val _uiMessages = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val uiMessages: SharedFlow<String> = _uiMessages.asSharedFlow()
 
-    val allCards: StateFlow<List<SoundCardEntity>> = repository.cards.stateIn(
+    // Protected data: emits empty list unless a valid in-memory auth token & backend config exist
+    val allCards: StateFlow<List<SoundCardEntity>> = combine(
+        repository.cards,
+        isAuthenticated
+    ) { cards, authed ->
+        if (authed) cards else emptyList()
+    }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5000),
         initialValue = emptyList()
@@ -99,16 +110,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         viewModelScope.launch {
-            repository.ensureStarterClipsSeeded()
-            checkRootOnLaunch()
-            if (prefs.isAuthenticated.value) {
-                verifyActiveKeySession(silent = true)
+            sessionManager.sessionNotice.collect { notice ->
+                if (!notice.isNullOrBlank()) {
+                    soundEngine.shutdown()
+                    _authErrorMessage.value = notice
+                }
+            }
+        }
+        viewModelScope.launch {
+            while (isActive) {
+                delay(SESSION_WATCHDOG_INTERVAL_MS)
+                if (sessionManager.session.value != null && !authGuard.requireValidAccessOrLock { soundEngine.shutdown() }) {
+                    _authErrorMessage.value = KeyVerifyMessages.EXPIRED_KEY
+                }
             }
         }
     }
 
+    fun requireFreshLoginOnStart() {
+        soundEngine.shutdown()
+        sessionManager.clearSession(null)
+        _pendingVoicePack.value?.let { repository.cleanupPendingPack(it) }
+        _pendingVoicePack.value = null
+        _searchQuery.value = ""
+        _pinnedOnly.value = false
+        _authErrorMessage.value = null
+    }
+
     fun clearAuthError() {
         _authErrorMessage.value = null
+        sessionManager.clearNotice()
     }
 
     fun verifyAccessKey(keyCode: String) {
@@ -122,22 +153,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _isAuthLoading.value = true
             _authErrorMessage.value = null
+            sessionManager.clearNotice()
             try {
                 val result = withTimeoutOrNull(22_000L) {
-                    authApiClient.verifyKey(keyCode = trimmed, deviceId = prefs.deviceUserId)
+                    authApiClient.verifyAndStartSession(keyCode = trimmed, deviceId = prefs.deviceUserId)
                 } ?: KeyVerifyResult.NetworkError(KeyVerifyMessages.NETWORK_ERROR)
 
                 when (result) {
                     is KeyVerifyResult.Success -> {
-                        prefs.saveAuthenticatedSession(result.sessionToken, accessKey = trimmed)
                         _authErrorMessage.value = null
+                        repository.ensureStarterClipsSeeded()
                         checkRootOnLaunch()
                     }
                     is KeyVerifyResult.Rejected -> {
-                        if (prefs.savedAccessKey.value.trim() == trimmed) {
-                            prefs.clearSavedAccessKey()
-                        }
-                        prefs.clearAuthenticatedSession(result.message)
+                        soundEngine.shutdown()
+                        sessionManager.clearSession(result.message)
                         _authErrorMessage.value = result.message
                     }
                     is KeyVerifyResult.NetworkError -> {
@@ -151,34 +181,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun verifyActiveKeySession(silent: Boolean = true) {
-        if (!prefs.isAuthenticated.value || _isCheckingStatus.value) return
+        if (!authGuard.requireValidAccessOrLock { soundEngine.shutdown() } || _isCheckingStatus.value) {
+            return
+        }
         viewModelScope.launch {
             _isCheckingStatus.value = true
             try {
-                val currentSavedKey = prefs.savedAccessKey.value.trim()
-                if (currentSavedKey.isEmpty()) {
-                    // Require verifying a valid Key if migrating from an older non-Key session
-                    soundEngine.shutdown()
-                    prefs.clearAuthenticatedSession(noticeMessage = null)
-                    _authErrorMessage.value = null
-                    return@launch
-                }
-
                 val result = withTimeoutOrNull(20_000L) {
-                    authApiClient.verifyKey(keyCode = currentSavedKey, deviceId = prefs.deviceUserId)
+                    authApiClient.revalidateActiveSession()
                 } ?: KeyVerifyResult.NetworkError(KeyVerifyMessages.NETWORK_ERROR)
 
                 when (result) {
                     is KeyVerifyResult.Success -> {
-                        prefs.saveAuthenticatedSession(result.sessionToken, accessKey = currentSavedKey)
                         if (!silent) {
                             _uiMessages.tryEmit(KeyVerifyMessages.SESSION_ACTIVE)
                         }
                     }
                     is KeyVerifyResult.Rejected -> {
                         soundEngine.shutdown()
-                        prefs.clearSavedAccessKey()
-                        prefs.clearAuthenticatedSession(result.message)
+                        sessionManager.clearSession(result.message)
                         _authErrorMessage.value = result.message
                     }
                     is KeyVerifyResult.NetworkError -> {
@@ -194,15 +215,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun logout() {
-        soundEngine.shutdown()
-        prefs.clearAuthenticatedSession(noticeMessage = null)
-        _authErrorMessage.value = null
+        requireFreshLoginOnStart()
     }
 
     fun checkRootOnLaunch() {
+        if (!authGuard.hasValidAccess()) return
         viewModelScope.launch {
             val state = rootChecker.checkRootAccess()
-            if (state == RootAccessState.GRANTED) {
+            if (state == RootAccessState.GRANTED && authGuard.hasValidAccess()) {
                 soundEngine.enforceDefaultMicBlock()
             } else {
                 soundEngine.shutdown()
@@ -211,6 +231,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun reProbeAudioRoute() {
+        if (!requireProtectedAccess()) return
         viewModelScope.launch {
             val caps = rootChecker.probeAudioRoutingCapabilities()
             _uiMessages.tryEmit("Audio Route: ${caps.summaryLabel}")
@@ -218,22 +239,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setSearchQuery(query: String) {
+        if (!requireProtectedAccess()) return
         _searchQuery.value = query
     }
 
     fun setPinnedOnly(pinnedOnly: Boolean) {
+        if (!requireProtectedAccess()) return
         _pinnedOnly.value = pinnedOnly
     }
 
     fun updateVolume(vol: Float) {
+        if (!requireProtectedAccess()) return
         soundEngine.updateVolume(vol)
     }
 
     fun setNormalizeVolume(enabled: Boolean) {
+        if (!requireProtectedAccess()) return
         soundEngine.setNormalizeVolume(enabled)
     }
 
     fun setRootHalGuard(enabled: Boolean) {
+        if (!requireProtectedAccess()) return
         if (!rootChecker.isRootGranted) {
             _uiMessages.tryEmit("Root access via su is required.")
             return
@@ -249,7 +275,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setInjectionEnabled(enabled: Boolean) {
-        if (!prefs.isAuthenticated.value) return
+        if (!requireProtectedAccess()) return
         if (enabled && !rootChecker.isRootGranted) {
             _uiMessages.tryEmit("Root access via su is required for Voice Chat Injection.")
             return
@@ -258,7 +284,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleInjection() {
-        if (!prefs.isAuthenticated.value) return
+        if (!requireProtectedAccess()) return
         if (!rootChecker.isRootGranted) {
             _uiMessages.tryEmit("Root access via su is required for Voice Chat Injection.")
             return
@@ -267,7 +293,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setMyVoiceEnabled(enabled: Boolean) {
-        if (!prefs.isAuthenticated.value) return
+        if (!requireProtectedAccess()) return
         if (!rootChecker.isRootGranted) {
             _uiMessages.tryEmit("Root access via su is required to route live voice.")
             return
@@ -276,7 +302,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun playOrStopCard(card: SoundCardEntity) {
-        if (!prefs.isAuthenticated.value) return
+        if (!requireProtectedAccess()) return
         if (!rootChecker.isRootGranted) {
             _uiMessages.tryEmit("Root access via su is required to inject soundboard audio.")
             return
@@ -298,25 +324,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun togglePinned(card: SoundCardEntity) {
+        if (!requireProtectedAccess()) return
         viewModelScope.launch {
             repository.togglePinned(card)
         }
     }
 
     fun renameCard(cardId: Long, newTitle: String) {
+        if (!requireProtectedAccess()) return
         viewModelScope.launch {
             repository.renameCard(cardId, newTitle)
         }
     }
 
     fun deleteCard(card: SoundCardEntity) {
+        if (!requireProtectedAccess()) return
         viewModelScope.launch {
             repository.deleteCard(card)
         }
     }
 
     fun importMultipleAudio(uris: List<Uri>) {
-        if (uris.isEmpty()) return
+        if (!requireProtectedAccess() || uris.isEmpty()) return
         viewModelScope.launch {
             _isImporting.value = true
             try {
@@ -332,6 +361,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun importVideoAudio(uri: Uri) {
+        if (!requireProtectedAccess()) return
         viewModelScope.launch {
             _isImporting.value = true
             try {
@@ -347,6 +377,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateCardThumbnail(card: SoundCardEntity, imageUri: Uri?) {
+        if (!requireProtectedAccess()) return
         viewModelScope.launch {
             val ok = repository.setCardThumbnail(card, imageUri)
             if (imageUri != null && !ok) {
@@ -355,8 +386,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // Voice Pack Export & Merge Import
     fun exportVoicePack(targetUri: Uri) {
+        if (!requireProtectedAccess()) return
         viewModelScope.launch {
             _isPackBusy.value = true
             try {
@@ -373,6 +404,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun inspectVoicePack(sourceUri: Uri) {
+        if (!requireProtectedAccess()) return
         repository.cleanupPendingPack(_pendingVoicePack.value)
         _pendingVoicePack.value = null
         viewModelScope.launch {
@@ -398,6 +430,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun confirmMergeVoicePack() {
+        if (!requireProtectedAccess()) return
         val pack = _pendingVoicePack.value ?: return
         _pendingVoicePack.value = null
         viewModelScope.launch {
@@ -417,5 +450,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun dismissPendingVoicePack() {
         repository.cleanupPendingPack(_pendingVoicePack.value)
         _pendingVoicePack.value = null
+    }
+
+    private fun requireProtectedAccess(): Boolean {
+        return authGuard.requireValidAccessOrLock { expiredNotice ->
+            soundEngine.shutdown()
+            _authErrorMessage.value = expiredNotice
+        }
+    }
+
+    companion object {
+        private const val SESSION_WATCHDOG_INTERVAL_MS = 30_000L
     }
 }

@@ -27,7 +27,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -37,7 +36,6 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -49,7 +47,6 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Key
-import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -67,7 +64,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -99,29 +95,21 @@ import kotlinx.coroutines.delay
 @Composable
 fun LoginScreen(
     deviceUserId: String,
-    savedAccessKey: String,
     isLoading: Boolean,
     errorMessage: String?,
     onVerifyKeySubmit: (String) -> Unit,
     onGetKeyClick: () -> Unit,
     onClearError: () -> Unit,
     onCopyDeviceId: () -> Unit,
-    onOpenDeveloperLink: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    // Pre-fill previously verified valid Key so returning users can verify immediately
-    var accessKey by rememberSaveable { mutableStateOf(savedAccessKey) }
+    // Starts blank on every app launch so mandatory login is enforced
+    var accessKey by remember { mutableStateOf("") }
     var cardVisible by remember { mutableStateOf(false) }
     var copiedFeedback by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         cardVisible = true
-    }
-
-    LaunchedEffect(savedAccessKey) {
-        if (savedAccessKey.isNotEmpty() && accessKey.isEmpty()) {
-            accessKey = savedAccessKey
-        }
     }
 
     LaunchedEffect(copiedFeedback) {
@@ -134,9 +122,7 @@ fun LoginScreen(
     val clipboardManager = LocalClipboardManager.current
     val submitInteraction = remember { MutableInteractionSource() }
     val getKeyInteraction = remember { MutableInteractionSource() }
-    val webInteraction = remember { MutableInteractionSource() }
 
-    // Subtle dark-mode ambient glow pulse
     val infiniteTransition = rememberInfiniteTransition(label = "login_ambient_glow")
     val glowAlpha by infiniteTransition.animateFloat(
         initialValue = 0.14f,
@@ -150,8 +136,8 @@ fun LoginScreen(
 
     val cardBorderColor by animateColorAsState(
         targetValue = when {
-            !errorMessage.isNullOrBlank() -> SoftRedStop.copy(alpha = 0.65f)
-            else -> CyanVoice.copy(alpha = glowAlpha + 0.12f)
+            !errorMessage.isNullOrBlank() -> SoftRedStop.copy(alpha = 0.72f)
+            else -> CyanVoice.copy(alpha = glowAlpha + 0.14f)
         },
         animationSpec = tween(250),
         label = "login_card_border"
@@ -162,12 +148,12 @@ fun LoginScreen(
             .fillMaxSize()
             .background(DeepBg)
     ) {
-        // Ambient radial dark-mode glow canvas
+        // Dark-mode ambient glassmorphism glow backdrop
         Canvas(modifier = Modifier.fillMaxSize()) {
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(
-                        CyanVoice.copy(alpha = glowAlpha * 0.55f),
+                        CyanVoice.copy(alpha = glowAlpha * 0.58f),
                         Color.Transparent
                     ),
                     center = Offset(size.width * 0.22f, size.height * 0.24f),
@@ -191,52 +177,37 @@ fun LoginScreen(
         }
 
         Column(modifier = Modifier.fillMaxSize()) {
-            // Top bar with JRS FF Voice branding and icon-only website button (no visible URL text)
             Surface(
-                color = MutedSurface.copy(alpha = 0.92f),
-                border = BorderStroke(1.dp, MutedBorder),
+                color = MutedSurface.copy(alpha = 0.78f),
+                border = BorderStroke(1.dp, MutedBorder.copy(alpha = 0.75f)),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .statusBarsPadding()
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "JRS FF Voice",
-                            style = MaterialTheme.typography.titleLarge,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Text(
-                            text = "Md Jakariya Hasan",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MutedText,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-
-                    IconButton(
-                        onClick = onOpenDeveloperLink,
-                        interactionSource = webInteraction,
-                        modifier = Modifier
-                            .size(48.dp)
-                            .pressScale(webInteraction, pressedScale = 0.90f)
-                            .clip(CircleShape)
-                            .background(MutedCard)
-                            .testTag("login_developer_link_button")
+                    Text(
+                        text = "JRS FF Voice",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = CyanVoice.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, CyanVoice.copy(alpha = 0.5f))
                     ) {
-                        Icon(
-                            imageVector = Icons.Filled.Public,
-                            contentDescription = "Md Jakariya Hasan",
-                            tint = CyanVoice
+                        Text(
+                            text = "SECURE ACCESS",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = CyanVoice,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
                         )
                     }
                 }
@@ -260,7 +231,7 @@ fun LoginScreen(
                 ) {
                     Surface(
                         shape = RoundedCornerShape(24.dp),
-                        color = MutedSurface.copy(alpha = 0.95f),
+                        color = MutedSurface.copy(alpha = 0.84f),
                         border = BorderStroke(1.dp, cardBorderColor),
                         modifier = Modifier
                             .fillMaxWidth()
@@ -291,7 +262,7 @@ fun LoginScreen(
                                 ) {
                                     Icon(
                                         imageVector = Icons.Filled.Key,
-                                        contentDescription = "JRS FF Voice Key Verification",
+                                        contentDescription = "Access Verification",
                                         tint = CyanVoice,
                                         modifier = Modifier.size(24.dp)
                                     )
@@ -304,17 +275,16 @@ fun LoginScreen(
                                         color = MaterialTheme.colorScheme.onSurface
                                     )
                                     Text(
-                                        text = "প্রবেশ করতে আপনার ভ্যালিড Key দিন",
+                                        text = "প্রবেশ করতে আপনার ভ্যালিড Key বা পাসওয়ার্ড দিন",
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = MutedText
                                     )
                                 }
                             }
 
-                            // Persistent Device ID copy row
                             Surface(
                                 shape = RoundedCornerShape(12.dp),
-                                color = MutedCard,
+                                color = MutedCard.copy(alpha = 0.85f),
                                 border = BorderStroke(1.dp, MutedBorder),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
@@ -358,7 +328,6 @@ fun LoginScreen(
                                 }
                             }
 
-                            // Key Input Field with 1-tap Paste action
                             OutlinedTextField(
                                 value = accessKey,
                                 onValueChange = {
@@ -367,7 +336,7 @@ fun LoginScreen(
                                         onClearError()
                                     }
                                 },
-                                label = { Text("Access Key") },
+                                label = { Text("Access Key / Password") },
                                 placeholder = { Text("আপনার Key লিখুন বা পেস্ট করুন", color = MutedText) },
                                 singleLine = true,
                                 enabled = !isLoading,
@@ -405,8 +374,8 @@ fun LoginScreen(
                                 colors = OutlinedTextFieldDefaults.colors(
                                     focusedBorderColor = CyanVoice,
                                     unfocusedBorderColor = MutedBorder,
-                                    focusedContainerColor = MutedCard,
-                                    unfocusedContainerColor = MutedCard,
+                                    focusedContainerColor = MutedCard.copy(alpha = 0.85f),
+                                    unfocusedContainerColor = MutedCard.copy(alpha = 0.85f),
                                     focusedLabelColor = CyanVoice
                                 ),
                                 modifier = Modifier
@@ -414,7 +383,6 @@ fun LoginScreen(
                                     .testTag("login_key_input")
                             )
 
-                            // Friendly Bengali Key error banner
                             AnimatedVisibility(
                                 visible = !errorMessage.isNullOrBlank(),
                                 enter = fadeIn(tween(180)) + expandVertically(tween(200)),
@@ -441,7 +409,7 @@ fun LoginScreen(
                                         )
                                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                             Text(
-                                                text = "Key যাচাই সমস্যা",
+                                                text = "লগইন / ভেরিফিকেশন সমস্যা",
                                                 style = MaterialTheme.typography.labelLarge,
                                                 color = SoftRedStop
                                             )
@@ -455,7 +423,6 @@ fun LoginScreen(
                                 }
                             }
 
-                            // Primary Verify / Login Button
                             Button(
                                 onClick = { onVerifyKeySubmit(accessKey) },
                                 interactionSource = submitInteraction,
@@ -490,7 +457,7 @@ fun LoginScreen(
                                             )
                                             Spacer(modifier = Modifier.width(10.dp))
                                             Text(
-                                                text = "Key যাচাই করা হচ্ছে...",
+                                                text = "সেশন যাচাই করা হচ্ছে...",
                                                 fontWeight = FontWeight.Bold
                                             )
                                         } else {
@@ -509,7 +476,6 @@ fun LoginScreen(
                                 }
                             }
 
-                            // Get Key Button -> opens https://jrs-ff-voice-server.vercel.app in default browser
                             OutlinedButton(
                                 onClick = onGetKeyClick,
                                 interactionSource = getKeyInteraction,

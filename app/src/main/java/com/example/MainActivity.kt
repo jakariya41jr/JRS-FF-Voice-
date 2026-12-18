@@ -41,8 +41,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.example.auth.AuthApiClient
 import com.example.data.db.SoundCardEntity
+import com.example.network.BackendConfig
 import com.example.overlay.FloatingOverlayService
 import com.example.system.RootAccessState
 import com.example.ui.MainViewModel
@@ -56,6 +56,11 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (savedInstanceState == null) {
+            // Mandatory fresh login on every app start/onCreate
+            stopService(Intent(this, FloatingOverlayService::class.java))
+            viewModel.requireFreshLoginOnStart()
+        }
         enableEdgeToEdge()
         setContent {
             JrsFfVoiceRoot(viewModel = viewModel)
@@ -77,7 +82,7 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
     val snackbarHostState = remember { SnackbarHostState() }
 
     val isAuthenticated by viewModel.isAuthenticated.collectAsStateWithLifecycle()
-    val savedAccessKey by viewModel.savedAccessKey.collectAsStateWithLifecycle()
+    val runtimeConfig by viewModel.runtimeConfig.collectAsStateWithLifecycle()
     val isAuthLoading by viewModel.isAuthLoading.collectAsStateWithLifecycle()
     val authErrorMessage by viewModel.authErrorMessage.collectAsStateWithLifecycle()
 
@@ -101,6 +106,7 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
     val allCards by viewModel.allCards.collectAsStateWithLifecycle()
     val cards by viewModel.filteredCards.collectAsStateWithLifecycle()
 
+    val hasAuthorizedSession = isAuthenticated && runtimeConfig?.validated == true && runtimeConfig?.banned == false
     var showSettings by remember { mutableStateOf(false) }
     var thumbnailTargetCard by remember { mutableStateOf<SoundCardEntity?>(null) }
 
@@ -110,12 +116,12 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
         )
     }
 
-    DisposableEffect(lifecycleOwner, isAuthenticated) {
+    DisposableEffect(lifecycleOwner, hasAuthorizedSession) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 hasOverlayPermission =
                     Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)
-                if (isAuthenticated) {
+                if (hasAuthorizedSession) {
                     viewModel.verifyActiveKeySession(silent = true)
                 }
             }
@@ -124,8 +130,8 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    LaunchedEffect(isAuthenticated) {
-        if (!isAuthenticated) {
+    LaunchedEffect(hasAuthorizedSession) {
+        if (!hasAuthorizedSession) {
             showSettings = false
             context.stopService(Intent(context, FloatingOverlayService::class.java))
         }
@@ -208,7 +214,7 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
     }
 
     fun toggleFloatingPanel() {
-        if (!isAuthenticated || rootState != RootAccessState.GRANTED) return
+        if (!hasAuthorizedSession || rootState != RootAccessState.GRANTED) return
         val serviceIntent = Intent(context, FloatingOverlayService::class.java)
         if (isOverlayRunning) {
             context.stopService(serviceIntent)
@@ -229,13 +235,8 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
         ContextCompat.startForegroundService(context, serviceIntent)
     }
 
-    fun openDeveloperWebsite() {
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://Jakariya41jr.xyz"))
-        runCatching { context.startActivity(intent) }
-    }
-
     fun openGetKeyWebsite() {
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(AuthApiClient.GET_KEY_URL))
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(BackendConfig.getKeyPortalUrl))
         runCatching { context.startActivity(intent) }
     }
 
@@ -246,7 +247,7 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
             snackbarHost = { SnackbarHost(hostState = snackbarHostState) }
         ) { innerPadding ->
             AnimatedContent(
-                targetState = if (!isAuthenticated) "login" else if (showSettings) "settings" else "dashboard",
+                targetState = if (!hasAuthorizedSession) "login" else if (showSettings) "settings" else "dashboard",
                 transitionSpec = {
                     if (targetState == "settings") {
                         (slideInHorizontally(tween(220)) { it / 4 } + fadeIn(tween(200)))
@@ -261,11 +262,10 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
                 label = "screen_transition",
                 modifier = Modifier.padding(innerPadding)
             ) { routeKey ->
-                when (routeKey) {
-                    "login" -> {
+                when {
+                    !hasAuthorizedSession || routeKey == "login" -> {
                         LoginScreen(
                             deviceUserId = viewModel.deviceUserId,
-                            savedAccessKey = savedAccessKey,
                             isLoading = isAuthLoading,
                             errorMessage = authErrorMessage,
                             onVerifyKeySubmit = viewModel::verifyAccessKey,
@@ -273,11 +273,10 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
                             onClearError = viewModel::clearAuthError,
                             onCopyDeviceId = {
                                 snackbarHostState.currentSnackbarData?.dismiss()
-                            },
-                            onOpenDeveloperLink = ::openDeveloperWebsite
+                            }
                         )
                     }
-                    "settings" -> {
+                    routeKey == "settings" -> {
                         SettingsScreen(
                             rootState = rootState,
                             audioCapabilities = audioCapabilities,
@@ -306,60 +305,58 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
                                 importPackLauncher.launch(arrayOf("*/*"))
                             },
                             onConfirmMergePack = viewModel::confirmMergeVoicePack,
-                            onDismissPendingPack = viewModel::dismissPendingVoicePack,
-                            onOpenDeveloperLink = ::openDeveloperWebsite
+                            onDismissPendingPack = viewModel::dismissPendingVoicePack
                         )
                     }
                     else -> {
-                    DashboardScreen(
-                        rootState = rootState,
-                        injectionStatus = injectionStatus,
-                        hasOverlayPermission = hasOverlayPermission,
-                        isOverlayRunning = isOverlayRunning,
-                        myVoiceEnabled = myVoiceEnabled,
-                        routeState = routeState,
-                        playingCardId = playingCardId,
-                        playingCardTitle = playingCardTitle,
-                        playbackProgress = playbackProgress,
-                        volume = volume,
-                        normalizeVolume = normalizeVolume,
-                        isImporting = isImporting,
-                        searchQuery = searchQuery,
-                        pinnedOnly = pinnedOnly,
-                        cards = cards,
-                        onRetryRoot = viewModel::checkRootOnLaunch,
-                        onOpenDeveloperLink = ::openDeveloperWebsite,
-                        onOpenSettings = { showSettings = true },
-                        onRequestOverlayPermission = ::requestOverlayPermission,
-                        onToggleOverlay = ::toggleFloatingPanel,
-                        onToggleInjection = viewModel::toggleInjection,
-                        onMyVoiceChange = viewModel::setMyVoiceEnabled,
-                        onStopAll = viewModel::stopAll,
-                        onVolumeChange = viewModel::updateVolume,
-                        onImportAudioFilesClick = {
-                            multiAudioPickerLauncher.launch(
-                                arrayOf("audio/mpeg", "audio/ogg", "audio/wav", "audio/x-wav", "audio/*")
-                            )
-                        },
-                        onExtractVideoAudioClick = {
-                            videoPickerLauncher.launch(arrayOf("video/*"))
-                        },
-                        onSearchChange = viewModel::setSearchQuery,
-                        onPinnedFilterChange = viewModel::setPinnedOnly,
-                        onPlayStopCard = viewModel::playOrStopCard,
-                        onTogglePinCard = viewModel::togglePinned,
-                        onPickCardThumbnail = { card ->
-                            thumbnailTargetCard = card
-                            thumbnailPickerLauncher.launch(
-                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                            )
-                        },
-                        onClearCardThumbnail = { card ->
-                            viewModel.updateCardThumbnail(card, null)
-                        },
-                        onRenameCard = viewModel::renameCard,
-                        onDeleteCard = viewModel::deleteCard
-                    )
+                        DashboardScreen(
+                            rootState = rootState,
+                            injectionStatus = injectionStatus,
+                            hasOverlayPermission = hasOverlayPermission,
+                            isOverlayRunning = isOverlayRunning,
+                            myVoiceEnabled = myVoiceEnabled,
+                            routeState = routeState,
+                            playingCardId = playingCardId,
+                            playingCardTitle = playingCardTitle,
+                            playbackProgress = playbackProgress,
+                            volume = volume,
+                            normalizeVolume = normalizeVolume,
+                            isImporting = isImporting,
+                            searchQuery = searchQuery,
+                            pinnedOnly = pinnedOnly,
+                            cards = cards,
+                            onRetryRoot = viewModel::checkRootOnLaunch,
+                            onOpenSettings = { showSettings = true },
+                            onRequestOverlayPermission = ::requestOverlayPermission,
+                            onToggleOverlay = ::toggleFloatingPanel,
+                            onToggleInjection = viewModel::toggleInjection,
+                            onMyVoiceChange = viewModel::setMyVoiceEnabled,
+                            onStopAll = viewModel::stopAll,
+                            onVolumeChange = viewModel::updateVolume,
+                            onImportAudioFilesClick = {
+                                multiAudioPickerLauncher.launch(
+                                    arrayOf("audio/mpeg", "audio/ogg", "audio/wav", "audio/x-wav", "audio/*")
+                                )
+                            },
+                            onExtractVideoAudioClick = {
+                                videoPickerLauncher.launch(arrayOf("video/*"))
+                            },
+                            onSearchChange = viewModel::setSearchQuery,
+                            onPinnedFilterChange = viewModel::setPinnedOnly,
+                            onPlayStopCard = viewModel::playOrStopCard,
+                            onTogglePinCard = viewModel::togglePinned,
+                            onPickCardThumbnail = { card ->
+                                thumbnailTargetCard = card
+                                thumbnailPickerLauncher.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                )
+                            },
+                            onClearCardThumbnail = { card ->
+                                viewModel.updateCardThumbnail(card, null)
+                            },
+                            onRenameCard = viewModel::renameCard,
+                            onDeleteCard = viewModel::deleteCard
+                        )
                     }
                 }
             }

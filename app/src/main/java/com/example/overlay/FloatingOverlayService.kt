@@ -106,7 +106,7 @@ class FloatingOverlayService : Service() {
         }
 
         val container = (application as JrsVoiceApp).container
-        if (!container.prefs.isAuthenticated.value || !container.rootChecker.isRootGranted) {
+        if (!container.authGuard.requireValidAccessOrLock() || !container.rootChecker.isRootGranted) {
             container.soundEngine.shutdown()
             stopSelf()
             return START_NOT_STICKY
@@ -582,7 +582,7 @@ class FloatingOverlayService : Service() {
         val engine = container.soundEngine
 
         scope.launch {
-            container.prefs.isAuthenticated.collect { authed ->
+            container.sessionManager.isAuthorizedFlow.collect { authed ->
                 if (!authed) {
                     engine.shutdown()
                     stopSelf()
@@ -937,7 +937,12 @@ class FloatingOverlayService : Service() {
                 }
                 attachPressScale(this, 0.94f)
                 setOnClickListener {
-                    engine.playOrStopCard(card)
+                    if (container.authGuard.requireValidAccessOrLock()) {
+                        engine.playOrStopCard(card)
+                    } else {
+                        engine.shutdown()
+                        stopSelf()
+                    }
                 }
             }
 
