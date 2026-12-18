@@ -19,3 +19,28 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+
+# Native JNI Security Bridge (libjrs_core.so)
+-keep class com.example.security.NativeSecurityBridge {
+    native <methods>;
+    *;
+}
+-keep class com.example.security.** { *; }
+
+# Auth & Session models
+-keep class com.example.auth.AuthSession { *; }
+-keep class com.example.auth.RemoteRuntimeConfig { *; }
+-keep class com.example.auth.DynamicLinks { *; }
+
+# Room entities & DAOs (including custom folders)
+-keep class com.example.data.db.SoundCardEntity { *; }
+-keep class com.example.data.db.SoundFolderEntity { *; }
+-keep class com.example.data.db.SoundCardFolderCrossRef { *; }
+-keep class * extends androidx.room.RoomDatabase { *; }
+
+# Shizuku / Root privileged processes
+-keep class com.example.system.** { *; }
+-keep class com.example.audio.RootAudioPolicyProcess { *; }
+-keep class rikka.shizuku.** { *; }
+-keep class moe.shizuku.** { *; }
+

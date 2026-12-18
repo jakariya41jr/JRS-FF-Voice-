@@ -12,6 +12,8 @@ import com.example.auth.RemoteRuntimeConfig
 import com.example.backup.PackInspectResult
 import com.example.backup.ParsedVoicePack
 import com.example.data.db.SoundCardEntity
+import com.example.data.db.SoundFolderEntity
+import com.example.data.repository.LibraryFilterHelper
 import com.example.system.ActivePrivilegeBackend
 import com.example.system.PrivilegeModePreference
 import com.example.system.RootAccessState
@@ -71,6 +73,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _pinnedOnly = MutableStateFlow(false)
     val pinnedOnly: StateFlow<Boolean> = _pinnedOnly.asStateFlow()
 
+    private val _selectedFolderId = MutableStateFlow<Long?>(null)
+    val selectedFolderId: StateFlow<Long?> = _selectedFolderId.asStateFlow()
+
     private val _isImporting = MutableStateFlow(false)
     val isImporting: StateFlow<Boolean> = _isImporting.asStateFlow()
 
@@ -111,17 +116,60 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         initialValue = emptyList()
     )
 
+    val folders: StateFlow<List<SoundFolderEntity>> = combine(
+        repository.folders,
+        isAuthenticated
+    ) { list, authed ->
+        if (authed) list else emptyList()
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList()
+    )
+
+    val cardToFolderIds: StateFlow<Map<Long, Set<Long>>> = combine(
+        repository.folderCrossRefs,
+        isAuthenticated
+    ) { refs, authed ->
+        if (authed) LibraryFilterHelper.buildCardToFolderMap(refs) else emptyMap()
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyMap()
+    )
+
+    val folderToCardCount: StateFlow<Map<Long, Int>> = combine(
+        repository.folderCrossRefs,
+        allCards
+    ) { refs, cards ->
+        if (cards.isEmpty() || refs.isEmpty()) {
+            emptyMap()
+        } else {
+            LibraryFilterHelper.buildFolderCounts(
+                refs = refs,
+                validCardIds = cards.mapTo(HashSet(cards.size)) { it.id }
+            )
+        }
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyMap()
+    )
+
     val filteredCards: StateFlow<List<SoundCardEntity>> = combine(
         allCards,
         _searchQuery,
-        _pinnedOnly
-    ) { cards, query, onlyPinned ->
-        val q = query.trim().lowercase()
-        cards.filter { card ->
-            val matchesPin = !onlyPinned || card.isPinned
-            val matchesQuery = q.isEmpty() || card.title.lowercase().contains(q)
-            matchesPin && matchesQuery
-        }
+        _pinnedOnly,
+        _selectedFolderId,
+        cardToFolderIds
+    ) { cards, query, onlyPinned, folderId, mapping ->
+        LibraryFilterHelper.filterCards(
+            cards = cards,
+            searchQuery = query,
+            pinnedOnly = onlyPinned,
+            selectedFolderId = folderId,
+            cardToFolderIds = mapping
+        )
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5000),
@@ -186,6 +234,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _pendingVoicePack.value = null
         _searchQuery.value = ""
         _pinnedOnly.value = false
+        _selectedFolderId.value = null
         _authErrorMessage.value = null
     }
 
@@ -343,6 +392,53 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setPinnedOnly(pinnedOnly: Boolean) {
         if (!requireProtectedAccess()) return
         _pinnedOnly.value = pinnedOnly
+    }
+
+    fun selectFolder(folderId: Long?) {
+        if (!requireProtectedAccess()) return
+        _selectedFolderId.value = if (_selectedFolderId.value == folderId) null else folderId
+    }
+
+    fun resetLibraryFilters() {
+        if (!requireProtectedAccess()) return
+        _pinnedOnly.value = false
+        _selectedFolderId.value = null
+    }
+
+    fun createFolder(name: String, colorIndex: Int, assignToCardId: Long? = null) {
+        if (!requireProtectedAccess()) return
+        val clean = name.trim()
+        if (clean.isEmpty()) return
+        viewModelScope.launch {
+            val newId = repository.createFolder(clean, colorIndex)
+            if (newId > 0L && assignToCardId != null) {
+                repository.setCardInFolder(assignToCardId, newId, included = true)
+            }
+        }
+    }
+
+    fun renameFolder(folderId: Long, newName: String) {
+        if (!requireProtectedAccess()) return
+        viewModelScope.launch {
+            repository.renameFolder(folderId, newName)
+        }
+    }
+
+    fun deleteFolder(folderId: Long) {
+        if (!requireProtectedAccess()) return
+        if (_selectedFolderId.value == folderId) {
+            _selectedFolderId.value = null
+        }
+        viewModelScope.launch {
+            repository.deleteFolder(folderId)
+        }
+    }
+
+    fun setCardInFolder(cardId: Long, folderId: Long, included: Boolean) {
+        if (!requireProtectedAccess()) return
+        viewModelScope.launch {
+            repository.setCardInFolder(cardId, folderId, included)
+        }
     }
 
     fun updateVolume(vol: Float) {

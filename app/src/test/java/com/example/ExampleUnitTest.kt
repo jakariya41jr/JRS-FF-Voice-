@@ -219,19 +219,14 @@ class ExampleUnitTest {
 
     @Test
     fun `key verify mapper handles valid invalid expired banned device limit and network errors cleanly`() {
-        val ok = com.example.auth.KeyVerifyMapper.evaluateResponse(
-            com.example.auth.ParsedKeyResponse(
-                httpCode = 200,
-                ok = true,
-                valid = true,
-                token = "srv_tok_abc",
-                durationHours = 24,
-                maxDevices = 1,
-                message = "Key verified"
-            ),
+        val ops = TestSecurityCoreOps()
+        val ok = com.example.auth.KeyVerifyMapper.evaluateRawResponse(
+            httpCode = 200,
+            rawBody = """{"ok":true,"valid":true,"token":"srv_tok_abc","durationHours":24,"maxDevices":1,"message":"Key verified"}""",
             fallbackCredential = "JRS-AUTO-1234",
             deviceHash = "dev_1",
-            nowMillis = 1_000_000L
+            nowMillis = 1_000_000L,
+            ops = ops
         )
         assertTrue(ok is com.example.auth.KeyVerifyResult.Success)
         val success = ok as com.example.auth.KeyVerifyResult.Success
@@ -240,13 +235,10 @@ class ExampleUnitTest {
         assertTrue(success.session.isValid(1_000_000L))
         assertFalse(success.session.isValid(1_000_000L + 24 * 3_600_000L + 1))
 
-        val invalid = com.example.auth.KeyVerifyMapper.evaluateResponse(
-            com.example.auth.ParsedKeyResponse(
-                httpCode = 200,
-                ok = false,
-                valid = false,
-                message = "Key invalid ba inactive"
-            )
+        val invalid = com.example.auth.KeyVerifyMapper.evaluateRawResponse(
+            httpCode = 200,
+            rawBody = """{"ok":false,"valid":false,"message":"Key invalid ba inactive"}""",
+            ops = ops
         )
         assertTrue(invalid is com.example.auth.KeyVerifyResult.Rejected)
         assertEquals(
@@ -255,13 +247,10 @@ class ExampleUnitTest {
         )
         assertTrue(invalid.shouldClearSavedKey)
 
-        val expired = com.example.auth.KeyVerifyMapper.evaluateResponse(
-            com.example.auth.ParsedKeyResponse(
-                httpCode = 200,
-                ok = false,
-                valid = false,
-                message = "Key expired"
-            )
+        val expired = com.example.auth.KeyVerifyMapper.evaluateRawResponse(
+            httpCode = 200,
+            rawBody = """{"ok":false,"valid":false,"message":"Key expired"}""",
+            ops = ops
         )
         assertTrue(expired is com.example.auth.KeyVerifyResult.Rejected)
         assertEquals(
@@ -270,14 +259,10 @@ class ExampleUnitTest {
         )
         assertTrue(expired.shouldClearSavedKey)
 
-        val limit = com.example.auth.KeyVerifyMapper.evaluateResponse(
-            com.example.auth.ParsedKeyResponse(
-                httpCode = 403,
-                ok = false,
-                valid = false,
-                deviceMismatch = true,
-                message = "Used on another device"
-            )
+        val limit = com.example.auth.KeyVerifyMapper.evaluateRawResponse(
+            httpCode = 403,
+            rawBody = """{"ok":false,"valid":false,"deviceMismatch":true,"message":"Used on another device"}""",
+            ops = ops
         )
         assertTrue(limit is com.example.auth.KeyVerifyResult.Rejected)
         assertEquals(
@@ -286,13 +271,10 @@ class ExampleUnitTest {
         )
         assertTrue(limit.shouldClearSavedKey)
 
-        val banned = com.example.auth.KeyVerifyMapper.evaluateResponse(
-            com.example.auth.ParsedKeyResponse(
-                httpCode = 403,
-                ok = false,
-                banned = true,
-                message = "Device banned"
-            )
+        val banned = com.example.auth.KeyVerifyMapper.evaluateRawResponse(
+            httpCode = 403,
+            rawBody = """{"ok":false,"banned":true,"message":"Device banned"}""",
+            ops = ops
         )
         assertTrue(banned is com.example.auth.KeyVerifyResult.Rejected)
         assertEquals(
@@ -300,11 +282,10 @@ class ExampleUnitTest {
             (banned as com.example.auth.KeyVerifyResult.Rejected).message
         )
 
-        val network = com.example.auth.KeyVerifyMapper.evaluateResponse(
-            com.example.auth.ParsedKeyResponse(
-                httpCode = 500,
-                message = "Internal Server Error"
-            )
+        val network = com.example.auth.KeyVerifyMapper.evaluateRawResponse(
+            httpCode = 500,
+            rawBody = """{"message":"Internal Server Error"}""",
+            ops = ops
         )
         assertTrue(network is com.example.auth.KeyVerifyResult.NetworkError)
         assertEquals(
@@ -315,7 +296,8 @@ class ExampleUnitTest {
 
     @Test
     fun `session manager auth guard and network interceptors enforce token and expire cleanly`() {
-        val sessionManager = com.example.auth.SessionManager()
+        val ops = TestSecurityCoreOps()
+        val sessionManager = com.example.auth.SessionManager(coreOps = ops)
         val authGuard = com.example.auth.AuthGuard(sessionManager)
 
         // Starts unauthenticated with zero persistent auto-login
@@ -347,8 +329,8 @@ class ExampleUnitTest {
         var capturedCustomHeader: String? = null
         var invalidatedNotice: String? = null
 
-        val tokenInterceptor = com.example.network.AuthTokenInterceptor(sessionManager)
-        val enforcementInterceptor = com.example.network.SessionEnforcementInterceptor(sessionManager) {
+        val tokenInterceptor = com.example.network.AuthTokenInterceptor(sessionManager, ops)
+        val enforcementInterceptor = com.example.network.SessionEnforcementInterceptor(sessionManager, ops) {
             invalidatedNotice = it
         }
 
@@ -385,6 +367,7 @@ class ExampleUnitTest {
 
     @Test
     fun `device fingerprint computes deterministic sha256 hash across reinstalls and separates distinct devices`() {
+        val ops = TestSecurityCoreOps()
         val hashA1 = com.example.auth.DeviceFingerprint.computeHardwareHash(
             board = "kona",
             brand = "Redmi",
@@ -392,7 +375,8 @@ class ExampleUnitTest {
             hardware = "qcom",
             model = "M2012K11AG",
             manufacturer = "Xiaomi",
-            androidId = "9774d56d682e549c"
+            androidId = "9774d56d682e549c",
+            ops = ops
         )
         val hashA2 = com.example.auth.DeviceFingerprint.computeHardwareHash(
             board = " KONA ",
@@ -401,7 +385,8 @@ class ExampleUnitTest {
             hardware = "qcom",
             model = "m2012k11ag",
             manufacturer = "xiaomi",
-            androidId = "9774D56D682E549C"
+            androidId = "9774D56D682E549C",
+            ops = ops
         )
         val hashOtherDevice = com.example.auth.DeviceFingerprint.computeHardwareHash(
             board = "kona",
@@ -410,7 +395,8 @@ class ExampleUnitTest {
             hardware = "qcom",
             model = "M2012K11AG",
             manufacturer = "Xiaomi",
-            androidId = "1122334455667788"
+            androidId = "1122334455667788",
+            ops = ops
         )
         assertEquals(64, hashA1.length)
         assertEquals(hashA1, hashA2)
@@ -556,5 +542,43 @@ class ExampleUnitTest {
             com.example.system.PrivilegeModePreference.ROOT,
             com.example.system.PrivilegeModePreference.fromKey("root")
         )
+    }
+
+    @Test
+    fun `library filter helper combines search pinned and custom folders accurately`() {
+        val c1 = com.example.data.db.SoundCardEntity(
+            id = 1L, title = "Rush Signal", filePath = "/a.wav", format = "WAV", isPinned = true
+        )
+        val c2 = com.example.data.db.SoundCardEntity(
+            id = 2L, title = "Booyah Drop", filePath = "/b.mp3", format = "MP3", isPinned = false
+        )
+        val c3 = com.example.data.db.SoundCardEntity(
+            id = 3L, title = "Funny Rush Laugh", filePath = "/c.ogg", format = "OGG", isPinned = true
+        )
+        val cards = listOf(c1, c2, c3)
+        val refs = listOf(
+            com.example.data.db.SoundCardFolderCrossRef(cardId = 1L, folderId = 10L),
+            com.example.data.db.SoundCardFolderCrossRef(cardId = 2L, folderId = 10L),
+            com.example.data.db.SoundCardFolderCrossRef(cardId = 3L, folderId = 10L),
+            com.example.data.db.SoundCardFolderCrossRef(cardId = 3L, folderId = 20L),
+            com.example.data.db.SoundCardFolderCrossRef(cardId = 999L, folderId = 10L)
+        )
+        val mapping = com.example.data.repository.LibraryFilterHelper.buildCardToFolderMap(refs)
+        val counts = com.example.data.repository.LibraryFilterHelper.buildFolderCounts(refs, setOf(1L, 2L, 3L))
+
+        assertEquals(setOf(10L, 20L), mapping[3L])
+        assertEquals(3, counts[10L])
+        assertEquals(1, counts[20L])
+
+        // All sounds remains complete even with folder memberships
+        val all = com.example.data.repository.LibraryFilterHelper.filterCards(cards, "", false, null, mapping)
+        assertEquals(listOf(1L, 2L, 3L), all.map { it.id })
+
+        // Folder + Pin + Search combine cleanly
+        val combined = com.example.data.repository.LibraryFilterHelper.filterCards(cards, "rush", true, 10L, mapping)
+        assertEquals(listOf(1L, 3L), combined.map { it.id })
+
+        val folderAndQuery = com.example.data.repository.LibraryFilterHelper.filterCards(cards, "ogg", true, 20L, mapping)
+        assertEquals(listOf(3L), folderAndQuery.map { it.id })
     }
 }

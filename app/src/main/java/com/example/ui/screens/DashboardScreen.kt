@@ -11,11 +11,15 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -33,6 +37,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -40,7 +45,11 @@ import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CreateNewFolder
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Equalizer
+import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Mic
@@ -92,9 +101,13 @@ import com.example.audio.AudioRouteState
 import com.example.audio.InjectionMode
 import com.example.audio.InjectionStatus
 import com.example.data.db.SoundCardEntity
+import com.example.data.db.SoundFolderEntity
 import com.example.system.ActivePrivilegeBackend
 import com.example.system.RootAccessState
 import com.example.system.ShizukuServiceStatus
+import com.example.ui.components.AssignFoldersDialog
+import com.example.ui.components.DeleteFolderDialog
+import com.example.ui.components.FolderEditorDialog
 import com.example.ui.components.SoundGridCard
 import com.example.ui.components.pressScale
 import com.example.ui.theme.AmberHighlight
@@ -106,6 +119,7 @@ import com.example.ui.theme.MutedSurface
 import com.example.ui.theme.MutedText
 import com.example.ui.theme.SoftRedStop
 import com.example.ui.theme.VioletPlaying
+import com.example.ui.theme.folderAccentColor
 import kotlin.math.roundToInt
 
 @Composable
@@ -126,6 +140,10 @@ fun DashboardScreen(
     isImporting: Boolean,
     searchQuery: String,
     pinnedOnly: Boolean,
+    folders: List<SoundFolderEntity>,
+    selectedFolderId: Long?,
+    cardToFolderIds: Map<Long, Set<Long>>,
+    folderToCardCount: Map<Long, Int>,
     cards: List<SoundCardEntity>,
     onRetryRoot: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -140,6 +158,12 @@ fun DashboardScreen(
     onExtractVideoAudioClick: () -> Unit,
     onSearchChange: (String) -> Unit,
     onPinnedFilterChange: (Boolean) -> Unit,
+    onResetFilters: () -> Unit,
+    onSelectFolder: (Long?) -> Unit,
+    onCreateFolder: (name: String, colorIndex: Int, assignToCardId: Long?) -> Unit,
+    onRenameFolder: (folderId: Long, newName: String) -> Unit,
+    onDeleteFolder: (folderId: Long) -> Unit,
+    onSetCardInFolder: (cardId: Long, folderId: Long, included: Boolean) -> Unit,
     onPlayStopCard: (SoundCardEntity) -> Unit,
     onTogglePinCard: (SoundCardEntity) -> Unit,
     onPickCardThumbnail: (SoundCardEntity) -> Unit,
@@ -153,6 +177,16 @@ fun DashboardScreen(
     var renameInput by remember { mutableStateOf("") }
     var showAddAudioDialog by remember { mutableStateOf(false) }
     var dismissNonRootNotice by remember { mutableStateOf(false) }
+
+    var showCreateFolderDialog by remember { mutableStateOf(false) }
+    var pendingAssignCardIdForNewFolder by remember { mutableStateOf<Long?>(null) }
+    var renamingFolder by remember { mutableStateOf<SoundFolderEntity?>(null) }
+    var deletingFolder by remember { mutableStateOf<SoundFolderEntity?>(null) }
+    var assigningFoldersCard by remember { mutableStateOf<SoundCardEntity?>(null) }
+
+    val activeFolder = remember(folders, selectedFolderId) {
+        folders.firstOrNull { it.id == selectedFolderId }
+    }
 
     Column(
         modifier = modifier
@@ -170,9 +204,9 @@ fun DashboardScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .navigationBarsPadding(),
-            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             item(span = { GridItemSpan(maxLineSpan) }) {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -221,28 +255,58 @@ fun DashboardScreen(
                         isImporting = isImporting,
                         searchQuery = searchQuery,
                         pinnedOnly = pinnedOnly,
+                        folders = folders,
+                        selectedFolderId = selectedFolderId,
+                        folderToCardCount = folderToCardCount,
                         totalVisibleCount = cards.size,
                         onVolumeChange = onVolumeChange,
                         onAddAudioClick = { showAddAudioDialog = true },
                         onSearchChange = onSearchChange,
-                        onPinnedFilterChange = onPinnedFilterChange
+                        onResetFilters = onResetFilters,
+                        onPinnedFilterChange = onPinnedFilterChange,
+                        onSelectFolder = onSelectFolder,
+                        onCreateFolderClick = {
+                            pendingAssignCardIdForNewFolder = null
+                            showCreateFolderDialog = true
+                        },
+                        onRenameFolderClick = { folder -> renamingFolder = folder },
+                        onDeleteFolderClick = { folder -> deletingFolder = folder }
                     )
                 }
             }
 
             if (cards.isEmpty()) {
                 item(span = { GridItemSpan(maxLineSpan) }) {
-                    EmptyLibraryCard(onAddAudioClick = { showAddAudioDialog = true })
+                    val emptyMessage = when {
+                        activeFolder != null ->
+                            "\"${activeFolder.name}\" ফোল্ডারে কোনো ক্লিপ নেই। যেকোনো কার্ডের ৩-ডট মেনু থেকে Add to Folder ব্যবহার করুন।"
+                        pinnedOnly ->
+                            "কোনো পিন করা ক্লিপ পাওয়া যায়নি। কার্ডের পিন আইকনে ট্যাপ করে ওভারলের জন্য পিন করুন।"
+                        searchQuery.isNotBlank() ->
+                            "\"$searchQuery\" অনুযায়ী কোনো অডিও ক্লিপ মেলেনি।"
+                        else ->
+                            "Import single/multiple audio files or extract audio from video."
+                    }
+                    EmptyLibraryCard(
+                        subtitle = emptyMessage,
+                        onAddAudioClick = { showAddAudioDialog = true }
+                    )
                 }
             } else {
-                items(cards, key = { it.id }) { card ->
+                items(
+                    items = cards,
+                    key = { it.id },
+                    contentType = { "sound_card" }
+                ) { card ->
                     SoundGridCard(
                         card = card,
+                        folderCount = cardToFolderIds[card.id]?.size ?: 0,
                         isPlaying = card.id == playingCardId,
                         playbackProgress = if (card.id == playingCardId) playbackProgress else 0f,
                         isRootGranted = true,
                         onPlayStop = { onPlayStopCard(card) },
                         onTogglePin = { onTogglePinCard(card) },
+                        onManageFoldersClick = { assigningFoldersCard = card },
                         onSetCoverClick = { onPickCardThumbnail(card) },
                         onRemoveCoverClick = { onClearCardThumbnail(card) },
                         onRenameClick = {
@@ -301,6 +365,71 @@ fun DashboardScreen(
                     Text("Cancel")
                 }
             }
+        )
+    }
+
+    if (showCreateFolderDialog) {
+        FolderEditorDialog(
+            title = "New Folder",
+            confirmLabel = "Create",
+            initialName = "",
+            initialColorIndex = folders.size % 6,
+            showColorPicker = true,
+            onDismiss = {
+                showCreateFolderDialog = false
+                pendingAssignCardIdForNewFolder = null
+            },
+            onConfirm = { name, colorIdx ->
+                onCreateFolder(name, colorIdx, pendingAssignCardIdForNewFolder)
+                showCreateFolderDialog = false
+                pendingAssignCardIdForNewFolder = null
+            }
+        )
+    }
+
+    val folderToRename = renamingFolder
+    if (folderToRename != null) {
+        FolderEditorDialog(
+            title = "Rename Folder",
+            confirmLabel = "Save",
+            initialName = folderToRename.name,
+            initialColorIndex = folderToRename.colorIndex,
+            showColorPicker = false,
+            onDismiss = { renamingFolder = null },
+            onConfirm = { newName, _ ->
+                onRenameFolder(folderToRename.id, newName)
+                renamingFolder = null
+            }
+        )
+    }
+
+    val folderToDelete = deletingFolder
+    if (folderToDelete != null) {
+        DeleteFolderDialog(
+            folder = folderToDelete,
+            onDismiss = { deletingFolder = null },
+            onConfirmDelete = {
+                onDeleteFolder(folderToDelete.id)
+                deletingFolder = null
+            }
+        )
+    }
+
+    val cardForFolders = assigningFoldersCard
+    if (cardForFolders != null) {
+        val currentAssigned = cardToFolderIds[cardForFolders.id].orEmpty()
+        AssignFoldersDialog(
+            card = cardForFolders,
+            folders = folders,
+            assignedFolderIds = currentAssigned,
+            onToggleFolder = { folderId, included ->
+                onSetCardInFolder(cardForFolders.id, folderId, included)
+            },
+            onCreateNewFolderClick = {
+                pendingAssignCardIdForNewFolder = cardForFolders.id
+                showCreateFolderDialog = true
+            },
+            onDismiss = { assigningFoldersCard = null }
         )
     }
 }
@@ -941,6 +1070,7 @@ private fun ControlDeckCard(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SoundLibraryHeader(
     volume: Float,
@@ -948,15 +1078,27 @@ private fun SoundLibraryHeader(
     isImporting: Boolean,
     searchQuery: String,
     pinnedOnly: Boolean,
+    folders: List<SoundFolderEntity>,
+    selectedFolderId: Long?,
+    folderToCardCount: Map<Long, Int>,
     totalVisibleCount: Int,
     onVolumeChange: (Float) -> Unit,
     onAddAudioClick: () -> Unit,
     onSearchChange: (String) -> Unit,
-    onPinnedFilterChange: (Boolean) -> Unit
+    onResetFilters: () -> Unit,
+    onPinnedFilterChange: (Boolean) -> Unit,
+    onSelectFolder: (Long?) -> Unit,
+    onCreateFolderClick: () -> Unit,
+    onRenameFolderClick: (SoundFolderEntity) -> Unit,
+    onDeleteFolderClick: (SoundFolderEntity) -> Unit
 ) {
     val addAudioInteraction = remember { MutableInteractionSource() }
     val allTabInteraction = remember { MutableInteractionSource() }
     val pinnedTabInteraction = remember { MutableInteractionSource() }
+    val addFolderInteraction = remember { MutableInteractionSource() }
+    val activeFolder = remember(folders, selectedFolderId) {
+        folders.firstOrNull { it.id == selectedFolderId }
+    }
 
     Surface(
         shape = RoundedCornerShape(18.dp),
@@ -1099,10 +1241,16 @@ private fun SoundLibraryHeader(
                     .testTag("sound_search_input")
             )
 
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 FilterChip(
-                    selected = !pinnedOnly,
-                    onClick = { onPinnedFilterChange(false) },
+                    selected = !pinnedOnly && selectedFolderId == null,
+                    onClick = onResetFilters,
                     interactionSource = allTabInteraction,
                     label = { Text("All Sounds") },
                     colors = FilterChipDefaults.filterChipColors(
@@ -1112,10 +1260,11 @@ private fun SoundLibraryHeader(
                     modifier = Modifier
                         .heightIn(min = 48.dp)
                         .pressScale(allTabInteraction, pressedScale = 0.96f)
+                        .testTag("filter_all_sounds")
                 )
                 FilterChip(
                     selected = pinnedOnly,
-                    onClick = { onPinnedFilterChange(true) },
+                    onClick = { onPinnedFilterChange(!pinnedOnly) },
                     interactionSource = pinnedTabInteraction,
                     label = { Text("Pinned to Overlay") },
                     colors = FilterChipDefaults.filterChipColors(
@@ -1125,7 +1274,146 @@ private fun SoundLibraryHeader(
                     modifier = Modifier
                         .heightIn(min = 48.dp)
                         .pressScale(pinnedTabInteraction, pressedScale = 0.96f)
+                        .testTag("filter_pinned_overlay")
                 )
+
+                folders.forEach { folder ->
+                    val isSelected = selectedFolderId == folder.id
+                    val accent = folderAccentColor(folder.colorIndex)
+                    val count = folderToCardCount[folder.id] ?: 0
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (isSelected) accent else MutedCard,
+                        border = BorderStroke(
+                            width = 1.dp,
+                            color = if (isSelected) accent else accent.copy(alpha = 0.45f)
+                        ),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .combinedClickable(
+                                onClick = { onSelectFolder(folder.id) },
+                                onLongClick = { onRenameFolderClick(folder) }
+                            )
+                            .testTag("filter_folder_${folder.id}")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(8.dp)
+                                    .clip(CircleShape)
+                                    .background(if (isSelected) Color(0xFF0A1014) else accent)
+                            )
+                            Text(
+                                text = "${folder.name} ($count)",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                color = if (isSelected) Color(0xFF0A1014) else MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+
+                OutlinedButton(
+                    onClick = onCreateFolderClick,
+                    interactionSource = addFolderInteraction,
+                    border = BorderStroke(1.dp, CyanVoice.copy(alpha = 0.55f)),
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .pressScale(addFolderInteraction, pressedScale = 0.96f)
+                        .testTag("add_folder_chip")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.CreateNewFolder,
+                        contentDescription = "New Folder",
+                        tint = CyanVoice,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Text(
+                        text = "+ Folder",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = CyanVoice,
+                        maxLines = 1
+                    )
+                }
+            }
+
+            AnimatedVisibility(
+                visible = activeFolder != null,
+                enter = fadeIn(tween(150)) + expandVertically(tween(160)),
+                exit = fadeOut(tween(120)) + shrinkVertically(tween(140))
+            ) {
+                activeFolder?.let { folder ->
+                    val accent = folderAccentColor(folder.colorIndex)
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = accent.copy(alpha = 0.12f),
+                        border = BorderStroke(1.dp, accent.copy(alpha = 0.45f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 12.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Folder,
+                                    contentDescription = null,
+                                    tint = accent,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = folder.name,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                IconButton(
+                                    onClick = { onRenameFolderClick(folder) },
+                                    modifier = Modifier.testTag("rename_active_folder_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Edit,
+                                        contentDescription = "Rename Folder",
+                                        tint = accent,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { onDeleteFolderClick(folder) },
+                                    modifier = Modifier.testTag("delete_active_folder_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Delete,
+                                        contentDescription = "Delete Folder",
+                                        tint = SoftRedStop,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1229,7 +1517,10 @@ private fun AddAudioDialog(
 }
 
 @Composable
-private fun EmptyLibraryCard(onAddAudioClick: () -> Unit) {
+private fun EmptyLibraryCard(
+    subtitle: String,
+    onAddAudioClick: () -> Unit
+) {
     val addInteraction = remember { MutableInteractionSource() }
 
     Surface(
@@ -1250,7 +1541,7 @@ private fun EmptyLibraryCard(onAddAudioClick: () -> Unit) {
                 style = MaterialTheme.typography.titleMedium
             )
             Text(
-                text = "Import single/multiple audio files or extract audio from video.",
+                text = subtitle,
                 style = MaterialTheme.typography.bodyMedium,
                 color = MutedText
             )

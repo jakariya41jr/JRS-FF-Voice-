@@ -1,14 +1,17 @@
 package com.example.auth
 
+import com.example.security.NativeGateStatus
+import com.example.security.NativeSecurityBridge
+import com.example.security.SecurityCoreOps
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
 
 data class AuthSession(
     val token: String,
@@ -36,10 +39,12 @@ data class RemoteRuntimeConfig(
 )
 
 /**
- * Strictly in-memory temporary session holder.
+ * Strictly in-memory session bridge backed by native C++ integrity state (`libjrs_core.so`).
  * Guarantees no auto-login or persistent auth token survives across app launches.
  */
-class SessionManager {
+class SessionManager(
+    val coreOps: SecurityCoreOps = NativeSecurityBridge
+) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     private val _session = MutableStateFlow<AuthSession?>(null)
@@ -60,16 +65,29 @@ class SessionManager {
     )
 
     fun startSession(session: AuthSession, config: RemoteRuntimeConfig) {
+        coreOps.commitSession(
+            token = session.token,
+            credentialCode = session.credentialCode,
+            deviceId = session.deviceId,
+            issuedAtMs = session.issuedAtMillis,
+            expiresAtMs = session.expiresAtMillis,
+            durationHours = session.durationHours,
+            maxDevices = session.maxDevices,
+            configValidated = config.validated,
+            configBanned = config.banned
+        )
         _sessionNotice.value = null
         _runtimeConfig.value = config
         _session.value = session
     }
 
     fun updateRuntimeConfig(config: RemoteRuntimeConfig) {
+        coreOps.updateConfigState(validated = config.validated, banned = config.banned)
         _runtimeConfig.value = config
     }
 
     fun clearSession(noticeMessage: String? = null) {
+        coreOps.clearSession()
         _session.value = null
         _runtimeConfig.value = null
         _sessionNotice.value = noticeMessage
@@ -80,9 +98,11 @@ class SessionManager {
     }
 
     fun currentTokenOrNull(nowMillis: Long = System.currentTimeMillis()): String? {
-        val active = _session.value ?: return null
-        if (!active.isValid(nowMillis)) return null
-        return active.token
+        return coreOps.getActiveToken(nowMillis)
+    }
+
+    fun checkAccessGate(nowMillis: Long = System.currentTimeMillis()): NativeGateStatus {
+        return coreOps.checkAccessGate(nowMillis)
     }
 
     fun isCurrentlyAuthorized(nowMillis: Long = System.currentTimeMillis()): Boolean {
@@ -94,8 +114,7 @@ class SessionManager {
         cfg: RemoteRuntimeConfig?,
         nowMillis: Long
     ): Boolean {
-        if (active == null || !active.isValid(nowMillis)) return false
-        if (cfg == null || !cfg.validated || cfg.banned) return false
-        return true
+        if (active == null || cfg == null) return false
+        return coreOps.isAuthorized(nowMillis)
     }
 }

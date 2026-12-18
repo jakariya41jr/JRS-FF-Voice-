@@ -1,6 +1,7 @@
 package com.example.ui.components
 
 import android.graphics.BitmapFactory
+import android.util.LruCache
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
@@ -32,6 +33,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.HideImage
 import androidx.compose.material.icons.filled.Image
@@ -70,25 +72,34 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.db.SoundCardEntity
 import com.example.ui.theme.AmberHighlight
-import com.example.ui.theme.CyanVoice
-import com.example.ui.theme.MutedBorder
 import com.example.ui.theme.MutedCard
 import com.example.ui.theme.MutedSurface
 import com.example.ui.theme.MutedText
 import com.example.ui.theme.SoftRedStop
 import com.example.ui.theme.VioletPlaying
+import com.example.ui.theme.formatCardAccentColor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 
+private object SoundThumbCache {
+    private val cache = object : LruCache<String, ImageBitmap>(48) {}
+    fun get(path: String): ImageBitmap? = cache.get(path)
+    fun put(path: String, bmp: ImageBitmap) {
+        cache.put(path, bmp)
+    }
+}
+
 @Composable
 fun SoundGridCard(
     card: SoundCardEntity,
+    folderCount: Int,
     isPlaying: Boolean,
     playbackProgress: Float,
     isRootGranted: Boolean,
     onPlayStop: () -> Unit,
     onTogglePin: () -> Unit,
+    onManageFoldersClick: () -> Unit,
     onSetCoverClick: () -> Unit,
     onRemoveCoverClick: () -> Unit,
     onRenameClick: () -> Unit,
@@ -100,34 +111,58 @@ fun SoundGridCard(
     val pinInteraction = remember { MutableInteractionSource() }
     val moreInteraction = remember { MutableInteractionSource() }
 
-    val thumbBitmap by produceState<ImageBitmap?>(initialValue = null, card.thumbnailPath) {
+    val cardAccent = remember(card.format, card.id) {
+        formatCardAccentColor(card.format, card.id)
+    }
+
+    val thumbBitmap by produceState<ImageBitmap?>(
+        initialValue = card.thumbnailPath?.let { SoundThumbCache.get(it) },
+        key1 = card.thumbnailPath
+    ) {
         val path = card.thumbnailPath
-        value = if (!path.isNullOrBlank() && File(path).exists()) {
-            withContext(Dispatchers.IO) {
-                decodeSampledThumb(path, 220)
+        if (path.isNullOrBlank()) {
+            value = null
+            return@produceState
+        }
+        SoundThumbCache.get(path)?.let {
+            value = it
+            return@produceState
+        }
+        value = withContext(Dispatchers.IO) {
+            if (File(path).exists()) {
+                decodeSampledThumb(path, 180)?.also { SoundThumbCache.put(path, it) }
+            } else {
+                null
             }
-        } else {
-            null
         }
     }
 
     val containerColor by animateColorAsState(
-        targetValue = if (isPlaying) VioletPlaying.copy(alpha = 0.24f) else MutedCard,
-        animationSpec = tween(durationMillis = 180),
+        targetValue = if (isPlaying) {
+            VioletPlaying.copy(alpha = 0.24f)
+        } else {
+            Color(
+                red = MutedCard.red * 0.90f + cardAccent.red * 0.10f,
+                green = MutedCard.green * 0.90f + cardAccent.green * 0.10f,
+                blue = MutedCard.blue * 0.90f + cardAccent.blue * 0.10f,
+                alpha = 1f
+            )
+        },
+        animationSpec = tween(durationMillis = 160),
         label = "card_container_color"
     )
     val borderColor by animateColorAsState(
         targetValue = when {
             isPlaying -> VioletPlaying
-            card.isPinned -> AmberHighlight.copy(alpha = 0.45f)
-            else -> MutedBorder
+            card.isPinned -> AmberHighlight.copy(alpha = 0.62f)
+            else -> cardAccent.copy(alpha = 0.34f)
         },
-        animationSpec = tween(durationMillis = 180),
+        animationSpec = tween(durationMillis = 160),
         label = "card_border_color"
     )
     val pinColor by animateColorAsState(
         targetValue = if (card.isPinned) AmberHighlight else MutedText,
-        animationSpec = tween(durationMillis = 160),
+        animationSpec = tween(durationMillis = 150),
         label = "pin_tint"
     )
     val pinRotation by animateFloatAsState(
@@ -140,33 +175,39 @@ fun SoundGridCard(
     )
     val playPulse = rememberPlayingPulseScale(isPlaying)
 
+    val durationText = when {
+        isPlaying -> "Playing"
+        card.durationMs > 0 -> String.format("%.1fs", card.durationMs / 1000f)
+        else -> card.format
+    }
+
     Surface(
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(13.dp),
         color = containerColor,
         border = BorderStroke(if (isPlaying) 1.5.dp else 1.dp, borderColor),
         modifier = modifier
             .fillMaxWidth()
-            .pressScale(cardInteraction, pressedScale = 0.95f)
-            .clip(RoundedCornerShape(14.dp))
+            .pressScale(cardInteraction, pressedScale = 0.96f)
+            .clip(RoundedCornerShape(13.dp))
             .clickable(
                 interactionSource = cardInteraction,
-                indication = androidx.compose.material3.ripple(),
+                indication = androidx.compose.material3.ripple(color = cardAccent),
                 enabled = isRootGranted,
                 onClick = onPlayStop
             )
             .testTag("sound_item_${card.id}")
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            // Top Visual Preview / Thumbnail + Play/Stop Overlay
+            // Compact artwork preview (56.dp) with format, duration & play/stop overlay
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(82.dp)
+                    .height(56.dp)
                     .background(
                         Brush.verticalGradient(
                             colors = listOf(
-                                if (isPlaying) VioletPlaying.copy(alpha = 0.4f) else MutedSurface,
-                                MutedCard
+                                if (isPlaying) VioletPlaying.copy(alpha = 0.42f) else cardAccent.copy(alpha = 0.18f),
+                                MutedSurface.copy(alpha = 0.92f)
                             )
                         )
                     ),
@@ -186,8 +227,8 @@ fun SoundGridCard(
                             .background(
                                 Brush.verticalGradient(
                                     colors = listOf(
-                                        Color.Black.copy(alpha = if (isPlaying) 0.45f else 0.25f),
-                                        Color.Black.copy(alpha = if (isPlaying) 0.65f else 0.50f)
+                                        Color.Black.copy(alpha = if (isPlaying) 0.40f else 0.22f),
+                                        Color.Black.copy(alpha = if (isPlaying) 0.68f else 0.56f)
                                     )
                                 )
                             )
@@ -196,43 +237,96 @@ fun SoundGridCard(
                     Icon(
                         imageVector = Icons.Filled.GraphicEq,
                         contentDescription = null,
-                        tint = (if (isPlaying) AmberHighlight else CyanVoice).copy(alpha = 0.16f),
-                        modifier = Modifier.size(56.dp)
+                        tint = (if (isPlaying) AmberHighlight else cardAccent).copy(alpha = 0.20f),
+                        modifier = Modifier.size(44.dp)
                     )
                 }
 
                 // Format chip top-left
                 Surface(
-                    shape = RoundedCornerShape(6.dp),
-                    color = Color.Black.copy(alpha = 0.56f),
+                    shape = RoundedCornerShape(5.dp),
+                    color = Color.Black.copy(alpha = 0.62f),
+                    border = BorderStroke(0.5.dp, cardAccent.copy(alpha = 0.45f)),
                     modifier = Modifier
                         .align(Alignment.TopStart)
-                        .padding(6.dp)
+                        .padding(4.dp)
                 ) {
                     Text(
                         text = card.format,
-                        fontSize = 9.sp,
+                        fontSize = 8.5.sp,
+                        lineHeight = 10.sp,
                         fontWeight = FontWeight.Bold,
-                        color = if (isPlaying) AmberHighlight else Color(0xFFE2E8F0),
+                        color = if (isPlaying) AmberHighlight else cardAccent,
                         maxLines = 1,
-                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
                     )
                 }
 
-                // Center Play / Stop pill with active pulse
+                // Folder count chip top-right (if inside any custom folder)
+                if (folderCount > 0) {
+                    Surface(
+                        shape = RoundedCornerShape(5.dp),
+                        color = Color.Black.copy(alpha = 0.62f),
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(4.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Folder,
+                                contentDescription = "Folders",
+                                tint = cardAccent,
+                                modifier = Modifier.size(9.dp)
+                            )
+                            Text(
+                                text = "$folderCount",
+                                fontSize = 8.5.sp,
+                                lineHeight = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+
+                // Duration tag bottom-left inside artwork to keep card height compact
+                Surface(
+                    shape = RoundedCornerShape(4.dp),
+                    color = Color.Black.copy(alpha = 0.62f),
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(horizontal = 4.dp, vertical = 3.dp)
+                ) {
+                    Text(
+                        text = durationText,
+                        fontSize = 8.5.sp,
+                        lineHeight = 10.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = if (isPlaying) AmberHighlight else Color(0xFFE2E8F0),
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                    )
+                }
+
+                // Center Play / Stop pill
                 Surface(
                     shape = CircleShape,
                     color = when {
                         isPlaying -> VioletPlaying
-                        thumbBitmap != null -> Color.Black.copy(alpha = 0.60f)
+                        thumbBitmap != null -> Color.Black.copy(alpha = 0.62f)
                         else -> MutedSurface.copy(alpha = 0.92f)
                     },
                     border = BorderStroke(
                         1.dp,
-                        if (isPlaying) AmberHighlight else Color.White.copy(alpha = 0.18f)
+                        if (isPlaying) AmberHighlight else cardAccent.copy(alpha = 0.65f)
                     ),
                     modifier = Modifier
-                        .size(36.dp)
+                        .size(30.dp)
                         .graphicsLayer {
                             scaleX = playPulse
                             scaleY = playPulse
@@ -242,8 +336,8 @@ fun SoundGridCard(
                         AnimatedContent(
                             targetState = isPlaying,
                             transitionSpec = {
-                                (fadeIn(tween(120)) + scaleIn(initialScale = 0.8f, animationSpec = tween(120)))
-                                    .togetherWith(fadeOut(tween(90)) + scaleOut(targetScale = 0.8f, animationSpec = tween(90)))
+                                (fadeIn(tween(110)) + scaleIn(initialScale = 0.82f, animationSpec = tween(110)))
+                                    .togetherWith(fadeOut(tween(80)) + scaleOut(targetScale = 0.82f, animationSpec = tween(80)))
                             },
                             label = "play_stop_icon"
                         ) { active ->
@@ -252,20 +346,20 @@ fun SoundGridCard(
                                 contentDescription = if (active) "Stop" else "Play",
                                 tint = when {
                                     active -> Color.White
-                                    isRootGranted -> CyanVoice
+                                    isRootGranted -> cardAccent
                                     else -> MutedText
                                 },
-                                modifier = Modifier.size(20.dp)
+                                modifier = Modifier.size(18.dp)
                             )
                         }
                     }
                 }
 
-                // Active progress indicator along bottom of artwork
+                // Active playback progress bar along bottom edge
                 androidx.compose.animation.AnimatedVisibility(
                     visible = isPlaying,
-                    enter = fadeIn(tween(140)),
-                    exit = fadeOut(tween(140)),
+                    enter = fadeIn(tween(130)),
+                    exit = fadeOut(tween(130)),
                     modifier = Modifier.align(Alignment.BottomCenter)
                 ) {
                     LinearProgressIndicator(
@@ -274,48 +368,29 @@ fun SoundGridCard(
                         trackColor = Color.Black.copy(alpha = 0.45f),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(3.dp)
+                            .height(2.5.dp)
                     )
                 }
             }
 
-            // Title & Duration
-            Column(
+            // Tight title section (2 lines max, aligned height across rows)
+            Text(
+                text = card.title,
+                fontSize = 11.sp,
+                lineHeight = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = if (isPlaying) Color.White else MaterialTheme.colorScheme.onSurface,
+                maxLines = 2,
+                minLines = 2,
+                overflow = TextOverflow.Ellipsis,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 7.dp, vertical = 6.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp)
-            ) {
-                Text(
-                    text = card.title,
-                    fontSize = 11.5.sp,
-                    lineHeight = 14.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = if (isPlaying) Color.White else MaterialTheme.colorScheme.onSurface,
-                    maxLines = 2,
-                    minLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
+                    .padding(start = 6.dp, end = 6.dp, top = 4.dp)
+            )
 
-                val metaText = when {
-                    isPlaying -> "Playing"
-                    card.durationMs > 0 -> String.format("%.1fs", card.durationMs / 1000f)
-                    else -> card.format
-                }
-                Text(
-                    text = metaText,
-                    fontSize = 10.sp,
-                    color = if (isPlaying) AmberHighlight else MutedText,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-
-            // Bottom Action Bar: Pin toggle + Overflow menu (well-spaced, no overlap)
+            // Compact bottom controls row keeping full 48.dp touch targets for Pin & More menu
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 2.dp, vertical = 1.dp),
+                modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -323,8 +398,7 @@ fun SoundGridCard(
                     onClick = onTogglePin,
                     interactionSource = pinInteraction,
                     modifier = Modifier
-                        .size(38.dp)
-                        .pressScale(pinInteraction, pressedScale = 0.85f)
+                        .pressScale(pinInteraction, pressedScale = 0.86f)
                         .testTag("pin_sound_${card.id}")
                 ) {
                     Icon(
@@ -342,8 +416,7 @@ fun SoundGridCard(
                         onClick = { menuExpanded = true },
                         interactionSource = moreInteraction,
                         modifier = Modifier
-                            .size(38.dp)
-                            .pressScale(moreInteraction, pressedScale = 0.85f)
+                            .pressScale(moreInteraction, pressedScale = 0.86f)
                             .testTag("more_sound_${card.id}")
                     ) {
                         Icon(
@@ -357,6 +430,14 @@ fun SoundGridCard(
                         expanded = menuExpanded,
                         onDismissRequest = { menuExpanded = false }
                     ) {
+                        DropdownMenuItem(
+                            text = { Text("Add to Folder") },
+                            leadingIcon = { Icon(Icons.Filled.Folder, contentDescription = "Add to Folder") },
+                            onClick = {
+                                menuExpanded = false
+                                onManageFoldersClick()
+                            }
+                        )
                         DropdownMenuItem(
                             text = { Text("Set Cover Image") },
                             leadingIcon = { Icon(Icons.Filled.Image, contentDescription = "Set Cover Image") },

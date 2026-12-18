@@ -5,10 +5,12 @@ import com.example.network.AuthTokenInterceptor
 import com.example.network.BackendConfig
 import com.example.network.HttpClientExecutor
 import com.example.network.SessionEnforcementInterceptor
+import com.example.security.NativeKeyStatus
+import com.example.security.NativeSecurityBridge
+import com.example.security.SecurityCoreOps
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
-import org.json.JSONObject
 
 /**
  * User-facing Bengali messages for credential verification and session enforcement.
@@ -43,135 +45,78 @@ sealed class KeyVerifyResult {
     data class NetworkError(val message: String) : KeyVerifyResult()
 }
 
-data class ParsedKeyResponse(
-    val httpCode: Int,
-    val ok: Boolean? = null,
-    val valid: Boolean? = null,
-    val banned: Boolean? = null,
-    val expired: Boolean? = null,
-    val locked: Boolean? = null,
-    val deviceMismatch: Boolean? = null,
-    val message: String? = null,
-    val error: String? = null,
-    val token: String? = null,
-    val durationHours: Int? = null,
-    val maxDevices: Int? = null,
-    val expiresAtMillis: Long? = null
-)
-
+/**
+ * Thin mapper delegating backend response evaluation and session status decisions
+ * to the native C++ layer (`libjrs_core.so`).
+ */
 object KeyVerifyMapper {
-    fun evaluateResponse(
-        fields: ParsedKeyResponse,
+    fun evaluateRawResponse(
+        httpCode: Int,
+        rawBody: String,
         fallbackCredential: String = "",
         deviceHash: String = "",
-        nowMillis: Long = System.currentTimeMillis()
+        nowMillis: Long = System.currentTimeMillis(),
+        ops: SecurityCoreOps = NativeSecurityBridge
     ): KeyVerifyResult {
-        val rawMsg = (fields.message ?: fields.error).orEmpty().trim().lowercase()
-
-        if (fields.banned == true ||
-            rawMsg.contains("banned") ||
-            rawMsg.contains("block") ||
-            rawMsg.contains("ব্লক")
-        ) {
-            return KeyVerifyResult.Rejected(KeyVerifyMessages.DEVICE_BANNED, shouldClearSavedKey = true)
-        }
-
-        if (fields.expired == true ||
-            rawMsg.contains("expired") ||
-            rawMsg.contains("expire") ||
-            rawMsg.contains("মেয়াদ") ||
-            rawMsg.contains("মেয়াদ")
-        ) {
-            return KeyVerifyResult.Rejected(KeyVerifyMessages.EXPIRED_KEY, shouldClearSavedKey = true)
-        }
-
-        if (fields.deviceMismatch == true ||
-            fields.locked == true ||
-            rawMsg.contains("limit") ||
-            rawMsg.contains("max device") ||
-            rawMsg.contains("maxdevice") ||
-            rawMsg.contains("another device") ||
-            rawMsg.contains("different device") ||
-            rawMsg.contains("other device") ||
-            rawMsg.contains("wrong device") ||
-            rawMsg.contains("device mismatch") ||
-            rawMsg.contains("mismatch") ||
-            rawMsg.contains("already bound") ||
-            rawMsg.contains("used on") ||
-            rawMsg.contains("device lock") ||
-            rawMsg.contains("অন্য ডিভাইস")
-        ) {
-            return KeyVerifyResult.Rejected(
-                KeyVerifyMessages.DEVICE_LOCKED_MISMATCH,
-                shouldClearSavedKey = true
-            )
-        }
-
-        val isApproved = fields.httpCode in 200..299 &&
-            fields.ok != false &&
-            fields.valid != false &&
-            fields.locked != true &&
-            fields.deviceMismatch != true &&
-            (fields.ok == true || fields.valid == true)
-
-        if (isApproved) {
-            val resolvedToken = fields.token?.takeIf { it.isNotBlank() } ?: fallbackCredential
-            val resolvedExpiry = fields.expiresAtMillis ?: fields.durationHours?.takeIf { it > 0 }?.let { hours ->
-                nowMillis + hours * 3_600_000L
+        val eval = ops.evaluateKeyResponse(
+            httpCode = httpCode,
+            rawBody = rawBody,
+            fallbackCredential = fallbackCredential,
+            deviceHash = deviceHash,
+            nowMillis = nowMillis
+        )
+        return when (eval.status) {
+            NativeKeyStatus.APPROVED -> {
+                val session = AuthSession(
+                    token = eval.token,
+                    credentialCode = fallbackCredential,
+                    deviceId = eval.deviceHash.ifEmpty { deviceHash },
+                    issuedAtMillis = nowMillis,
+                    expiresAtMillis = eval.expiresAtMillis,
+                    durationHours = eval.durationHours,
+                    maxDevices = eval.maxDevices
+                )
+                val defaultValidatedConfig = RemoteRuntimeConfig(
+                    validated = true,
+                    banned = false,
+                    durationHours = eval.durationHours ?: 24,
+                    maxDevices = eval.maxDevices ?: 1,
+                    totalSteps = 6,
+                    keyPrefix = ""
+                )
+                KeyVerifyResult.Success(session, defaultValidatedConfig)
             }
-            val session = AuthSession(
-                token = resolvedToken,
-                credentialCode = fallbackCredential,
-                deviceId = deviceHash,
-                issuedAtMillis = nowMillis,
-                expiresAtMillis = resolvedExpiry,
-                durationHours = fields.durationHours,
-                maxDevices = fields.maxDevices
-            )
-            val defaultValidatedConfig = RemoteRuntimeConfig(
-                validated = true,
-                banned = false,
-                durationHours = fields.durationHours ?: 24,
-                maxDevices = fields.maxDevices ?: 1,
-                totalSteps = 6,
-                keyPrefix = ""
-            )
-            return KeyVerifyResult.Success(session, defaultValidatedConfig)
+            NativeKeyStatus.BANNED ->
+                KeyVerifyResult.Rejected(KeyVerifyMessages.DEVICE_BANNED, shouldClearSavedKey = true)
+            NativeKeyStatus.EXPIRED ->
+                KeyVerifyResult.Rejected(KeyVerifyMessages.EXPIRED_KEY, shouldClearSavedKey = true)
+            NativeKeyStatus.DEVICE_LOCKED ->
+                KeyVerifyResult.Rejected(KeyVerifyMessages.DEVICE_LOCKED_MISMATCH, shouldClearSavedKey = true)
+            NativeKeyStatus.INVALID ->
+                KeyVerifyResult.Rejected(KeyVerifyMessages.INVALID_KEY, shouldClearSavedKey = true)
+            NativeKeyStatus.NETWORK_ERROR ->
+                KeyVerifyResult.NetworkError(KeyVerifyMessages.NETWORK_ERROR)
         }
-
-        if (fields.httpCode in setOf(400, 401, 403, 409, 423) ||
-            fields.ok == false ||
-            fields.valid == false
-        ) {
-            return KeyVerifyResult.Rejected(KeyVerifyMessages.INVALID_KEY, shouldClearSavedKey = true)
-        }
-
-        return KeyVerifyResult.NetworkError(KeyVerifyMessages.NETWORK_ERROR)
     }
 }
 
 /**
- * Backend API client using the NetworkInterceptor pipeline so protected requests
- * attach the active in-memory auth token while config sync stays isolated from auth keys/tokens.
+ * Thin backend API client delegating endpoint resolution, JSON payload creation,
+ * header/token injection, and auth response evaluation to native C++ (`libjrs_core.so`).
  */
 class AuthApiClient(
     private val sessionManager: SessionManager,
+    private val coreOps: SecurityCoreOps = sessionManager.coreOps,
     onSessionInvalidated: (String) -> Unit = {}
 ) {
     private val executor = HttpClientExecutor(
         interceptors = listOf(
-            AuthTokenInterceptor(sessionManager),
-            SessionEnforcementInterceptor(sessionManager, onSessionInvalidated)
+            AuthTokenInterceptor(sessionManager, coreOps),
+            SessionEnforcementInterceptor(sessionManager, coreOps, onSessionInvalidated)
         )
     )
 
-    /**
-     * Fetches the latest dynamic links from the backend (`GET /config` first, falling back
-     * to `POST /api/index` `action=get_public_config` if `/config` is unavailable).
-     * Never modifies saved Gate Keys or active auth tokens.
-     */
     suspend fun fetchDynamicLinks(deviceHash: String): DynamicLinks? = withContext(Dispatchers.IO) {
-        // 1. Primary: GET /config
         val configResponse = runCatching {
             executor.execute(
                 ApiRequest(
@@ -190,13 +135,7 @@ class AuthApiClient(
             )?.let { return@withContext it }
         }
 
-        // 2. Fallback: POST /api/index {"action":"get_public_config", ...}
-        val fallbackPayload = JSONObject().apply {
-            put("action", ACTION_PUBLIC_CONFIG)
-            put("device_hash", deviceHash)
-            put("deviceId", deviceHash)
-        }.toString()
-
+        val fallbackPayload = coreOps.buildPublicConfigPayload(deviceHash)
         val publicResponse = runCatching {
             executor.execute(
                 ApiRequest(
@@ -223,14 +162,7 @@ class AuthApiClient(
         withContext(Dispatchers.IO) {
             sessionManager.clearSession(null)
 
-            val verifyPayload = JSONObject().apply {
-                put("action", ACTION_VERIFY_KEY)
-                put("key", keyCode)
-                put("code", keyCode)
-                put("device_hash", deviceHash)
-                put("deviceId", deviceHash)
-            }.toString()
-
+            val verifyPayload = coreOps.buildVerifyPayload(keyCode, deviceHash)
             var verifyResult: KeyVerifyResult = KeyVerifyResult.NetworkError(KeyVerifyMessages.NETWORK_ERROR)
             repeat(BackendConfig.MAX_RETRY_ATTEMPTS) { attempt ->
                 verifyResult = try {
@@ -243,11 +175,12 @@ class AuthApiClient(
                             deviceId = deviceHash
                         )
                     )
-                    val parsed = parseKeyResponse(response.httpCode, response.body)
-                    KeyVerifyMapper.evaluateResponse(
-                        fields = parsed,
+                    KeyVerifyMapper.evaluateRawResponse(
+                        httpCode = response.httpCode,
+                        rawBody = response.body,
                         fallbackCredential = keyCode,
-                        deviceHash = deviceHash
+                        deviceHash = deviceHash,
+                        ops = coreOps
                     )
                 } catch (_: Throwable) {
                     KeyVerifyResult.NetworkError(KeyVerifyMessages.NETWORK_ERROR)
@@ -287,14 +220,7 @@ class AuthApiClient(
             return@withContext KeyVerifyResult.Rejected(KeyVerifyMessages.EXPIRED_KEY, shouldClearSavedKey = true)
         }
 
-        val verifyPayload = JSONObject().apply {
-            put("action", ACTION_VERIFY_KEY)
-            put("key", current.credentialCode)
-            put("code", current.credentialCode)
-            put("device_hash", current.deviceId)
-            put("deviceId", current.deviceId)
-        }.toString()
-
+        val verifyPayload = coreOps.buildVerifyPayload(current.credentialCode, current.deviceId)
         val verifyResult = try {
             val response = executor.execute(
                 ApiRequest(
@@ -305,11 +231,12 @@ class AuthApiClient(
                     deviceId = current.deviceId
                 )
             )
-            val parsed = parseKeyResponse(response.httpCode, response.body)
-            KeyVerifyMapper.evaluateResponse(
-                fields = parsed,
+            KeyVerifyMapper.evaluateRawResponse(
+                httpCode = response.httpCode,
+                rawBody = response.body,
                 fallbackCredential = current.credentialCode,
-                deviceHash = current.deviceId
+                deviceHash = current.deviceId,
+                ops = coreOps
             )
         } catch (_: Throwable) {
             KeyVerifyResult.NetworkError(KeyVerifyMessages.NETWORK_ERROR)
@@ -341,12 +268,7 @@ class AuthApiClient(
         fallbackDefaults: RemoteRuntimeConfig
     ): RemoteRuntimeConfig? {
         return try {
-            val payload = JSONObject().apply {
-                put("action", ACTION_PUBLIC_CONFIG)
-                put("device_hash", deviceHash)
-                put("deviceId", deviceHash)
-            }.toString()
-
+            val payload = coreOps.buildPublicConfigPayload(deviceHash)
             val response = executor.execute(
                 ApiRequest(
                     url = BackendConfig.publicConfigEndpoint,
@@ -356,111 +278,22 @@ class AuthApiClient(
                     deviceId = deviceHash
                 )
             )
-
-            if (response.httpCode !in 200..299) {
-                return if (response.httpCode == 401 || response.httpCode == 403) {
-                    fallbackDefaults.copy(validated = false)
-                } else {
-                    null
-                }
+            val eval = coreOps.evaluateProtectedConfig(response.httpCode, response.body)
+            when {
+                eval.networkError -> null
+                !eval.approved -> fallbackDefaults.copy(validated = false, banned = eval.banned)
+                else -> RemoteRuntimeConfig(
+                    validated = true,
+                    banned = false,
+                    durationHours = if (eval.durationHours > 0) eval.durationHours else fallbackDefaults.durationHours,
+                    maxDevices = if (eval.maxDevices > 0) eval.maxDevices else fallbackDefaults.maxDevices,
+                    totalSteps = if (eval.totalSteps > 0) eval.totalSteps else fallbackDefaults.totalSteps,
+                    keyPrefix = eval.keyPrefix,
+                    supportLink = null
+                )
             }
-
-            val json = JSONObject(response.body)
-            val ok = json.optNullableBoolean("ok") ?: false
-            val banned = json.optNullableBoolean("banned") ?: false
-            if (!ok || banned) {
-                return fallbackDefaults.copy(validated = false, banned = banned)
-            }
-
-            val autoCfg = json.optJSONObject("autoKeyConfig")
-
-            RemoteRuntimeConfig(
-                validated = true,
-                banned = false,
-                durationHours = autoCfg?.optInt("durationHours", fallbackDefaults.durationHours)
-                    ?: fallbackDefaults.durationHours,
-                maxDevices = autoCfg?.optInt("maxDevices", fallbackDefaults.maxDevices)
-                    ?: fallbackDefaults.maxDevices,
-                totalSteps = autoCfg?.optInt("totalSteps", fallbackDefaults.totalSteps)
-                    ?: fallbackDefaults.totalSteps,
-                keyPrefix = autoCfg?.optString("prefix", "") ?: "",
-                supportLink = null
-            )
         } catch (_: Throwable) {
             null
         }
-    }
-
-    private fun parseKeyResponse(code: Int, rawBody: String): ParsedKeyResponse {
-        val trimmed = rawBody.trim()
-        if (trimmed.isEmpty()) return ParsedKeyResponse(httpCode = code)
-
-        return try {
-            val json = JSONObject(trimmed)
-            ParsedKeyResponse(
-                httpCode = code,
-                ok = json.optNullableBoolean("ok") ?: json.optNullableBoolean("success"),
-                valid = json.optNullableBoolean("valid"),
-                banned = json.optNullableBoolean("banned"),
-                expired = json.optNullableBoolean("expired"),
-                locked = json.optNullableBoolean("locked"),
-                deviceMismatch = json.optNullableBoolean("device_mismatch")
-                    ?: json.optNullableBoolean("deviceMismatch"),
-                message = json.optNullableString("message")
-                    ?: json.optNullableString("msg")
-                    ?: json.optNullableString("reason"),
-                error = json.optNullableString("error"),
-                token = json.optNullableString("token")
-                    ?: json.optNullableString("sessionToken")
-                    ?: json.optNullableString("accessToken"),
-                durationHours = json.optNullableInt("durationHours"),
-                maxDevices = json.optNullableInt("maxDevices"),
-                expiresAtMillis = json.optNullableLong("expiresAt")
-            )
-        } catch (_: Throwable) {
-            ParsedKeyResponse(httpCode = code, message = trimmed.take(240))
-        }
-    }
-
-    private fun JSONObject.optNullableBoolean(key: String): Boolean? {
-        if (!has(key) || isNull(key)) return null
-        return when (val v = opt(key)) {
-            is Boolean -> v
-            is String -> when (v.trim().lowercase()) {
-                "true", "1", "yes" -> true
-                "false", "0", "no" -> false
-                else -> null
-            }
-            is Number -> v.toInt() != 0
-            else -> null
-        }
-    }
-
-    private fun JSONObject.optNullableString(key: String): String? {
-        if (!has(key) || isNull(key)) return null
-        return optString(key, "").takeIf { it.isNotBlank() }
-    }
-
-    private fun JSONObject.optNullableInt(key: String): Int? {
-        if (!has(key) || isNull(key)) return null
-        return when (val v = opt(key)) {
-            is Number -> v.toInt()
-            is String -> v.trim().toIntOrNull()
-            else -> null
-        }
-    }
-
-    private fun JSONObject.optNullableLong(key: String): Long? {
-        if (!has(key) || isNull(key)) return null
-        return when (val v = opt(key)) {
-            is Number -> v.toLong()
-            is String -> v.trim().toLongOrNull()
-            else -> null
-        }
-    }
-
-    companion object {
-        private const val ACTION_VERIFY_KEY = "verify_key"
-        private const val ACTION_PUBLIC_CONFIG = "get_public_config"
     }
 }

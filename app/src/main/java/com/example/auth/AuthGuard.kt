@@ -1,8 +1,11 @@
 package com.example.auth
 
+import com.example.security.NativeGateStatus
+
 /**
- * Central authorization guard that protects routes, data queries, and core features
- * against direct screen/component bypass when no valid backend session is active.
+ * Central authorization guard backed by the native C++ access gate check.
+ * Protects routes, data queries, overlay, and core features when no valid
+ * integrity-verified backend session is active.
  */
 class AuthGuard(
     private val sessionManager: SessionManager
@@ -12,30 +15,29 @@ class AuthGuard(
     }
 
     fun currentSessionOrNull(): AuthSession? {
-        val active = sessionManager.session.value ?: return null
-        if (!active.isValid()) return null
-        return active
+        if (sessionManager.checkAccessGate() != NativeGateStatus.GRANTED) return null
+        return sessionManager.session.value
     }
 
     fun requireValidAccessOrLock(onLocked: ((String) -> Unit)? = null): Boolean {
-        val session = sessionManager.session.value
-        val config = sessionManager.runtimeConfig.value
-        if (session == null || config == null || !config.validated) {
-            sessionManager.clearSession(null)
-            return false
+        return when (sessionManager.checkAccessGate()) {
+            NativeGateStatus.GRANTED -> true
+            NativeGateStatus.EXPIRED -> {
+                val expiredMsg = KeyVerifyMessages.EXPIRED_KEY
+                sessionManager.clearSession(expiredMsg)
+                onLocked?.invoke(expiredMsg)
+                false
+            }
+            NativeGateStatus.BANNED -> {
+                val bannedMsg = KeyVerifyMessages.DEVICE_BANNED
+                sessionManager.clearSession(bannedMsg)
+                onLocked?.invoke(bannedMsg)
+                false
+            }
+            NativeGateStatus.UNAUTHENTICATED -> {
+                sessionManager.clearSession(null)
+                false
+            }
         }
-        if (!session.isValid()) {
-            val expiredMsg = KeyVerifyMessages.EXPIRED_KEY
-            sessionManager.clearSession(expiredMsg)
-            onLocked?.invoke(expiredMsg)
-            return false
-        }
-        if (config.banned) {
-            val bannedMsg = KeyVerifyMessages.DEVICE_BANNED
-            sessionManager.clearSession(bannedMsg)
-            onLocked?.invoke(bannedMsg)
-            return false
-        }
-        return true
     }
 }

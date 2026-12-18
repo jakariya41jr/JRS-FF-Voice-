@@ -5,6 +5,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -48,10 +49,12 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Campaign
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Language
+import androidx.compose.material.icons.filled.PlayCircleOutline
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -106,6 +109,16 @@ import com.example.ui.theme.VioletPlaying
 
 private val YouTubeBrandRed = Color(0xFFFF0033)
 private val TelegramBrandBlue = Color(0xFF2AABEE)
+private val TacticalEmber = Color(0xFFFF6D2D)
+
+private data class EmberParticle(
+    val xFraction: Float,
+    val startYFraction: Float,
+    val speed: Float,
+    val radiusDp: Float,
+    val alpha: Float,
+    val isCyan: Boolean
+)
 
 @Composable
 fun LoginScreen(
@@ -148,13 +161,38 @@ fun LoginScreen(
     val infiniteTransition = rememberInfiniteTransition(label = "login_ambient_glow")
     val glowAlpha by infiniteTransition.animateFloat(
         initialValue = 0.14f,
-        targetValue = 0.28f,
+        targetValue = 0.26f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2400, easing = FastOutSlowInEasing),
+            animation = tween(durationMillis = 3200, easing = FastOutSlowInEasing),
             repeatMode = RepeatMode.Reverse
         ),
         label = "glow_alpha"
     )
+    // Single normalized float drives all drifting embers for minimal GPU/CPU work
+    val emberPhase by infiniteTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 12000, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "ember_phase"
+    )
+    val embers = remember {
+        listOf(
+            EmberParticle(0.08f, 0.92f, 1.0f, 2.0f, 0.26f, false),
+            EmberParticle(0.18f, 0.45f, 0.7f, 1.5f, 0.20f, true),
+            EmberParticle(0.27f, 0.78f, 1.2f, 2.3f, 0.22f, false),
+            EmberParticle(0.39f, 0.22f, 0.8f, 1.6f, 0.18f, false),
+            EmberParticle(0.51f, 0.64f, 0.9f, 1.4f, 0.18f, true),
+            EmberParticle(0.62f, 0.88f, 1.1f, 2.2f, 0.24f, false),
+            EmberParticle(0.73f, 0.36f, 0.75f, 1.7f, 0.20f, true),
+            EmberParticle(0.84f, 0.72f, 1.15f, 2.0f, 0.26f, false),
+            EmberParticle(0.92f, 0.54f, 0.85f, 1.5f, 0.20f, false),
+            EmberParticle(0.33f, 0.58f, 0.65f, 1.3f, 0.16f, true),
+            EmberParticle(0.68f, 0.18f, 0.95f, 1.8f, 0.20f, false)
+        )
+    }
 
     val cardBorderColor by animateColorAsState(
         targetValue = when {
@@ -168,34 +206,73 @@ fun LoginScreen(
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(DeepBg)
+            .background(
+                Brush.verticalGradient(
+                    colors = listOf(
+                        Color(0xFF070B12),
+                        DeepBg,
+                        Color(0xFF120C14)
+                    )
+                )
+            )
     ) {
-        // Dark-mode ambient glassmorphism glow backdrop
+        // Low-GPU animated Free Fire-themed tactical dark backdrop (zero allocations in draw)
         Canvas(modifier = Modifier.fillMaxSize()) {
+            // Top-left cyan tactical rim glow
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(
-                        CyanVoice.copy(alpha = glowAlpha * 0.58f),
+                        CyanVoice.copy(alpha = glowAlpha * 0.48f),
                         Color.Transparent
                     ),
-                    center = Offset(size.width * 0.22f, size.height * 0.24f),
-                    radius = size.minDimension * 0.72f
+                    center = Offset(size.width * 0.18f, size.height * 0.18f),
+                    radius = size.minDimension * 0.68f
                 ),
-                radius = size.minDimension * 0.72f,
-                center = Offset(size.width * 0.22f, size.height * 0.24f)
+                radius = size.minDimension * 0.68f,
+                center = Offset(size.width * 0.18f, size.height * 0.18f)
             )
+            // Lower warm ember horizon glow
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(
-                        VioletPlaying.copy(alpha = glowAlpha * 0.52f),
+                        TacticalEmber.copy(alpha = glowAlpha * 0.42f),
                         Color.Transparent
                     ),
-                    center = Offset(size.width * 0.82f, size.height * 0.74f),
-                    radius = size.minDimension * 0.78f
+                    center = Offset(size.width * 0.80f, size.height * 0.84f),
+                    radius = size.minDimension * 0.82f
                 ),
-                radius = size.minDimension * 0.78f,
-                center = Offset(size.width * 0.82f, size.height * 0.74f)
+                radius = size.minDimension * 0.82f,
+                center = Offset(size.width * 0.80f, size.height * 0.84f)
             )
+            // Subtle diagonal tactical lines
+            val step = size.minDimension * 0.14f
+            if (step > 8f) {
+                var x = -size.height
+                while (x < size.width + size.height) {
+                    drawLine(
+                        color = CyanVoice.copy(alpha = 0.032f),
+                        start = Offset(x, size.height),
+                        end = Offset(x + size.height * 0.45f, 0f),
+                        strokeWidth = 1f
+                    )
+                    x += step
+                }
+            }
+            // Subtle rising ember sparks
+            embers.forEach { p ->
+                val rawY = (p.startYFraction - emberPhase * p.speed) % 1f
+                val yFrac = if (rawY < 0f) rawY + 1f else rawY
+                val drift = kotlin.math.sin((emberPhase * 6.28318f) + p.xFraction * 12f) * 14f
+                val cx = size.width * p.xFraction + drift
+                val cy = size.height * yFrac
+                val edgeFade = (1f - kotlin.math.abs(yFrac - 0.5f) * 1.9f).coerceIn(0f, 1f)
+                val color = if (p.isCyan) CyanVoice else TacticalEmber
+                drawCircle(
+                    color = color.copy(alpha = p.alpha * edgeFade),
+                    radius = p.radiusDp * density,
+                    center = Offset(cx, cy)
+                )
+            }
         }
 
         Column(modifier = Modifier.fillMaxSize()) {
@@ -277,7 +354,37 @@ fun LoginScreen(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.SpaceBetween
             ) {
-                Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(6.dp))
+
+                // Bengali guidance note above the Login card (YouTube video guide)
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MutedSurface.copy(alpha = 0.72f),
+                    border = BorderStroke(1.dp, YouTubeBrandRed.copy(alpha = 0.34f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .widthIn(max = 520.dp)
+                        .padding(bottom = 12.dp)
+                        .testTag("login_youtube_guidance")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.PlayCircleOutline,
+                            contentDescription = "YouTube Video Guide",
+                            tint = YouTubeBrandRed,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Text(
+                            text = "অ্যাপ সেটআপ ও ব্যবহারের নিয়ম বুঝতে নিচের YouTube চ্যানেলের ভিডিও গাইডটি দেখে নিন।",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.92f)
+                        )
+                    }
+                }
 
                 androidx.compose.animation.AnimatedVisibility(
                     visible = cardVisible,
@@ -527,43 +634,74 @@ fun LoginScreen(
                     }
                 }
 
-                // Bottom / Footer: YouTube & Telegram channel buttons with brand logos & Bengali labels
-                if (youtubeUrl != null || telegramUrl != null) {
-                    Row(
+                // Bengali guidance note below Login card / above footer buttons (Telegram channel)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .widthIn(max = 520.dp)
+                        .padding(top = 14.dp, bottom = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MutedSurface.copy(alpha = 0.72f),
+                        border = BorderStroke(1.dp, TelegramBrandBlue.copy(alpha = 0.34f)),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .widthIn(max = 520.dp)
-                            .padding(top = 18.dp, bottom = 6.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                            .testTag("login_telegram_guidance")
                     ) {
-                        if (youtubeUrl != null) {
-                            ChannelFooterButton(
-                                label = "YouTube চ্যানেল",
-                                accentColor = YouTubeBrandRed,
-                                interactionSource = youtubeInteraction,
-                                onClick = { onOpenExternalUrl(youtubeUrl) },
-                                icon = { YouTubeBadgeIcon() },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .testTag("login_youtube_button")
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Campaign,
+                                contentDescription = "Telegram Updates",
+                                tint = TelegramBrandBlue,
+                                modifier = Modifier.size(20.dp)
                             )
-                        }
-                        if (telegramUrl != null) {
-                            ChannelFooterButton(
-                                label = "Telegram চ্যানেল",
-                                accentColor = TelegramBrandBlue,
-                                interactionSource = telegramInteraction,
-                                onClick = { onOpenExternalUrl(telegramUrl) },
-                                icon = { TelegramBadgeIcon() },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .testTag("login_telegram_button")
+                            Text(
+                                text = "নতুন আপডেট ও ফ্রি ভয়েস প্যাক (.jrsff) পেতে আমাদের Telegram চ্যানেলে যুক্ত থাকুন।",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.92f)
                             )
                         }
                     }
-                } else {
-                    Spacer(modifier = Modifier.height(8.dp))
+
+                    // Bottom / Footer: YouTube & Telegram channel buttons (links & handlers unchanged)
+                    if (youtubeUrl != null || telegramUrl != null) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (youtubeUrl != null) {
+                                ChannelFooterButton(
+                                    label = "YouTube চ্যানেল",
+                                    accentColor = YouTubeBrandRed,
+                                    interactionSource = youtubeInteraction,
+                                    onClick = { onOpenExternalUrl(youtubeUrl) },
+                                    icon = { YouTubeBadgeIcon() },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("login_youtube_button")
+                                )
+                            }
+                            if (telegramUrl != null) {
+                                ChannelFooterButton(
+                                    label = "Telegram চ্যানেল",
+                                    accentColor = TelegramBrandBlue,
+                                    interactionSource = telegramInteraction,
+                                    onClick = { onOpenExternalUrl(telegramUrl) },
+                                    icon = { TelegramBadgeIcon() },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("login_telegram_button")
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }

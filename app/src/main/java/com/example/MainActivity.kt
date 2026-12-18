@@ -109,6 +109,10 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
     val pendingVoicePack by viewModel.pendingVoicePack.collectAsStateWithLifecycle()
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
     val pinnedOnly by viewModel.pinnedOnly.collectAsStateWithLifecycle()
+    val selectedFolderId by viewModel.selectedFolderId.collectAsStateWithLifecycle()
+    val folders by viewModel.folders.collectAsStateWithLifecycle()
+    val cardToFolderIds by viewModel.cardToFolderIds.collectAsStateWithLifecycle()
+    val folderToCardCount by viewModel.folderToCardCount.collectAsStateWithLifecycle()
     val allCards by viewModel.allCards.collectAsStateWithLifecycle()
     val cards by viewModel.filteredCards.collectAsStateWithLifecycle()
 
@@ -343,6 +347,10 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
                             isImporting = isImporting,
                             searchQuery = searchQuery,
                             pinnedOnly = pinnedOnly,
+                            folders = folders,
+                            selectedFolderId = selectedFolderId,
+                            cardToFolderIds = cardToFolderIds,
+                            folderToCardCount = folderToCardCount,
                             cards = cards,
                             onRetryRoot = viewModel::checkRootOnLaunch,
                             onOpenSettings = {
@@ -369,6 +377,12 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
                             },
                             onSearchChange = viewModel::setSearchQuery,
                             onPinnedFilterChange = viewModel::setPinnedOnly,
+                            onResetFilters = viewModel::resetLibraryFilters,
+                            onSelectFolder = viewModel::selectFolder,
+                            onCreateFolder = viewModel::createFolder,
+                            onRenameFolder = viewModel::renameFolder,
+                            onDeleteFolder = viewModel::deleteFolder,
+                            onSetCardInFolder = viewModel::setCardInFolder,
                             onPlayStopCard = viewModel::playOrStopCard,
                             onTogglePinCard = viewModel::togglePinned,
                             onPickCardThumbnail = { card ->

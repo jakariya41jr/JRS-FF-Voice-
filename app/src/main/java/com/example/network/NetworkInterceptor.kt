@@ -2,10 +2,11 @@ package com.example.network
 
 import com.example.auth.KeyVerifyMessages
 import com.example.auth.SessionManager
+import com.example.security.NativeEnforcementStatus
+import com.example.security.SecurityCoreOps
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
-import java.net.HttpURLConnection
 import java.net.URL
 import javax.net.ssl.HttpsURLConnection
 
@@ -33,44 +34,43 @@ interface NetworkChain {
 }
 
 /**
- * Automatically injects the current in-memory auth token into every outgoing API/data request.
+ * Delegates request header assembly and token attachment to the native C++ layer
+ * so header keys and bearer token handling stay out of Kotlin/DEX.
  */
 class AuthTokenInterceptor(
-    private val sessionManager: SessionManager
+    private val sessionManager: SessionManager,
+    private val coreOps: SecurityCoreOps = sessionManager.coreOps
 ) : NetworkInterceptor {
     override fun intercept(chain: NetworkChain): ApiResponse {
         val original = chain.request()
-        val updatedHeaders = original.headers.toMutableMap()
-        updatedHeaders["Accept"] = "application/json"
-        updatedHeaders["Cache-Control"] = "no-cache, no-store, must-revalidate"
-        updatedHeaders["Pragma"] = "no-cache"
-
-        if (original.deviceId.isNotBlank()) {
-            updatedHeaders["X-Device-Id"] = original.deviceId
-        }
-
-        val token = sessionManager.currentTokenOrNull()
-        if (!token.isNullOrBlank()) {
-            updatedHeaders["Authorization"] = "Bearer $token"
-            updatedHeaders["X-Auth-Token"] = token
-        } else if (original.requiresAuthToken) {
+        val nativeHeaders = coreOps.buildHeaders(
+            deviceId = original.deviceId,
+            requiresAuth = original.requiresAuthToken,
+            nowMillis = System.currentTimeMillis()
+        )
+        if (nativeHeaders == null) {
             sessionManager.clearSession(KeyVerifyMessages.SESSION_EXPIRED_LOGIN_REQUIRED)
             return ApiResponse(
                 httpCode = 401,
-                body = """{"ok":false,"valid":false,"expired":true,"message":"Session token missing"}"""
+                body = """{"ok":false,"valid":false,"expired":true}"""
             )
         }
+
+        val updatedHeaders = LinkedHashMap<String, String>(original.headers.size + nativeHeaders.size)
+        updatedHeaders.putAll(original.headers)
+        updatedHeaders.putAll(nativeHeaders)
 
         return chain.proceed(original.copy(headers = updatedHeaders))
     }
 }
 
 /**
- * Validates responses on protected calls and immediately clears the session if
- * the server reports an invalid, blocked, or expired token.
+ * Evaluates protected API responses via native C++ and clears the session immediately
+ * if the backend reports an invalid, blocked, or expired token.
  */
 class SessionEnforcementInterceptor(
     private val sessionManager: SessionManager,
+    private val coreOps: SecurityCoreOps = sessionManager.coreOps,
     private val onSessionInvalidated: (String) -> Unit
 ) : NetworkInterceptor {
     override fun intercept(chain: NetworkChain): ApiResponse {
@@ -81,40 +81,26 @@ class SessionEnforcementInterceptor(
             return response
         }
 
-        val trimmed = response.body.trim()
-        val okFlag = extractBooleanField(trimmed, "ok") ?: extractBooleanField(trimmed, "success")
-        val validFlag = extractBooleanField(trimmed, "valid")
-        val expiredFlag = extractBooleanField(trimmed, "expired") == true
-        val bannedFlag = extractBooleanField(trimmed, "banned") == true
-        val lowerBody = trimmed.lowercase()
-
-        val unauthorizedStatus = response.httpCode == 401 || response.httpCode == 403
-        val rejectedPayload = okFlag == false || validFlag == false || expiredFlag || bannedFlag
-
-        if (unauthorizedStatus || rejectedPayload) {
-            val notice = when {
-                bannedFlag || lowerBody.contains("banned") || lowerBody.contains("blocked") ->
-                    KeyVerifyMessages.DEVICE_BANNED
-                expiredFlag || lowerBody.contains("expired") ->
-                    KeyVerifyMessages.EXPIRED_KEY
-                else ->
-                    KeyVerifyMessages.SESSION_EXPIRED_LOGIN_REQUIRED
+        when (coreOps.evaluateEnforcement(response.httpCode, response.body)) {
+            NativeEnforcementStatus.OK -> Unit
+            NativeEnforcementStatus.BANNED -> {
+                val notice = KeyVerifyMessages.DEVICE_BANNED
+                sessionManager.clearSession(notice)
+                onSessionInvalidated(notice)
             }
-            sessionManager.clearSession(notice)
-            onSessionInvalidated(notice)
+            NativeEnforcementStatus.EXPIRED -> {
+                val notice = KeyVerifyMessages.EXPIRED_KEY
+                sessionManager.clearSession(notice)
+                onSessionInvalidated(notice)
+            }
+            NativeEnforcementStatus.INVALID -> {
+                val notice = KeyVerifyMessages.SESSION_EXPIRED_LOGIN_REQUIRED
+                sessionManager.clearSession(notice)
+                onSessionInvalidated(notice)
+            }
         }
 
         return response
-    }
-
-    private fun extractBooleanField(json: String, field: String): Boolean? {
-        val regex = Regex(""""$field"\s*:\s*(true|false|"true"|"false")""", RegexOption.IGNORE_CASE)
-        val match = regex.find(json)?.groupValues?.getOrNull(1)?.trim('"')?.lowercase()
-        return when (match) {
-            "true" -> true
-            "false" -> false
-            else -> null
-        }
     }
 }
 

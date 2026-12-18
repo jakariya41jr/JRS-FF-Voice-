@@ -10,6 +10,8 @@ import com.example.backup.ParsedVoicePack
 import com.example.backup.VoicePackManager
 import com.example.data.db.AppDatabase
 import com.example.data.db.SoundCardEntity
+import com.example.data.db.SoundCardFolderCrossRef
+import com.example.data.db.SoundFolderEntity
 import com.example.data.prefs.AppPreferences
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -23,6 +25,7 @@ class SoundboardRepository(
     private val soundEngine: SoundEngine
 ) {
     private val soundDao = db.soundDao()
+    private val folderDao = db.folderDao()
     private val mediaImporter = MediaImporter(context)
     private val voicePackManager = VoicePackManager(context, mediaImporter)
 
@@ -30,6 +33,8 @@ class SoundboardRepository(
         get() = File(context.filesDir, "sounds").apply { mkdirs() }
 
     val cards: Flow<List<SoundCardEntity>> = soundDao.observeAllCards()
+    val folders: Flow<List<SoundFolderEntity>> = folderDao.observeAllFolders()
+    val folderCrossRefs: Flow<List<SoundCardFolderCrossRef>> = folderDao.observeAllCrossRefs()
 
     suspend fun ensureStarterClipsSeeded() = withContext(Dispatchers.IO) {
         if (!prefs.hasSeededStarter && soundDao.getAllCardsOnce().isEmpty()) {
@@ -172,5 +177,35 @@ class SoundboardRepository(
 
     fun cleanupPendingPack(parsed: ParsedVoicePack?) {
         voicePackManager.cleanupCachedPack(parsed)
+    }
+
+    suspend fun createFolder(name: String, colorIndex: Int = 0): Long {
+        val clean = name.trim().take(28)
+        if (clean.isEmpty()) return -1L
+        return folderDao.insertFolder(
+            SoundFolderEntity(
+                name = clean,
+                colorIndex = colorIndex.coerceIn(0, 5)
+            )
+        )
+    }
+
+    suspend fun renameFolder(folderId: Long, newName: String) {
+        val clean = newName.trim().take(28)
+        if (clean.isNotEmpty()) {
+            folderDao.renameFolder(folderId, clean)
+        }
+    }
+
+    suspend fun deleteFolder(folderId: Long) {
+        folderDao.deleteFolderById(folderId)
+    }
+
+    suspend fun setCardInFolder(cardId: Long, folderId: Long, included: Boolean) {
+        if (included) {
+            folderDao.insertCrossRef(SoundCardFolderCrossRef(cardId = cardId, folderId = folderId))
+        } else {
+            folderDao.deleteCrossRef(cardId = cardId, folderId = folderId)
+        }
     }
 }
