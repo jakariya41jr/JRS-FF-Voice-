@@ -44,3 +44,11 @@
 -keep class rikka.shizuku.** { *; }
 -keep class moe.shizuku.** { *; }
 
+# Floating Overlay & Custom Folder helpers/models
+-keep class com.example.overlay.FloatingOverlayService { *; }
+-keep class com.example.data.repository.FolderTabOrderHelper { *; }
+-keep class com.example.data.repository.OverlayTabHelper { *; }
+-keep class com.example.data.repository.LibraryFilterHelper { *; }
+-keep class com.example.backup.PackFolderSpec { *; }
+-keep class com.example.backup.PackImportSummary { *; }
+-keep class com.example.backup.DuplicateImportMode { *; }

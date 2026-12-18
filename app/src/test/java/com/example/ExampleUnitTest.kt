@@ -684,4 +684,61 @@ class ExampleUnitTest {
             tempAudio.delete()
         }
     }
+
+    @Test
+    fun `overlay tab helper filters custom folders and falls back safely when folder deleted`() {
+        val c1 = com.example.data.db.SoundCardEntity(
+            id = 1L, title = "Pinned Rush", filePath = "/1.wav", format = "WAV", isPinned = true
+        )
+        val c2 = com.example.data.db.SoundCardEntity(
+            id = 2L, title = "Funny Laugh", filePath = "/2.wav", format = "WAV", isPinned = false
+        )
+        val c3 = com.example.data.db.SoundCardEntity(
+            id = 3L, title = "Squad Call", filePath = "/3.wav", format = "WAV", isPinned = false
+        )
+        val cards = listOf(c1, c2, c3)
+        val mapping = mapOf(
+            2L to setOf(10L),
+            3L to setOf(10L, 20L)
+        )
+
+        val ordered = listOf(
+            "folder:10",
+            com.example.data.repository.FolderTabOrderHelper.KEY_PINNED,
+            com.example.data.repository.FolderTabOrderHelper.KEY_ALL_SOUNDS
+        )
+
+        // Selected folder stays intact when still present
+        assertEquals("folder:10", com.example.data.repository.OverlayTabHelper.resolveActiveTabKey("folder:10", ordered))
+        // Deleted folder falls back safely to Pinned
+        assertEquals(
+            com.example.data.repository.FolderTabOrderHelper.KEY_PINNED,
+            com.example.data.repository.OverlayTabHelper.resolveActiveTabKey("folder:999", ordered)
+        )
+
+        // Filtering per overlay tab
+        assertEquals(
+            listOf(1L),
+            com.example.data.repository.OverlayTabHelper.filterForTab(
+                cards, com.example.data.repository.FolderTabOrderHelper.KEY_PINNED, mapping
+            ).map { it.id }
+        )
+        assertEquals(
+            listOf(1L, 2L, 3L),
+            com.example.data.repository.OverlayTabHelper.filterForTab(
+                cards, com.example.data.repository.FolderTabOrderHelper.KEY_ALL_SOUNDS, mapping
+            ).map { it.id }
+        )
+        assertEquals(
+            listOf(2L, 3L),
+            com.example.data.repository.OverlayTabHelper.filterForTab(cards, "folder:10", mapping).map { it.id }
+        )
+
+        // Accent color helper handles arbitrary/negative indices safely
+        assertTrue(com.example.data.repository.OverlayTabHelper.accentHexFor(-1).startsWith("#"))
+        assertEquals(
+            com.example.data.repository.OverlayTabHelper.accentHexFor(0),
+            com.example.data.repository.OverlayTabHelper.accentHexFor(6)
+        )
+    }
 }

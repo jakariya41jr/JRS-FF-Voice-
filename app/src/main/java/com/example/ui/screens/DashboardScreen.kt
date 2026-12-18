@@ -16,7 +16,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -33,11 +33,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -85,10 +87,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -99,8 +99,6 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
@@ -116,7 +114,7 @@ import com.example.audio.InjectionStatus
 import com.example.data.db.SoundCardEntity
 import com.example.data.db.SoundFolderEntity
 import com.example.data.repository.FolderTabOrderHelper
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
 import com.example.system.ActivePrivilegeBackend
 import com.example.system.RootAccessState
 import com.example.system.ShizukuServiceStatus
@@ -225,7 +223,7 @@ fun DashboardScreen(
             horizontalArrangement = Arrangement.spacedBy(7.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            item(span = { GridItemSpan(maxLineSpan) }) {
+            item(key = "top_header_section", span = { GridItemSpan(maxLineSpan) }, contentType = "header") {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     AnimatedVisibility(
                         visible = activeBackend == ActivePrivilegeBackend.NONE && !dismissNonRootNotice,
@@ -295,7 +293,7 @@ fun DashboardScreen(
             }
 
             if (cards.isEmpty()) {
-                item(span = { GridItemSpan(maxLineSpan) }) {
+                item(key = "empty_library_card", span = { GridItemSpan(maxLineSpan) }, contentType = "empty") {
                     val emptyMessage = when {
                         activeFolder != null ->
                             "\"${activeFolder.name}\" ফোল্ডারে কোনো ক্লিপ নেই। যেকোনো কার্ডের ৩-ডট মেনু থেকে Add to Folder ব্যবহার করুন।"
@@ -1089,6 +1087,8 @@ private fun ControlDeckCard(
     }
 }
 
+private const val KEY_ADD_FOLDER_CHIP = "builtin:add_folder"
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SoundLibraryHeader(
@@ -1114,8 +1114,6 @@ private fun SoundLibraryHeader(
     onFilterTabOrderChange: (List<String>) -> Unit
 ) {
     val addAudioInteraction = remember { MutableInteractionSource() }
-    val allTabInteraction = remember { MutableInteractionSource() }
-    val pinnedTabInteraction = remember { MutableInteractionSource() }
     val addFolderInteraction = remember { MutableInteractionSource() }
     val activeFolder = remember(folders, selectedFolderId) {
         folders.firstOrNull { it.id == selectedFolderId }
@@ -1124,22 +1122,90 @@ private fun SoundLibraryHeader(
     val resolvedOrder = remember(filterTabOrder, folders) {
         FolderTabOrderHelper.resolveOrderedKeys(filterTabOrder, folders)
     }
+
     var localOrder by remember { mutableStateOf(resolvedOrder) }
+    var pendingCommittedOrder by remember { mutableStateOf<List<String>?>(null) }
     var draggedKey by remember { mutableStateOf<String?>(null) }
-    var dragOffsetX by remember { mutableFloatStateOf(0f) }
-    val itemWidthsPx = remember { mutableStateMapOf<String, Float>() }
-    val itemLeftPx = remember { mutableStateMapOf<String, Float>() }
-    val rowScrollState = rememberScrollState()
-    val coroutineScope = rememberCoroutineScope()
+    var grabOffsetPx by remember { mutableFloatStateOf(0f) }
+    var dragTouchX by remember { mutableFloatStateOf(0f) }
+
+    val listState = rememberLazyListState()
     val haptic = LocalHapticFeedback.current
-    val spacingPx = with(LocalDensity.current) { 8.dp.toPx() }
+    val density = LocalDensity.current
+    val edgeThresholdPx = remember(density) { with(density) { 44.dp.toPx() } }
+    val edgeScrollStepPx = remember(density) { with(density) { 10.dp.toPx() } }
+
     val latestOrder by rememberUpdatedState(localOrder)
     val latestOnOrderChange by rememberUpdatedState(onFilterTabOrderChange)
     val latestResolvedOrder by rememberUpdatedState(resolvedOrder)
+    val latestPinnedOnly by rememberUpdatedState(pinnedOnly)
+    val latestSelectedFolderId by rememberUpdatedState(selectedFolderId)
+    val latestOnResetFilters by rememberUpdatedState(onResetFilters)
+    val latestOnPinnedFilterChange by rememberUpdatedState(onPinnedFilterChange)
+    val latestOnSelectFolder by rememberUpdatedState(onSelectFolder)
+
+    fun checkAndPerformSwap() {
+        val activeKey = draggedKey ?: return
+        val curOrder = latestOrder
+        val curIdx = curOrder.indexOf(activeKey)
+        if (curIdx < 0) return
+        val visible = listState.layoutInfo.visibleItemsInfo
+        val draggedInfo = visible.firstOrNull { it.key == activeKey } ?: return
+        val draggedLeft = dragTouchX - grabOffsetPx
+        val draggedCenter = draggedLeft + draggedInfo.size * 0.5f
+
+        if (curIdx < curOrder.lastIndex) {
+            val nextInfo = visible.firstOrNull { it.key == curOrder[curIdx + 1] }
+            if (nextInfo != null && draggedCenter > nextInfo.offset + nextInfo.size * 0.55f) {
+                val anchorIdx = listState.firstVisibleItemIndex
+                val anchorOff = listState.firstVisibleItemScrollOffset
+                localOrder = FolderTabOrderHelper.moveItem(curOrder, curIdx, curIdx + 1)
+                listState.requestScrollToItem(anchorIdx, anchorOff)
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                return
+            }
+        }
+        if (curIdx > 0) {
+            val prevInfo = visible.firstOrNull { it.key == curOrder[curIdx - 1] }
+            if (prevInfo != null && draggedCenter < prevInfo.offset + prevInfo.size * 0.45f) {
+                val anchorIdx = listState.firstVisibleItemIndex
+                val anchorOff = listState.firstVisibleItemScrollOffset
+                localOrder = FolderTabOrderHelper.moveItem(curOrder, curIdx, curIdx - 1)
+                listState.requestScrollToItem(anchorIdx, anchorOff)
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            }
+        }
+    }
 
     LaunchedEffect(resolvedOrder, draggedKey) {
-        if (draggedKey == null) {
+        if (draggedKey != null) return@LaunchedEffect
+        val pending = pendingCommittedOrder
+        if (pending != null) {
+            if (resolvedOrder == pending || resolvedOrder.toSet() != localOrder.toSet()) {
+                pendingCommittedOrder = null
+                localOrder = resolvedOrder
+            }
+        } else if (localOrder != resolvedOrder) {
             localOrder = resolvedOrder
+        }
+    }
+
+    LaunchedEffect(draggedKey) {
+        val activeKey = draggedKey ?: return@LaunchedEffect
+        while (draggedKey == activeKey) {
+            val info = listState.layoutInfo
+            val delta = when {
+                dragTouchX < info.viewportStartOffset + edgeThresholdPx -> -edgeScrollStepPx
+                dragTouchX > info.viewportEndOffset - edgeThresholdPx -> edgeScrollStepPx
+                else -> 0f
+            }
+            if (delta != 0f) {
+                val scrolled = listState.scrollBy(delta)
+                if (scrolled != 0f) {
+                    checkAndPerformSwap()
+                }
+            }
+            delay(16L)
         }
     }
 
@@ -1285,120 +1351,112 @@ private fun SoundLibraryHeader(
             )
 
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Row(
+                LazyRow(
+                    state = listState,
+                    userScrollEnabled = draggedKey == null,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .horizontalScroll(rowScrollState, enabled = draggedKey == null),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                        .pointerInput(Unit) {
+                            detectDragGesturesAfterLongPress(
+                                onDragStart = { startOffset ->
+                                    val hitItem = listState.layoutInfo.visibleItemsInfo.firstOrNull { info ->
+                                        val key = info.key as? String
+                                        key != null &&
+                                            key != KEY_ADD_FOLDER_CHIP &&
+                                            startOffset.x >= info.offset &&
+                                            startOffset.x <= info.offset + info.size
+                                    } ?: return@detectDragGesturesAfterLongPress
+                                    val key = hitItem.key as String
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    draggedKey = key
+                                    grabOffsetPx = startOffset.x - hitItem.offset
+                                    dragTouchX = startOffset.x
+                                },
+                                onDrag = { change, _ ->
+                                    if (draggedKey == null) return@detectDragGesturesAfterLongPress
+                                    change.consume()
+                                    dragTouchX = change.position.x
+                                    checkAndPerformSwap()
+                                },
+                                onDragEnd = {
+                                    val activeKey = draggedKey ?: return@detectDragGesturesAfterLongPress
+                                    if (activeKey.isNotEmpty()) {
+                                        val finalOrder = latestOrder
+                                        val changed = finalOrder != latestResolvedOrder
+                                        draggedKey = null
+                                        grabOffsetPx = 0f
+                                        if (changed) {
+                                            pendingCommittedOrder = finalOrder
+                                            latestOnOrderChange(finalOrder)
+                                        }
+                                    }
+                                },
+                                onDragCancel = {
+                                    draggedKey = null
+                                    grabOffsetPx = 0f
+                                    localOrder = pendingCommittedOrder ?: latestResolvedOrder
+                                }
+                            )
+                        }
                 ) {
-                    localOrder.forEach { tabKey ->
+                    items(
+                        items = localOrder,
+                        key = { it },
+                        contentType = { tabKey ->
+                            when (tabKey) {
+                                FolderTabOrderHelper.KEY_ALL_SOUNDS -> "tab_all"
+                                FolderTabOrderHelper.KEY_PINNED -> "tab_pinned"
+                                else -> "tab_folder"
+                            }
+                        }
+                    ) { tabKey ->
                         val isDragging = draggedKey == tabKey
                         Box(
                             modifier = Modifier
                                 .zIndex(if (isDragging) 10f else 0f)
-                                .onGloballyPositioned { coords ->
-                                    itemWidthsPx[tabKey] = coords.size.width.toFloat()
-                                    itemLeftPx[tabKey] = coords.positionInParent().x
-                                }
                                 .graphicsLayer {
-                                    translationX = if (isDragging) dragOffsetX else 0f
-                                    scaleX = if (isDragging) 1.06f else 1f
-                                    scaleY = if (isDragging) 1.06f else 1f
-                                    alpha = if (isDragging) 0.94f else 1f
-                                    shadowElevation = if (isDragging) 12f else 0f
-                                }
-                                .pointerInput(tabKey) {
-                                    detectDragGesturesAfterLongPress(
-                                        onDragStart = {
-                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                            draggedKey = tabKey
-                                            dragOffsetX = 0f
-                                        },
-                                        onDrag = { change, dragAmount ->
-                                            change.consume()
-                                            dragOffsetX += dragAmount.x
-                                            val curOrder = latestOrder
-                                            val curIdx = curOrder.indexOf(tabKey)
-                                            if (curIdx >= 0) {
-                                                val myLeft = itemLeftPx[tabKey] ?: 0f
-                                                val myWidth = itemWidthsPx[tabKey] ?: 0f
-                                                val myCenter = myLeft + dragOffsetX + (myWidth / 2f)
-
-                                                // Edge auto-scroll when dragging near ends of the horizontal bar
-                                                val viewLeft = rowScrollState.value.toFloat()
-                                                val viewRight = viewLeft + size.width * 3f
-                                                if (myLeft + dragOffsetX < viewLeft + 24f && rowScrollState.value > 0) {
-                                                    coroutineScope.launch {
-                                                        rowScrollState.scrollTo((rowScrollState.value - 24).coerceAtLeast(0))
-                                                    }
-                                                } else if (myCenter > viewRight && rowScrollState.value < rowScrollState.maxValue) {
-                                                    coroutineScope.launch {
-                                                        rowScrollState.scrollTo(
-                                                            (rowScrollState.value + 24).coerceAtMost(rowScrollState.maxValue)
-                                                        )
-                                                    }
-                                                }
-
-                                                if (curIdx < curOrder.lastIndex) {
-                                                    val nextKey = curOrder[curIdx + 1]
-                                                    val nextLeft = itemLeftPx[nextKey] ?: (myLeft + myWidth + spacingPx)
-                                                    val nextWidth = itemWidthsPx[nextKey] ?: myWidth
-                                                    val nextCenter = nextLeft + (nextWidth / 2f)
-                                                    if (myCenter > nextCenter) {
-                                                        localOrder = FolderTabOrderHelper.moveItem(curOrder, curIdx, curIdx + 1)
-                                                        dragOffsetX -= (nextWidth + spacingPx)
-                                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                    }
-                                                }
-
-                                                val updatedOrder = latestOrder
-                                                val updatedIdx = updatedOrder.indexOf(tabKey)
-                                                if (updatedIdx > 0) {
-                                                    val prevKey = updatedOrder[updatedIdx - 1]
-                                                    val prevLeft = itemLeftPx[prevKey] ?: (myLeft - myWidth - spacingPx)
-                                                    val prevWidth = itemWidthsPx[prevKey] ?: myWidth
-                                                    val prevCenter = prevLeft + (prevWidth / 2f)
-                                                    if (myCenter < prevCenter) {
-                                                        localOrder = FolderTabOrderHelper.moveItem(updatedOrder, updatedIdx, updatedIdx - 1)
-                                                        dragOffsetX += (prevWidth + spacingPx)
-                                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                    }
-                                                }
-                                            }
-                                        },
-                                        onDragEnd = {
-                                            val finalOrder = latestOrder
-                                            draggedKey = null
-                                            dragOffsetX = 0f
-                                            latestOnOrderChange(finalOrder)
-                                        },
-                                        onDragCancel = {
-                                            draggedKey = null
-                                            dragOffsetX = 0f
-                                            localOrder = latestResolvedOrder
+                                    if (isDragging) {
+                                        val info = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == tabKey }
+                                        translationX = if (info != null) {
+                                            (dragTouchX - grabOffsetPx) - info.offset
+                                        } else {
+                                            0f
                                         }
-                                    )
+                                        scaleX = 1.05f
+                                        scaleY = 1.05f
+                                        alpha = 0.94f
+                                        shadowElevation = 12f
+                                    } else {
+                                        translationX = 0f
+                                        scaleX = 1f
+                                        scaleY = 1f
+                                        alpha = 1f
+                                        shadowElevation = 0f
+                                    }
                                 }
                         ) {
                             when (tabKey) {
                                 FolderTabOrderHelper.KEY_ALL_SOUNDS -> {
+                                    val allSelected = !pinnedOnly && selectedFolderId == null
+                                    val allTabInteraction = remember { MutableInteractionSource() }
                                     FilterChip(
-                                        selected = !pinnedOnly && selectedFolderId == null,
-                                        onClick = { if (draggedKey == null) onResetFilters() },
+                                        selected = allSelected,
+                                        onClick = { if (draggedKey == null) latestOnResetFilters() },
                                         interactionSource = allTabInteraction,
                                         label = { Text("All Sounds") },
                                         border = if (isDragging) {
                                             FilterChipDefaults.filterChipBorder(
                                                 enabled = true,
-                                                selected = !pinnedOnly && selectedFolderId == null,
+                                                selected = allSelected,
                                                 borderColor = CyanVoice,
                                                 borderWidth = 1.5.dp
                                             )
                                         } else {
                                             FilterChipDefaults.filterChipBorder(
                                                 enabled = true,
-                                                selected = !pinnedOnly && selectedFolderId == null
+                                                selected = allSelected
                                             )
                                         },
                                         colors = FilterChipDefaults.filterChipColors(
@@ -1412,9 +1470,14 @@ private fun SoundLibraryHeader(
                                     )
                                 }
                                 FolderTabOrderHelper.KEY_PINNED -> {
+                                    val pinnedTabInteraction = remember { MutableInteractionSource() }
                                     FilterChip(
                                         selected = pinnedOnly,
-                                        onClick = { if (draggedKey == null) onPinnedFilterChange(!pinnedOnly) },
+                                        onClick = {
+                                            if (draggedKey == null) {
+                                                latestOnPinnedFilterChange(!latestPinnedOnly)
+                                            }
+                                        },
                                         interactionSource = pinnedTabInteraction,
                                         label = { Text("Pinned to Overlay") },
                                         border = if (isDragging) {
@@ -1458,7 +1521,14 @@ private fun SoundLibraryHeader(
                                                 .heightIn(min = 48.dp)
                                                 .clip(RoundedCornerShape(10.dp))
                                                 .clickable {
-                                                    if (draggedKey == null) onSelectFolder(folder.id)
+                                                    if (draggedKey == null) {
+                                                        val targetId = folder.id
+                                                        if (latestSelectedFolderId == targetId) {
+                                                            latestOnSelectFolder(null)
+                                                        } else {
+                                                            latestOnSelectFolder(targetId)
+                                                        }
+                                                    }
                                                 }
                                                 .testTag("filter_folder_${folder.id}")
                                         ) {
@@ -1489,30 +1559,32 @@ private fun SoundLibraryHeader(
                         }
                     }
 
-                    OutlinedButton(
-                        onClick = onCreateFolderClick,
-                        interactionSource = addFolderInteraction,
-                        border = BorderStroke(1.dp, CyanVoice.copy(alpha = 0.55f)),
-                        shape = RoundedCornerShape(10.dp),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                        modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .pressScale(addFolderInteraction, pressedScale = 0.96f)
-                            .testTag("add_folder_chip")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.CreateNewFolder,
-                            contentDescription = "New Folder",
-                            tint = CyanVoice,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(5.dp))
-                        Text(
-                            text = "+ Folder",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = CyanVoice,
-                            maxLines = 1
-                        )
+                    item(key = KEY_ADD_FOLDER_CHIP, contentType = "add_folder") {
+                        OutlinedButton(
+                            onClick = onCreateFolderClick,
+                            interactionSource = addFolderInteraction,
+                            border = BorderStroke(1.dp, CyanVoice.copy(alpha = 0.55f)),
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .pressScale(addFolderInteraction, pressedScale = 0.96f)
+                                .testTag("add_folder_chip")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.CreateNewFolder,
+                                contentDescription = "New Folder",
+                                tint = CyanVoice,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = "+ Folder",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = CyanVoice,
+                                maxLines = 1
+                            )
+                        }
                     }
                 }
 

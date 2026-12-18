@@ -34,6 +34,7 @@ import android.view.animation.DecelerateInterpolator
 import android.view.animation.OvershootInterpolator
 import android.widget.FrameLayout
 import android.widget.GridLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -46,6 +47,11 @@ import com.example.audio.AudioRouteState
 import com.example.audio.InjectionMode
 import com.example.audio.InjectionStatus
 import com.example.data.db.SoundCardEntity
+import com.example.data.db.SoundCardFolderCrossRef
+import com.example.data.db.SoundFolderEntity
+import com.example.data.repository.FolderTabOrderHelper
+import com.example.data.repository.LibraryFilterHelper
+import com.example.data.repository.OverlayTabHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -67,17 +73,26 @@ class FloatingOverlayService : Service() {
     private var layoutParams: WindowManager.LayoutParams? = null
 
     private var isExpanded = false
-    private var showPinnedTab = true
+    private var activeTabKey: String = FolderTabOrderHelper.KEY_PINNED
 
     private var statusLabel: TextView? = null
     private var injectionBtn: TextView? = null
     private var myVoiceBtn: TextView? = null
-    private var pinnedTabBtn: TextView? = null
-    private var allTabBtn: TextView? = null
+    private var tabScroll: HorizontalScrollView? = null
+    private var tabContainer: LinearLayout? = null
+    private val tabViewMap = LinkedHashMap<String, View>()
     private var soundGrid: GridLayout? = null
 
     private var latestCards: List<SoundCardEntity> = emptyList()
+    private var latestFolders: List<SoundFolderEntity> = emptyList()
+    private var latestCardToFolderIds: Map<Long, Set<Long>> = emptyMap()
+    private var latestFolderCounts: Map<Long, Int> = emptyMap()
+    private var latestOrderedTabKeys: List<String> = listOf(
+        FolderTabOrderHelper.KEY_PINNED,
+        FolderTabOrderHelper.KEY_ALL_SOUNDS
+    )
     private var latestPlayingId: Long? = null
+    private var lastTabSignature: String = ""
     private var lastRenderedKey: String = ""
     private var lastMyVoiceState: Boolean? = null
     private var lastInjectionMode: InjectionMode? = null
@@ -348,55 +363,29 @@ class FloatingOverlayService : Service() {
         voiceStopRow.addView(rowGap)
         voiceStopRow.addView(stopBtn)
 
-        // Tab Row: Pinned vs All Sounds
-        val tabRow = LinearLayout(this).apply {
+        // Horizontally scrollable Tab Bar: Pinned, All Sounds, and live Room v4 Custom Folders
+        val horizontalTabs = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            clipToPadding = false
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(8)
+            }
+        }
+        val tabsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 0, 0, dp(8))
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            )
         }
-
-        val pinnedTab = TextView(this).apply {
-            text = "Pinned"
-            gravity = Gravity.CENTER
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            paint.isFakeBoldText = true
-            setPadding(dp(8), dp(7), dp(8), dp(7))
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            attachPressScale(this, 0.96f)
-            setOnClickListener {
-                if (!showPinnedTab) {
-                    showPinnedTab = true
-                    updateTabAppearance(animate = true)
-                    renderSoundGrid(animateSwap = true)
-                }
-            }
-        }
-        pinnedTabBtn = pinnedTab
-
-        val tabSpacer = View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(6), dp(1))
-        }
-
-        val allTab = TextView(this).apply {
-            text = "All Sounds"
-            gravity = Gravity.CENTER
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            paint.isFakeBoldText = true
-            setPadding(dp(8), dp(7), dp(8), dp(7))
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            attachPressScale(this, 0.96f)
-            setOnClickListener {
-                if (showPinnedTab) {
-                    showPinnedTab = false
-                    updateTabAppearance(animate = true)
-                    renderSoundGrid(animateSwap = true)
-                }
-            }
-        }
-        allTabBtn = allTab
-
-        tabRow.addView(pinnedTab)
-        tabRow.addView(tabSpacer)
-        tabRow.addView(allTab)
+        horizontalTabs.addView(tabsRow)
+        tabScroll = horizontalTabs
+        tabContainer = tabsRow
 
         // 3-Column Quick Sound Grid inside ScrollView
         val gridScroll = ScrollView(this).apply {
@@ -419,7 +408,7 @@ class FloatingOverlayService : Service() {
         panel.addView(headerRow)
         panel.addView(injectionToggle)
         panel.addView(voiceStopRow)
-        panel.addView(tabRow)
+        panel.addView(horizontalTabs)
         panel.addView(gridScroll)
 
         root.addView(bubble)
@@ -511,7 +500,7 @@ class FloatingOverlayService : Service() {
 
         rootContainer = root
         layoutParams = params
-        updateTabAppearance(animate = false)
+        renderTabStrip(forceUpdate = true)
         windowManager.addView(root, params)
     }
 
@@ -590,41 +579,82 @@ class FloatingOverlayService : Service() {
             }
         }
 
-        scope.launch {
-            combine(
-                container.repository.cards,
-                engine.playingCardId,
-                engine.playingCardTitle,
-                engine.myVoiceEnabled,
-                engine.routeState
-            ) { cards, playingId, playingTitle, myVoice, routeState ->
-                OverlaySnapshot(
-                    cards = cards,
-                    playingId = playingId,
-                    playingTitle = playingTitle,
-                    myVoice = myVoice,
-                    routeState = routeState,
-                    injectionStatus = engine.injectionStatus.value
-                )
-            }.combine(engine.injectionStatus) { snap, injStatus ->
-                snap.copy(injectionStatus = injStatus)
-            }.collect { snap ->
-                latestCards = snap.cards
-                latestPlayingId = snap.playingId
+        val libraryFlow = combine(
+            container.repository.cards,
+            container.repository.folders,
+            container.repository.folderCrossRefs,
+            container.prefs.filterTabOrder
+        ) { cards, folders, refs, tabOrder ->
+            OverlayLibraryData(
+                cards = cards,
+                folders = folders,
+                crossRefs = refs,
+                tabOrder = tabOrder
+            )
+        }
 
-                updateBubbleAndHeader(snap.routeState, snap.playingTitle, snap.myVoice, snap.injectionStatus)
+        val engineFlow = combine(
+            engine.playingCardId,
+            engine.playingCardTitle,
+            engine.myVoiceEnabled,
+            engine.routeState,
+            engine.injectionStatus
+        ) { playingId, playingTitle, myVoice, routeState, injStatus ->
+            OverlayEngineData(
+                playingId = playingId,
+                playingTitle = playingTitle,
+                myVoice = myVoice,
+                routeState = routeState,
+                injectionStatus = injStatus
+            )
+        }
+
+        scope.launch {
+            combine(libraryFlow, engineFlow) { lib, eng ->
+                OverlaySnapshot(lib = lib, eng = eng)
+            }.collect { snap ->
+                val validCardIds = snap.lib.cards.mapTo(HashSet(snap.lib.cards.size)) { it.id }
+                latestCards = snap.lib.cards
+                latestFolders = snap.lib.folders
+                latestCardToFolderIds = LibraryFilterHelper.buildCardToFolderMap(snap.lib.crossRefs)
+                latestFolderCounts = LibraryFilterHelper.buildFolderCounts(snap.lib.crossRefs, validCardIds)
+                latestOrderedTabKeys = FolderTabOrderHelper.resolveOrderedKeys(
+                    storedOrder = snap.lib.tabOrder,
+                    folders = snap.lib.folders
+                )
+                activeTabKey = OverlayTabHelper.resolveActiveTabKey(activeTabKey, latestOrderedTabKeys)
+                latestPlayingId = snap.eng.playingId
+
+                updateBubbleAndHeader(
+                    snap.eng.routeState,
+                    snap.eng.playingTitle,
+                    snap.eng.myVoice,
+                    snap.eng.injectionStatus
+                )
+                renderTabStrip(forceUpdate = false)
                 renderSoundGrid(animateSwap = false)
             }
         }
     }
 
-    private data class OverlaySnapshot(
+    private data class OverlayLibraryData(
         val cards: List<SoundCardEntity>,
+        val folders: List<SoundFolderEntity>,
+        val crossRefs: List<SoundCardFolderCrossRef>,
+        val tabOrder: List<String>
+    )
+
+    private data class OverlayEngineData(
         val playingId: Long?,
         val playingTitle: String?,
         val myVoice: Boolean,
         val routeState: AudioRouteState,
         val injectionStatus: InjectionStatus
+    )
+
+    private data class OverlaySnapshot(
+        val lib: OverlayLibraryData,
+        val eng: OverlayEngineData
     )
 
     private fun updateBubbleAndHeader(
@@ -818,65 +848,194 @@ class FloatingOverlayService : Service() {
         }
     }
 
-    private fun updateTabAppearance(animate: Boolean) {
-        val activeBg = Color.parseColor("#00E5FF")
-        val inactiveBg = Color.parseColor("#262B33")
-        val activeText = Color.parseColor("#061318")
-        val inactiveText = Color.parseColor("#9AA4B2")
-        val radius = dp(10).toFloat()
+    private fun renderTabStrip(forceUpdate: Boolean) {
+        val row = tabContainer ?: return
+        val foldersById = latestFolders.associateBy { it.id }
 
-        pinnedTabBtn?.let { btn ->
-            if (animate) {
-                animateButtonColors(
-                    btn,
-                    if (showPinnedTab) inactiveBg else activeBg,
-                    if (showPinnedTab) activeBg else inactiveBg,
-                    Color.TRANSPARENT,
-                    Color.TRANSPARENT,
-                    if (showPinnedTab) inactiveText else activeText,
-                    if (showPinnedTab) activeText else inactiveText,
-                    radius
-                )
-            } else {
-                btn.setTextColor(if (showPinnedTab) activeText else inactiveText)
-                btn.background = GradientDrawable().apply {
-                    setColor(if (showPinnedTab) activeBg else inactiveBg)
-                    cornerRadius = radius
+        val tabSignature = buildString {
+            append(activeTabKey).append('|')
+            latestOrderedTabKeys.forEach { key ->
+                append(key)
+                val fId = FolderTabOrderHelper.parseFolderId(key)
+                if (fId != null) {
+                    val folder = foldersById[fId]
+                    append(':').append(folder?.name.orEmpty())
+                    append(':').append(folder?.colorIndex ?: 0)
+                    append(':').append(latestFolderCounts[fId] ?: 0)
                 }
+                append(';')
             }
         }
-        allTabBtn?.let { btn ->
-            if (animate) {
-                animateButtonColors(
-                    btn,
-                    if (!showPinnedTab) inactiveBg else activeBg,
-                    if (!showPinnedTab) activeBg else inactiveBg,
-                    Color.TRANSPARENT,
-                    Color.TRANSPARENT,
-                    if (!showPinnedTab) inactiveText else activeText,
-                    if (!showPinnedTab) activeText else inactiveText,
-                    radius
-                )
-            } else {
-                btn.setTextColor(if (!showPinnedTab) activeText else inactiveText)
-                btn.background = GradientDrawable().apply {
-                    setColor(if (!showPinnedTab) activeBg else inactiveBg)
-                    cornerRadius = radius
+        if (!forceUpdate && tabSignature == lastTabSignature) return
+        lastTabSignature = tabSignature
+
+        row.removeAllViews()
+        tabViewMap.clear()
+
+        val lastIdx = latestOrderedTabKeys.lastIndex
+        latestOrderedTabKeys.forEachIndexed { index, key ->
+            val isSelected = key == activeTabKey
+            val tabView: View = when (key) {
+                FolderTabOrderHelper.KEY_PINNED -> createBuiltinTabChip(
+                    label = "Pinned",
+                    activeColor = Color.parseColor("#FBBF24"),
+                    isSelected = isSelected
+                ) {
+                    selectOverlayTab(key)
+                }
+                FolderTabOrderHelper.KEY_ALL_SOUNDS -> createBuiltinTabChip(
+                    label = "All Sounds",
+                    activeColor = Color.parseColor("#00E5FF"),
+                    isSelected = isSelected
+                ) {
+                    selectOverlayTab(key)
+                }
+                else -> {
+                    val fId = FolderTabOrderHelper.parseFolderId(key)
+                    val folder = fId?.let { foldersById[it] } ?: return@forEachIndexed
+                    val accentColor = Color.parseColor(OverlayTabHelper.accentHexFor(folder.colorIndex))
+                    val count = latestFolderCounts[folder.id] ?: 0
+                    createFolderTabChip(
+                        label = "${folder.name} ($count)",
+                        accentColor = accentColor,
+                        isSelected = isSelected
+                    ) {
+                        selectOverlayTab(key)
+                    }
                 }
             }
+
+            val lp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                if (index < lastIdx) {
+                    marginEnd = dp(6)
+                }
+            }
+            tabView.layoutParams = lp
+            tabViewMap[key] = tabView
+            row.addView(tabView)
+        }
+    }
+
+    private fun selectOverlayTab(targetKey: String) {
+        if (activeTabKey == targetKey) return
+        activeTabKey = targetKey
+        renderTabStrip(forceUpdate = true)
+        renderSoundGrid(animateSwap = true)
+        ensureActiveTabVisible(targetKey)
+    }
+
+    private fun ensureActiveTabVisible(key: String) {
+        val scroll = tabScroll ?: return
+        val tab = tabViewMap[key] ?: return
+        scroll.post {
+            val targetLeft = (tab.left - dp(12)).coerceAtLeast(0)
+            val targetRight = tab.right + dp(12)
+            val viewLeft = scroll.scrollX
+            val viewRight = viewLeft + scroll.width
+            if (targetLeft < viewLeft) {
+                scroll.smoothScrollTo(targetLeft, 0)
+            } else if (targetRight > viewRight && scroll.width > 0) {
+                scroll.smoothScrollTo(targetRight - scroll.width, 0)
+            }
+        }
+    }
+
+    private fun createBuiltinTabChip(
+        label: String,
+        activeColor: Int,
+        isSelected: Boolean,
+        onClick: () -> Unit
+    ): View {
+        val inactiveBg = Color.parseColor("#262B33")
+        val inactiveBorder = Color.parseColor("#333B46")
+        val activeText = Color.parseColor("#061318")
+        val inactiveText = Color.parseColor("#CBD5E1")
+
+        return TextView(this).apply {
+            text = label
+            gravity = Gravity.CENTER
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            paint.isFakeBoldText = isSelected
+            setTextColor(if (isSelected) activeText else inactiveText)
+            setPadding(dp(11), dp(7), dp(11), dp(7))
+            minimumHeight = dp(32)
+            background = GradientDrawable().apply {
+                setColor(if (isSelected) activeColor else inactiveBg)
+                cornerRadius = dp(10).toFloat()
+                setStroke(dp(1), if (isSelected) activeColor else inactiveBorder)
+            }
+            attachPressScale(this, 0.95f)
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun createFolderTabChip(
+        label: String,
+        accentColor: Int,
+        isSelected: Boolean,
+        onClick: () -> Unit
+    ): View {
+        val inactiveBg = Color.parseColor("#262B33")
+        val activeText = Color.parseColor("#0A1014")
+        val inactiveText = Color.parseColor("#F8FAFC")
+        val strokeColor = if (isSelected) {
+            accentColor
+        } else {
+            Color.argb(120, Color.red(accentColor), Color.green(accentColor), Color.blue(accentColor))
+        }
+
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(32)
+            setPadding(dp(10), dp(7), dp(11), dp(7))
+            background = GradientDrawable().apply {
+                setColor(if (isSelected) accentColor else inactiveBg)
+                cornerRadius = dp(10).toFloat()
+                setStroke(dp(1), strokeColor)
+            }
+
+            val dot = View(context).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(7), dp(7)).apply {
+                    marginEnd = dp(5)
+                }
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(if (isSelected) activeText else accentColor)
+                }
+            }
+
+            val textView = TextView(context).apply {
+                text = label
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                paint.isFakeBoldText = isSelected
+                setTextColor(if (isSelected) activeText else inactiveText)
+            }
+
+            addView(dot)
+            addView(textView)
+            attachPressScale(this, 0.95f)
+            setOnClickListener { onClick() }
         }
     }
 
     private fun renderSoundGrid(animateSwap: Boolean) {
         val grid = soundGrid ?: return
-        val list = if (showPinnedTab) {
-            latestCards.filter { it.isPinned }
-        } else {
-            latestCards
-        }
+        val list = OverlayTabHelper.filterForTab(
+            cards = latestCards,
+            activeTabKey = activeTabKey,
+            cardToFolderIds = latestCardToFolderIds
+        )
 
         val renderKey = buildString {
-            append(showPinnedTab).append('|').append(latestPlayingId).append('|')
+            append(activeTabKey).append('|').append(latestPlayingId).append('|')
             list.forEach { card ->
                 append(card.id).append(':').append(card.title).append(':')
                     .append(card.isPinned).append(':').append(card.thumbnailPath.orEmpty()).append(';')
@@ -888,8 +1047,15 @@ class FloatingOverlayService : Service() {
         grid.removeAllViews()
 
         if (list.isEmpty()) {
+            val activeFolderName = FolderTabOrderHelper.parseFolderId(activeTabKey)
+                ?.let { fId -> latestFolders.firstOrNull { it.id == fId }?.name }
+            val emptyMessage = when {
+                activeTabKey == FolderTabOrderHelper.KEY_PINNED -> "No pinned sounds"
+                activeFolderName != null -> "No clips in \"$activeFolderName\""
+                else -> "No sounds loaded"
+            }
             val emptyTv = TextView(this).apply {
-                text = if (showPinnedTab) "No pinned sounds" else "No sounds loaded"
+                text = emptyMessage
                 setTextColor(Color.parseColor("#9AA4B2"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 gravity = Gravity.CENTER
@@ -964,6 +1130,7 @@ class FloatingOverlayService : Service() {
             artBox.addView(thumbView)
 
             val thumbPath = card.thumbnailPath
+            thumbView.tag = thumbPath
             if (!thumbPath.isNullOrBlank()) {
                 val cached = thumbCache.get(thumbPath)
                 if (cached != null) {
@@ -974,7 +1141,9 @@ class FloatingOverlayService : Service() {
                         if (bmp != null) {
                             thumbCache.put(thumbPath, bmp)
                             withContext(Dispatchers.Main) {
-                                thumbView.setImageBitmap(bmp)
+                                if (thumbView.tag == thumbPath) {
+                                    thumbView.setImageBitmap(bmp)
+                                }
                             }
                         }
                     }

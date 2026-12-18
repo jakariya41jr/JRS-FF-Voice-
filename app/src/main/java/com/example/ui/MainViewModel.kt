@@ -107,7 +107,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _uiMessages = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val uiMessages: SharedFlow<String> = _uiMessages.asSharedFlow()
 
-    // Protected data: emits empty list unless a valid in-memory auth token & backend config exist
+    // Protected data: emits empty list unless a valid in-memory auth token & backend config exist.
+    // Eagerly retains the latest snapshot across recompositions/navigation so the library never flickers to 0.
     val allCards: StateFlow<List<SoundCardEntity>> = combine(
         repository.cards,
         isAuthenticated
@@ -115,7 +116,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (authed) cards else emptyList()
     }.stateIn(
         scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5000),
+        started = SharingStarted.Eagerly,
         initialValue = emptyList()
     )
 
@@ -126,7 +127,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (authed) list else emptyList()
     }.stateIn(
         scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5000),
+        started = SharingStarted.Eagerly,
         initialValue = emptyList()
     )
 
@@ -137,7 +138,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (authed) LibraryFilterHelper.buildCardToFolderMap(refs) else emptyMap()
     }.stateIn(
         scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5000),
+        started = SharingStarted.Eagerly,
         initialValue = emptyMap()
     )
 
@@ -155,7 +156,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }.stateIn(
         scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5000),
+        started = SharingStarted.Eagerly,
         initialValue = emptyMap()
     )
 
@@ -175,7 +176,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
     }.stateIn(
         scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5000),
+        started = SharingStarted.Eagerly,
         initialValue = emptyList()
     )
 
@@ -394,12 +395,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setPinnedOnly(pinnedOnly: Boolean) {
         if (!requireProtectedAccess()) return
+        if (pinnedOnly) {
+            _selectedFolderId.value = null
+        }
         _pinnedOnly.value = pinnedOnly
     }
 
     fun selectFolder(folderId: Long?) {
         if (!requireProtectedAccess()) return
-        _selectedFolderId.value = if (_selectedFolderId.value == folderId) null else folderId
+        if (folderId == null) {
+            _selectedFolderId.value = null
+        } else if (_selectedFolderId.value == folderId) {
+            _selectedFolderId.value = null
+        } else {
+            _pinnedOnly.value = false
+            _selectedFolderId.value = folderId
+        }
     }
 
     fun resetLibraryFilters() {

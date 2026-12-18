@@ -3,8 +3,8 @@ package com.example.data.repository
 import com.example.data.db.SoundFolderEntity
 
 /**
- * Pure-Kotlin ordering helper for the Sound Library filter bar tabs/chips.
- * Persisted solely in local AppPreferences; never affects FloatingOverlayService.
+ * Pure-Kotlin ordering helper for the Sound Library and Floating Overlay filter tabs/chips.
+ * Persisted solely in local AppPreferences so Room schema v4 and MIGRATION_3_4 stay untouched.
  */
 object FolderTabOrderHelper {
     const val KEY_ALL_SOUNDS = "builtin:all"
@@ -66,5 +66,67 @@ object FolderTabOrderHelper {
             .map { it.trim() }
             .filter { it.isNotEmpty() }
             .distinct()
+    }
+}
+
+/**
+ * Pure-Kotlin helper for FloatingOverlayService tab ordering, fallback, and clip filtering.
+ */
+object OverlayTabHelper {
+    val FOLDER_ACCENT_HEX: Array<String> = arrayOf(
+        "#38BDF8", // Sky Teal
+        "#818CF8", // Soft Indigo
+        "#34D399", // Muted Emerald
+        "#FBBF24", // Warm Amber
+        "#FB7185", // Soft Coral
+        "#2DD4BF"  // Cool Mint
+    )
+
+    fun accentHexFor(colorIndex: Int): String {
+        val safe = ((colorIndex % FOLDER_ACCENT_HEX.size) + FOLDER_ACCENT_HEX.size) % FOLDER_ACCENT_HEX.size
+        return FOLDER_ACCENT_HEX[safe]
+    }
+
+    fun resolveActiveTabKey(
+        currentKey: String,
+        orderedKeys: List<String>
+    ): String {
+        if (currentKey in orderedKeys) return currentKey
+        return when {
+            FolderTabOrderHelper.KEY_PINNED in orderedKeys -> FolderTabOrderHelper.KEY_PINNED
+            FolderTabOrderHelper.KEY_ALL_SOUNDS in orderedKeys -> FolderTabOrderHelper.KEY_ALL_SOUNDS
+            else -> orderedKeys.firstOrNull() ?: FolderTabOrderHelper.KEY_PINNED
+        }
+    }
+
+    fun filterForTab(
+        cards: List<com.example.data.db.SoundCardEntity>,
+        activeTabKey: String,
+        cardToFolderIds: Map<Long, Set<Long>>
+    ): List<com.example.data.db.SoundCardEntity> {
+        return when (activeTabKey) {
+            FolderTabOrderHelper.KEY_PINNED -> LibraryFilterHelper.filterCards(
+                cards = cards,
+                searchQuery = "",
+                pinnedOnly = true,
+                selectedFolderId = null,
+                cardToFolderIds = cardToFolderIds
+            )
+            FolderTabOrderHelper.KEY_ALL_SOUNDS -> cards
+            else -> {
+                val folderId = FolderTabOrderHelper.parseFolderId(activeTabKey)
+                if (folderId == null) {
+                    cards
+                } else {
+                    LibraryFilterHelper.filterCards(
+                        cards = cards,
+                        searchQuery = "",
+                        pinnedOnly = false,
+                        selectedFolderId = folderId,
+                        cardToFolderIds = cardToFolderIds
+                    )
+                }
+            }
+        }
     }
 }
