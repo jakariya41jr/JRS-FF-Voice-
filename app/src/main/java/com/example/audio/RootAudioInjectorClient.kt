@@ -103,7 +103,9 @@ class RootAudioInjectorClient {
         suBinary: String,
         apkPath: String,
         preferredSampleRate: Int = 48000,
-        timeoutMs: Long = 3800L
+        timeoutMs: Long = 3800L,
+        appPackage: String = "",
+        modeTag: String = "permanent"
     ): InjectorStartResult {
         stop()
 
@@ -112,8 +114,11 @@ class RootAudioInjectorClient {
         }
 
         val safeApk = apkPath.replace("'", "")
+        val safePkg = appPackage.replace(Regex("[^a-zA-Z0-9._]"), "")
+        val safeMode = modeTag.replace(Regex("[^a-zA-Z0-9_-]"), "").ifEmpty { "permanent" }
+        val extraArgs = if (safePkg.isNotEmpty()) " $safePkg $safeMode" else " - $safeMode"
         val shellCmd =
-            "export CLASSPATH='$safeApk'; exec app_process /system/bin com.example.audio.RootAudioPolicyProcess $preferredSampleRate"
+            "export CLASSPATH='$safeApk'; exec app_process /system/bin com.example.audio.RootAudioPolicyProcess $preferredSampleRate$extraArgs"
 
         val spawned: Process
         try {
@@ -121,12 +126,12 @@ class RootAudioInjectorClient {
                 .redirectErrorStream(true)
                 .start()
         } catch (t: Throwable) {
-            return InjectorStartResult.Failed("Failed to launch su/app_process: ${t.message}")
+            return InjectorStartResult.Failed("Failed to launch su/app_process: ${t.message ?: t.javaClass.simpleName}")
         }
 
         val readyLatch = CountDownLatch(1)
         var startResult: InjectorStartResult? = null
-        val collectedLogs = ArrayList<String>(8)
+        val collectedLogs = ArrayList<String>(10)
 
         val reader = Thread {
             try {
@@ -147,9 +152,13 @@ class RootAudioInjectorClient {
                             val reason = trimmed.removePrefix("FAILED:").trim().ifEmpty { "Unknown AudioPolicy failure" }
                             startResult = InjectorStartResult.Failed(reason)
                             readyLatch.countDown()
+                        } else if (trimmed.startsWith("LOG:")) {
+                            if (collectedLogs.size < 10) {
+                                collectedLogs.add(trimmed.removePrefix("LOG:").trim())
+                            }
                         } else if (trimmed == "STOPPED") {
                             running.set(false)
-                        } else if (collectedLogs.size < 8) {
+                        } else if (collectedLogs.size < 10) {
                             collectedLogs.add(trimmed)
                         }
                     }
@@ -159,7 +168,7 @@ class RootAudioInjectorClient {
                 running.set(false)
                 if (startResult == null) {
                     val detail = if (collectedLogs.isNotEmpty()) {
-                        collectedLogs.joinToString(" | ").take(180)
+                        collectedLogs.joinToString(" | ").take(200)
                     } else {
                         "Root AudioPolicy process exited before READY"
                     }

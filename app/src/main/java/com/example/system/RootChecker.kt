@@ -228,9 +228,10 @@ class RootChecker(
         val appProcessCheck = executeSuCommand("test -x /system/bin/app_process || test -x /system/bin/app_process64 || command -v app_process")
         val appProcessAvailable = appProcessCheck.first == 0 && getAppApkPath().isNotBlank()
 
+        val isTempRootShizuku = prefs?.privilegeMode?.value == PrivilegeModePreference.SHIZUKU
         var cardsOutput = executeSuCommand("cat /proc/asound/cards 2>/dev/null").second
         var loopbackIdx = RootAudioParser.parseLoopbackCardIndex(cardsOutput)
-        if (loopbackIdx == null) {
+        if (loopbackIdx == null && !isTempRootShizuku) {
             executeSuCommand("modprobe snd-aloop 2>/dev/null; true")
             cardsOutput = executeSuCommand("cat /proc/asound/cards 2>/dev/null").second
             loopbackIdx = RootAudioParser.parseLoopbackCardIndex(cardsOutput)

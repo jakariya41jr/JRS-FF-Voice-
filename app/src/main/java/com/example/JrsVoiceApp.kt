@@ -43,6 +43,13 @@ class AppContainer(app: Application) {
         onSessionInvalidated = { soundEngine.shutdown() }
     )
     val repository = SoundboardRepository(app, database, prefs, soundEngine)
+
+    init {
+        soundEngine.attachPrivilegeProvider(
+            activeBackendProvider = { privilegeManager.activeBackend.value },
+            shizukuStatusProvider = { privilegeManager.checkShizukuStatusSafe() }
+        )
+    }
 }
 
 class JrsVoiceApp : Application() {

@@ -79,25 +79,183 @@ object RootAudioPolicyProcess {
         val excludeUidApplied: Boolean
     )
 
+    data class ResolvedContext(
+        val context: Context?,
+        val source: String,
+        val errorDetail: String? = null
+    )
+
+    /**
+     * Unwraps reflection wrappers like InvocationTargetException (whose outer message is often null)
+     * so diagnostic logs always report the real underlying failure cause.
+     */
+    fun unwrapThrowable(throwable: Throwable): Throwable {
+        var current: Throwable = throwable
+        var depth = 0
+        while (depth < 6) {
+            val next = when (current) {
+                is java.lang.reflect.InvocationTargetException -> current.targetException ?: current.cause
+                else -> current.cause
+            }
+            if (next == null || next === current) break
+            current = next
+            depth++
+        }
+        return current
+    }
+
+    fun formatThrowable(throwable: Throwable): String {
+        val root = unwrapThrowable(throwable)
+        val msg = root.message?.trim().takeIf { !it.isNullOrEmpty() } ?: "no detail"
+        return "${root.javaClass.simpleName}: $msg"
+    }
+
+    /**
+     * Resolves a usable Context without crashing on Android builds or Temp Root / Shizuku contexts
+     * where ActivityThread.systemMain().getSystemContext() throws InvocationTargetException(null).
+     * Order:
+     *   1. ActivityThread.currentApplication()?.applicationContext
+     *   2. ActivityThread.currentActivityThread()?.getApplication()?.applicationContext
+     *   3. createPackageContext(preferredPackage) on any available base/app context
+     *   4. Optional fallback: ActivityThread.systemMain()?.getSystemContext()
+     */
+    private fun resolveAudioContext(preferredPackage: String?): ResolvedContext {
+        val errors = ArrayList<String>(4)
+        val atClass = try {
+            Class.forName("android.app.ActivityThread")
+        } catch (t: Throwable) {
+            return ResolvedContext(
+                context = null,
+                source = "none",
+                errorDetail = "ActivityThread unavailable (${formatThrowable(t)})"
+            )
+        }
+
+        var candidateBase: Context? = null
+
+        // 1. Try currentApplication().applicationContext
+        try {
+            val app = atClass.getMethod("currentApplication").invoke(null) as? Context
+            val appCtx = app?.applicationContext ?: app
+            if (appCtx != null) {
+                return ResolvedContext(context = appCtx, source = "applicationContext")
+            }
+        } catch (t: Throwable) {
+            val detail = formatThrowable(t)
+            errors.add("currentApplication=$detail")
+            emitLine("LOG:currentApplication skipped ($detail)")
+        }
+
+        // 2. Try currentActivityThread() -> getApplication().applicationContext / getSystemContext()
+        try {
+            val thread = atClass.getMethod("currentActivityThread").invoke(null)
+            if (thread != null) {
+                val app = runCatching {
+                    atClass.getMethod("getApplication").invoke(thread) as? Context
+                }.getOrNull()
+                val appCtx = app?.applicationContext ?: app
+                if (appCtx != null) {
+                    return ResolvedContext(context = appCtx, source = "activityThread.applicationContext")
+                }
+
+                val existingSys = runCatching {
+                    atClass.getMethod("getSystemContext").invoke(thread) as? Context
+                }.getOrNull()
+                if (existingSys != null) {
+                    candidateBase = existingSys
+                }
+            }
+        } catch (t: Throwable) {
+            val detail = formatThrowable(t)
+            errors.add("currentActivityThread=$detail")
+            emitLine("LOG:currentActivityThread skipped ($detail)")
+        }
+
+        // 3. Try creating package context from candidateBase when available
+        if (candidateBase != null) {
+            if (!preferredPackage.isNullOrBlank()) {
+                try {
+                    val pkgCtx = candidateBase.createPackageContext(
+                        preferredPackage,
+                        Context.CONTEXT_IGNORE_SECURITY
+                    )
+                    val pkgAppCtx = pkgCtx.applicationContext ?: pkgCtx
+                    return ResolvedContext(context = pkgAppCtx, source = "packageContext:$preferredPackage")
+                } catch (t: Throwable) {
+                    val detail = formatThrowable(t)
+                    errors.add("createPackageContext=$detail")
+                    emitLine("LOG:createPackageContext skipped ($detail)")
+                }
+            }
+            return ResolvedContext(context = candidateBase, source = "existingSystemContext")
+        }
+
+        // 4. Optional fallback: ActivityThread.systemMain().getSystemContext()
+        try {
+            val systemMain = atClass.getMethod("systemMain").invoke(null)
+            val sysCtx = atClass.getMethod("getSystemContext").invoke(systemMain) as? Context
+            if (sysCtx != null) {
+                if (!preferredPackage.isNullOrBlank()) {
+                    val pkgCtx = runCatching {
+                        sysCtx.createPackageContext(preferredPackage, Context.CONTEXT_IGNORE_SECURITY)
+                    }.getOrNull()
+                    if (pkgCtx != null) {
+                        return ResolvedContext(
+                            context = pkgCtx.applicationContext ?: pkgCtx,
+                            source = "systemMain.packageContext:$preferredPackage"
+                        )
+                    }
+                }
+                return ResolvedContext(context = sysCtx, source = "systemContext_fallback")
+            }
+            errors.add("systemMain=returned null context")
+        } catch (t: Throwable) {
+            val detail = formatThrowable(t)
+            errors.add("systemMain=$detail")
+            emitLine("LOG:systemContext fallback failed ($detail)")
+        }
+
+        return ResolvedContext(
+            context = null,
+            source = "none",
+            errorDetail = errors.joinToString(" | ").ifBlank { "No usable Context available" }
+        )
+    }
+
     @JvmStatic
     fun main(args: Array<String>) {
         try {
-            Looper.prepare()
+            if (Looper.myLooper() == null) {
+                Looper.prepare()
+            }
         } catch (_: Throwable) {
         }
         val mainLooper = Looper.myLooper()
 
-        val preferredRate = args.firstOrNull()?.toIntOrNull() ?: 48000
+        val preferredRate = args.getOrNull(0)?.toIntOrNull() ?: 48000
+        val preferredPackage = args.getOrNull(1)?.trim().takeIf { !it.isNullOrEmpty() }
+        val modeTag = args.getOrNull(2)?.trim().orEmpty().ifEmpty { "permanent" }
 
-        val context: Context
-        val audioManager: AudioManager
-        try {
-            val atClass = Class.forName("android.app.ActivityThread")
-            val systemMain = atClass.getMethod("systemMain").invoke(null)
-            context = atClass.getMethod("getSystemContext").invoke(systemMain) as Context
-            audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        emitLine("LOG:Init mode=$modeTag rate=$preferredRate pkg=${preferredPackage ?: "auto"}")
+
+        val resolved = resolveAudioContext(preferredPackage)
+        val context = resolved.context
+        if (context == null) {
+            emitLine("FAILED:Audio context unavailable (${resolved.errorDetail ?: "unknown error"})")
+            System.exit(1)
+            return
+        }
+        emitLine("LOG:Context resolved via ${resolved.source}")
+
+        val audioManager = try {
+            context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         } catch (t: Throwable) {
-            emitLine("FAILED:SystemContext init failed (${t.javaClass.simpleName}: ${t.message})")
+            emitLine("FAILED:AudioManager unavailable (${formatThrowable(t)})")
+            System.exit(1)
+            return
+        }
+        if (audioManager == null) {
+            emitLine("FAILED:AudioManager returned null (${resolved.source})")
             System.exit(1)
             return
         }
@@ -448,8 +606,7 @@ object RootAudioPolicyProcess {
                         excludeUidApplied = excludeApplied
                     ) to "OK"
                 } catch (t: Throwable) {
-                    val cause = t.cause ?: t
-                    lastError = "${cause.javaClass.simpleName}: ${cause.message}"
+                    lastError = formatThrowable(t)
                     if (registeredPolicy != null) {
                         runCatching {
                             AudioManager::class.java.getMethod("unregisterAudioPolicy", audioPolicyClass)

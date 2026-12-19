@@ -989,10 +989,20 @@ private fun ShizukuAndPrivilegeCard(
     }
 
     val activeModeLabel = when (activeBackend) {
-        ActivePrivilegeBackend.ROOT -> "Active Backend: Root (su)"
-        ActivePrivilegeBackend.SHIZUKU -> "Active Backend: Shizuku (Non-Root)"
+        ActivePrivilegeBackend.ROOT ->
+            if (privilegeModePreference == PrivilegeModePreference.SHIZUKU) {
+                "Active: Temp Root / Shizuku Ready"
+            } else {
+                "Active Backend: Permanent Root (su)"
+            }
+        ActivePrivilegeBackend.SHIZUKU -> "Active Backend: Shizuku (Fallback Ready)"
         ActivePrivilegeBackend.CHECKING -> "Active Backend: Checking..."
-        ActivePrivilegeBackend.NONE -> "Active Backend: Non-Root Fallback"
+        ActivePrivilegeBackend.NONE ->
+            if (privilegeModePreference == PrivilegeModePreference.SHIZUKU) {
+                "Active: Soundboard Fallback (Shizuku Off)"
+            } else {
+                "Active Backend: Non-Root Fallback"
+            }
     }
 
     Surface(
@@ -1027,7 +1037,7 @@ private fun ShizukuAndPrivilegeCard(
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Column {
-                        Text("Shizuku (Non-Root)", style = MaterialTheme.typography.titleMedium)
+                        Text("Root & Shizuku Mode", style = MaterialTheme.typography.titleMedium)
                         Text(
                             text = activeModeLabel,
                             style = MaterialTheme.typography.labelSmall,
@@ -1112,7 +1122,55 @@ private fun ShizukuAndPrivilegeCard(
                 )
             }
 
-            // Mode Selector: Auto / Root / Shizuku
+            // Dedicated quick toggle: Temp Root / Shizuku Mode
+            val tempShizukuEnabled = privilegeModePreference == PrivilegeModePreference.SHIZUKU
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = if (tempShizukuEnabled) VioletPlaying.copy(alpha = 0.14f) else MutedCard,
+                border = BorderStroke(1.dp, if (tempShizukuEnabled) VioletPlaying else MutedBorder),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Temp Root / Shizuku Mode",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = if (tempShizukuEnabled) VioletPlaying else MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "No /system mount or permissive SELinux assumed. Falls back safely to Soundboard if deep VC injection fails.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MutedText
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Switch(
+                        checked = tempShizukuEnabled,
+                        onCheckedChange = { enabled ->
+                            onPrivilegeModeChange(
+                                if (enabled) PrivilegeModePreference.SHIZUKU else PrivilegeModePreference.AUTO
+                            )
+                        },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = VioletPlaying,
+                            uncheckedThumbColor = MutedText,
+                            uncheckedTrackColor = MutedSurface,
+                            uncheckedBorderColor = MutedBorder
+                        ),
+                        modifier = Modifier.testTag("temp_root_shizuku_switch")
+                    )
+                }
+            }
+
+            // Mode Selector: Auto-Detect / Permanent Root / Temp Root & Shizuku
             Text(
                 text = "Execution Mode",
                 style = MaterialTheme.typography.labelLarge,
@@ -1121,22 +1179,22 @@ private fun ShizukuAndPrivilegeCard(
 
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 PrivilegeModeOptionRow(
-                    title = "Auto (আগে Root, না পেলে Shizuku)",
-                    subtitle = "রুট থাকলে Root মোড, নইলে Shizuku ব্যবহার করবে",
+                    title = "Auto-Detect (আগে Permanent Root, না পেলে Shizuku)",
+                    subtitle = "রুট থাকলে Permanent Root ডিফল্ট, নইলে নিরাপদ Shizuku/Fallback ব্যবহার করবে",
                     selected = privilegeModePreference == PrivilegeModePreference.AUTO,
                     onClick = { onPrivilegeModeChange(PrivilegeModePreference.AUTO) },
                     testTag = "mode_option_auto"
                 )
                 PrivilegeModeOptionRow(
-                    title = "Root Mode",
-                    subtitle = "শুধুমাত্র Superuser (su) অ্যাক্সেস ব্যবহার করবে",
+                    title = "Permanent Root (Default)",
+                    subtitle = "Magisk / KernelSU / APatch এর স্থায়ী Superuser (su) ইনজেকশন ফ্লো",
                     selected = privilegeModePreference == PrivilegeModePreference.ROOT,
                     onClick = { onPrivilegeModeChange(PrivilegeModePreference.ROOT) },
                     testTag = "mode_option_root"
                 )
                 PrivilegeModeOptionRow(
-                    title = "Shizuku Mode (Non-Root)",
-                    subtitle = "রুট ছাড়া Shizuku সার্ভিস ব্যবহার করবে",
+                    title = "Temp Root / Shizuku Mode",
+                    subtitle = "Temp Root বা Shizuku ইউজারদের জন্য সেফ ফলব্যাকসহ মোড (/system মাউন্ট ছাড়া)",
                     selected = privilegeModePreference == PrivilegeModePreference.SHIZUKU,
                     onClick = { onPrivilegeModeChange(PrivilegeModePreference.SHIZUKU) },
                     testTag = "mode_option_shizuku"

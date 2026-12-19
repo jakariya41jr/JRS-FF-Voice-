@@ -869,4 +869,62 @@ class ExampleUnitTest {
         assertEquals(com.example.auth.KeyVerifyMessages.DEVICE_BANNED, lockedMsg)
         assertNull(sessionManager.session.value)
     }
+
+    @Test
+    fun `root audio policy process unwraps InvocationTargetException with null outer message`() {
+        val inner = SecurityException("Hidden API access blocked")
+        val wrapped = java.lang.reflect.InvocationTargetException(inner)
+        // Outer message of InvocationTargetException is null — exact bug from device logs
+        assertNull(wrapped.message)
+        val formatted = com.example.audio.RootAudioPolicyProcess.formatThrowable(wrapped)
+        assertEquals("SecurityException: Hidden API access blocked", formatted)
+
+        val emptyWrapped = java.lang.reflect.InvocationTargetException(IllegalStateException(""))
+        assertEquals(
+            "IllegalStateException: no detail",
+            com.example.audio.RootAudioPolicyProcess.formatThrowable(emptyWrapped)
+        )
+    }
+
+    @Test
+    fun `privilege resolution policy handles temp root and shizuku fallback safely`() {
+        // Temp Root / Shizuku mode always allows safe soundboard fallback
+        assertTrue(
+            com.example.system.PrivilegeResolutionPolicy.shouldUseSoundboardFallback(
+                preference = com.example.system.PrivilegeModePreference.SHIZUKU,
+                rootGranted = false,
+                shizukuRunning = false,
+                shizukuGranted = false
+            )
+        )
+        assertTrue(
+            com.example.system.PrivilegeResolutionPolicy.shouldUseSoundboardFallback(
+                preference = com.example.system.PrivilegeModePreference.SHIZUKU,
+                rootGranted = true,
+                shizukuRunning = true,
+                shizukuGranted = true
+            )
+        )
+        // Permanent Root keeps strict root flow as default
+        assertFalse(
+            com.example.system.PrivilegeResolutionPolicy.shouldUseSoundboardFallback(
+                preference = com.example.system.PrivilegeModePreference.ROOT,
+                rootGranted = true,
+                shizukuRunning = false,
+                shizukuGranted = false
+            )
+        )
+        // Auto-Detect falls back when root is missing
+        assertTrue(
+            com.example.system.PrivilegeResolutionPolicy.shouldUseSoundboardFallback(
+                preference = com.example.system.PrivilegeModePreference.AUTO,
+                rootGranted = false,
+                shizukuRunning = true,
+                shizukuGranted = false
+            )
+        )
+        assertEquals("Temp Root / Shizuku Mode", com.example.system.PrivilegeModePreference.SHIZUKU.displayLabel)
+        assertEquals("Permanent Root", com.example.system.PrivilegeModePreference.ROOT.displayLabel)
+        assertEquals("Auto-Detect", com.example.system.PrivilegeModePreference.AUTO.displayLabel)
+    }
 }

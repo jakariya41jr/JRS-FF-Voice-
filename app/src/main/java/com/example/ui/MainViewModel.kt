@@ -526,14 +526,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (enabled) {
             triggerCriticalSessionSync()
         }
-        if (enabled && !rootChecker.isRootGranted) {
-            val msg = if (activeBackend.value == ActivePrivilegeBackend.SHIZUKU) {
-                "Shizuku মোড চালু আছে। কার্নেল ভয়েস-ইনজেকশনের জন্য Root (su) প্রয়োজন, তবে সাউন্ডবোর্ড স্বাভাবিকভাবে চলবে।"
-            } else {
-                "ইনজেকশনের জন্য Root প্রয়োজন। নন-রুট সেটআপের জন্য Settings -> Shizuku দেখুন।"
-            }
-            _uiMessages.tryEmit(msg)
-            return
+        val pref = privilegeModePreference.value
+        if (enabled && !rootChecker.isRootGranted && pref == PrivilegeModePreference.ROOT) {
+            _uiMessages.tryEmit(
+                "Permanent Root (su) পাওয়া যায়নি। রুট রিট্রাই করুন অথবা Settings → Temp Root / Shizuku Mode চালু করুন।"
+            )
         }
         soundEngine.setInjectionEnabled(enabled)
     }
@@ -541,25 +538,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun toggleInjection() {
         if (!requireProtectedAccess()) return
         triggerCriticalSessionSync()
-        if (!rootChecker.isRootGranted) {
-            val msg = if (activeBackend.value == ActivePrivilegeBackend.SHIZUKU) {
-                "Shizuku মোড চালু আছে। কার্নেল ভয়েস-ইনজেকশনের জন্য Root (su) প্রয়োজন, তবে সাউন্ডবোর্ড স্বাভাবিকভাবে চলবে।"
-            } else {
-                "ইনজেকশনের জন্য Root প্রয়োজন। নন-রুট সেটআপের জন্য Settings -> Shizuku দেখুন।"
-            }
-            _uiMessages.tryEmit(msg)
-            return
-        }
         soundEngine.toggleInjection()
+    }
+
+    fun resetInjection() {
+        if (!requireProtectedAccess()) return
+        soundEngine.resetInjection()
+        _uiMessages.tryEmit("Injection রিসেট করা হয়েছে (Speaker / Soundboard Ready)।")
     }
 
     fun setMyVoiceEnabled(enabled: Boolean) {
         if (!requireProtectedAccess()) return
-        if (!rootChecker.isRootGranted) {
-            _uiMessages.tryEmit("লাইভ মাইক রাউটিং-এর জন্য Root (su) অ্যাক্সেস প্রয়োজন।")
-            return
-        }
         soundEngine.setMyVoiceEnabled(enabled)
+        if (enabled && !rootChecker.isRootGranted) {
+            _uiMessages.tryEmit(
+                "Fallback মোড সক্রিয় — সাউন্ডবোর্ড চালু থাকবে। ডিপ VC মিক্সিংয়ের জন্য Root/AudioPolicy প্রয়োজন।"
+            )
+        }
     }
 
     fun playOrStopCard(card: SoundCardEntity) {

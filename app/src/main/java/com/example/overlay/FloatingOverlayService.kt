@@ -313,6 +313,16 @@ class FloatingOverlayService : Service() {
                     stopSelf()
                 }
             }
+            setOnLongClickListener {
+                val c = (application as JrsVoiceApp).container
+                if (c.authGuard.requireValidAccessOrLock()) {
+                    c.soundEngine.resetInjection()
+                } else {
+                    c.soundEngine.shutdown()
+                    stopSelf()
+                }
+                true
+            }
         }
         injectionBtn = injectionToggle
 
@@ -697,8 +707,9 @@ class FloatingOverlayService : Service() {
                         InjectionMode.ACTIVE_AUDIOPOLICY -> "Inj ON($micTag)"
                         InjectionMode.ACTIVE_ALSA_LOOPBACK -> "ALSA($micTag)"
                         InjectionMode.STARTING -> "Starting"
+                        InjectionMode.SPEAKER_FALLBACK -> "Fallback"
                         InjectionMode.FAILED -> "Inj Failed"
-                        InjectionMode.OFF, InjectionMode.SPEAKER_FALLBACK -> "Speaker"
+                        InjectionMode.OFF -> "Speaker"
                     }
                     text = "$prefix: ${playingTitle ?: "Audio"}"
                     setTextColor(Color.parseColor("#F59E0B"))
@@ -715,41 +726,39 @@ class FloatingOverlayService : Service() {
                     }
                 }
                 statusTv?.apply {
-                    text = if (injectionStatus.mode == InjectionMode.ACTIVE_AUDIOPOLICY) {
-                        "AudioPolicy • My Voice ON"
-                    } else {
-                        "My Voice ON (${injectionStatus.label})"
+                    text = when (injectionStatus.mode) {
+                        InjectionMode.ACTIVE_AUDIOPOLICY -> "AudioPolicy • My Voice ON"
+                        InjectionMode.SPEAKER_FALLBACK -> "My Voice ON (Fallback)"
+                        else -> "My Voice ON (${injectionStatus.label})"
                     }
                     setTextColor(Color.parseColor("#00E5FF"))
                 }
             }
             AudioRouteState.IDLE_MIC_BLOCKED -> {
+                val bubbleText = when (injectionStatus.mode) {
+                    InjectionMode.ACTIVE_AUDIOPOLICY, InjectionMode.ACTIVE_ALSA_LOOPBACK -> "INJ"
+                    InjectionMode.SPEAKER_FALLBACK -> "FBK"
+                    InjectionMode.FAILED -> "ERR"
+                    else -> "JRS"
+                }
+                val bubbleTint = when (injectionStatus.mode) {
+                    InjectionMode.ACTIVE_AUDIOPOLICY, InjectionMode.ACTIVE_ALSA_LOOPBACK -> Color.parseColor("#10B981")
+                    InjectionMode.SPEAKER_FALLBACK, InjectionMode.STARTING -> Color.parseColor("#F59E0B")
+                    InjectionMode.FAILED -> Color.parseColor("#EF4444")
+                    InjectionMode.OFF -> Color.parseColor("#9AA4B2")
+                }
                 bubble?.apply {
-                    text = if (injectionStatus.mode == InjectionMode.ACTIVE_AUDIOPOLICY) "INJ" else "JRS"
-                    setTextColor(
-                        if (injectionStatus.mode == InjectionMode.ACTIVE_AUDIOPOLICY) Color.parseColor("#10B981")
-                        else Color.parseColor("#9AA4B2")
-                    )
+                    text = bubbleText
+                    setTextColor(bubbleTint)
                     background = GradientDrawable().apply {
                         shape = GradientDrawable.OVAL
                         setColor(Color.parseColor("#1E242B"))
-                        setStroke(
-                            dp(2),
-                            if (injectionStatus.mode == InjectionMode.ACTIVE_AUDIOPOLICY) Color.parseColor("#10B981")
-                            else Color.parseColor("#9AA4B2")
-                        )
+                        setStroke(dp(2), bubbleTint)
                     }
                 }
                 statusTv?.apply {
                     text = injectionStatus.label
-                    setTextColor(
-                        when (injectionStatus.mode) {
-                            InjectionMode.ACTIVE_AUDIOPOLICY, InjectionMode.ACTIVE_ALSA_LOOPBACK -> Color.parseColor("#10B981")
-                            InjectionMode.STARTING -> Color.parseColor("#F59E0B")
-                            InjectionMode.FAILED -> Color.parseColor("#EF4444")
-                            InjectionMode.OFF, InjectionMode.SPEAKER_FALLBACK -> Color.parseColor("#9AA4B2")
-                        }
-                    )
+                    setTextColor(bubbleTint)
                 }
             }
         }
@@ -760,29 +769,32 @@ class FloatingOverlayService : Service() {
             injBtn.text = when (injectionStatus.mode) {
                 InjectionMode.ACTIVE_AUDIOPOLICY, InjectionMode.ACTIVE_ALSA_LOOPBACK -> "Injection: ON"
                 InjectionMode.STARTING -> "Injection: Starting..."
-                InjectionMode.FAILED -> "Injection: FAILED"
-                InjectionMode.OFF, InjectionMode.SPEAKER_FALLBACK -> "Injection: OFF"
+                InjectionMode.SPEAKER_FALLBACK -> "Fallback • Tap Retry"
+                InjectionMode.FAILED -> "FAILED • Tap Retry"
+                InjectionMode.OFF -> "Injection: OFF"
             }
 
             fun bgFor(mode: InjectionMode): Int = when (mode) {
                 InjectionMode.ACTIVE_AUDIOPOLICY, InjectionMode.ACTIVE_ALSA_LOOPBACK -> Color.parseColor("#10B981")
                 InjectionMode.STARTING -> Color.parseColor("#F59E0B")
+                InjectionMode.SPEAKER_FALLBACK -> Color.parseColor("#3B2F13")
                 InjectionMode.FAILED -> Color.parseColor("#3D1F24")
-                InjectionMode.OFF, InjectionMode.SPEAKER_FALLBACK -> Color.parseColor("#262B33")
+                InjectionMode.OFF -> Color.parseColor("#262B33")
             }
 
             fun strokeFor(mode: InjectionMode): Int = when (mode) {
                 InjectionMode.ACTIVE_AUDIOPOLICY, InjectionMode.ACTIVE_ALSA_LOOPBACK -> Color.parseColor("#34D399")
-                InjectionMode.STARTING -> Color.parseColor("#FBBF24")
+                InjectionMode.STARTING, InjectionMode.SPEAKER_FALLBACK -> Color.parseColor("#F59E0B")
                 InjectionMode.FAILED -> Color.parseColor("#EF4444")
-                InjectionMode.OFF, InjectionMode.SPEAKER_FALLBACK -> Color.parseColor("#333B46")
+                InjectionMode.OFF -> Color.parseColor("#333B46")
             }
 
             fun textFor(mode: InjectionMode): Int = when (mode) {
                 InjectionMode.ACTIVE_AUDIOPOLICY, InjectionMode.ACTIVE_ALSA_LOOPBACK, InjectionMode.STARTING ->
                     Color.parseColor("#051A12")
+                InjectionMode.SPEAKER_FALLBACK -> Color.parseColor("#FBBF24")
                 InjectionMode.FAILED -> Color.parseColor("#EF4444")
-                InjectionMode.OFF, InjectionMode.SPEAKER_FALLBACK -> Color.parseColor("#9AA4B2")
+                InjectionMode.OFF -> Color.parseColor("#9AA4B2")
             }
 
             if (prevInj != null && prevInj != injectionStatus.mode) {

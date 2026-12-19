@@ -20,10 +20,13 @@ import kotlinx.coroutines.withTimeoutOrNull
 import rikka.shizuku.Shizuku
 import java.util.concurrent.atomic.AtomicBoolean
 
-enum class PrivilegeModePreference(val storageKey: String) {
-    AUTO("auto"),
-    ROOT("root"),
-    SHIZUKU("shizuku");
+enum class PrivilegeModePreference(val storageKey: String, val displayLabel: String) {
+    AUTO("auto", "Auto-Detect"),
+    ROOT("root", "Permanent Root"),
+    SHIZUKU("shizuku", "Temp Root / Shizuku Mode");
+
+    val isTempRootShizukuMode: Boolean
+        get() = this == SHIZUKU
 
     companion object {
         fun fromKey(raw: String?): PrivilegeModePreference {
@@ -83,6 +86,24 @@ object PrivilegeResolutionPolicy {
                 shizukuReady -> ActivePrivilegeBackend.SHIZUKU
                 else -> ActivePrivilegeBackend.NONE
             }
+        }
+    }
+
+    /**
+     * Resolves whether injection failures or missing privileges should silently fall back
+     * to user-space / soundboard-only mode instead of blocking UI controls.
+     */
+    fun shouldUseSoundboardFallback(
+        preference: PrivilegeModePreference,
+        rootGranted: Boolean,
+        shizukuRunning: Boolean,
+        shizukuGranted: Boolean
+    ): Boolean {
+        val shizukuReady = shizukuRunning && shizukuGranted
+        return when (preference) {
+            PrivilegeModePreference.SHIZUKU -> true
+            PrivilegeModePreference.AUTO -> !rootGranted || !shizukuReady
+            PrivilegeModePreference.ROOT -> false
         }
     }
 }
@@ -257,6 +278,17 @@ class PrivilegeManager(
         recomputeActiveBackend()
     }
 
+    fun toggleTempRootShizukuMode(enabled: Boolean) {
+        val next = if (enabled) {
+            PrivilegeModePreference.SHIZUKU
+        } else if (rootChecker.isRootGranted) {
+            PrivilegeModePreference.ROOT
+        } else {
+            PrivilegeModePreference.AUTO
+        }
+        setModePreference(next)
+    }
+
     fun setModePreference(mode: PrivilegeModePreference) {
         prefs.setPrivilegeMode(mode)
         _modePreference.value = mode
@@ -274,6 +306,20 @@ class PrivilegeManager(
             }
             refreshShizukuStatusPassivelyInternal()
             recomputeActiveBackend()
+        }
+    }
+
+    fun checkShizukuStatusSafe(): ShizukuServiceStatus {
+        return try {
+            refreshShizukuStatusPassivelyInternal()
+            _shizukuStatus.value
+        } catch (_: Throwable) {
+            ShizukuServiceStatus(
+                isRunning = false,
+                isPermissionGranted = false,
+                isPermissionExplicitlyDenied = false,
+                shizukuUid = null
+            )
         }
     }
 

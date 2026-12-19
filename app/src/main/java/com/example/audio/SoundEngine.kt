@@ -11,8 +11,11 @@ import android.media.audiofx.LoudnessEnhancer
 import android.os.Build
 import com.example.data.db.SoundCardEntity
 import com.example.data.prefs.AppPreferences
+import com.example.system.ActivePrivilegeBackend
+import com.example.system.PrivilegeModePreference
 import com.example.system.RootAudioCapabilities
 import com.example.system.RootChecker
+import com.example.system.ShizukuServiceStatus
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -88,7 +91,23 @@ class SoundEngine(
     private var progressJob: Job? = null
     private var cancelFlag = AtomicBoolean(false)
 
+    @Volatile
+    private var activeBackendProvider: () -> ActivePrivilegeBackend = {
+        if (rootChecker.isRootGranted) ActivePrivilegeBackend.ROOT else ActivePrivilegeBackend.NONE
+    }
+
+    @Volatile
+    private var shizukuStatusProvider: () -> ShizukuServiceStatus = { ShizukuServiceStatus() }
+
     val audioCapabilities: StateFlow<RootAudioCapabilities> = rootChecker.audioCapabilities
+
+    fun attachPrivilegeProvider(
+        activeBackendProvider: () -> ActivePrivilegeBackend,
+        shizukuStatusProvider: () -> ShizukuServiceStatus
+    ) {
+        this.activeBackendProvider = activeBackendProvider
+        this.shizukuStatusProvider = shizukuStatusProvider
+    }
 
     private val _injectionStatus = MutableStateFlow(InjectionStatus())
     val injectionStatus: StateFlow<InjectionStatus> = _injectionStatus.asStateFlow()
@@ -130,25 +149,15 @@ class SoundEngine(
     }
 
     /**
-     * Toggles Root Dynamic AudioPolicy Injection ON or OFF independently of My Voice,
-     * Volume, and currently playing clips.
+     * Toggles Voice Injection ON or OFF independently of My Voice, Volume, and playing clips.
+     * - Permanent Root Mode: preserves existing Root AudioPolicy -> ALSA Loopback pipeline.
+     * - Temp Root / Shizuku Mode: safely probes Shizuku availability and binder permission first,
+     *   never assumes /system mount or permissive SELinux, and falls back gracefully to
+     *   user-space soundboard mode without crashing or locking UI controls.
      */
     fun setInjectionEnabled(enabled: Boolean): Boolean {
         if (!enabled) {
-            injectionGeneration.incrementAndGet()
-            _injectionStatus.value = InjectionStatus(
-                mode = InjectionMode.OFF,
-                label = "Injection OFF (Speaker Mode)",
-                diagnosticReason = null
-            )
-            updateRouteState()
-            engineScope.launch(Dispatchers.IO) {
-                injectorClient.stop()
-                stopLoopbackProcessOnly()
-                rootChecker.restoreHardwareMicCleanly()
-                restoreNormalAudioState()
-            }
-            return true
+            return resetInjection()
         }
 
         if (!accessGateCheck()) {
@@ -156,16 +165,132 @@ class SoundEngine(
             return false
         }
 
+        val modePref = prefs.privilegeMode.value
+        val isTempShizukuMode = modePref == PrivilegeModePreference.SHIZUKU
+
+        if (isTempShizukuMode) {
+            val injGen = injectionGeneration.incrementAndGet()
+            _injectionStatus.value = InjectionStatus(
+                mode = InjectionMode.STARTING,
+                label = "Checking Shizuku / Temp Root...",
+                diagnosticReason = null
+            )
+            updateRouteState()
+
+            engineScope.launch {
+                val shizuku = withContext(Dispatchers.IO) { shizukuStatusProvider() }
+                if (injectionGeneration.get() != injGen) return@launch
+
+                // Never assume /system mount or permissive SELinux in Temp Root / Shizuku mode.
+                if (rootChecker.isRootGranted) {
+                    val result = withContext(Dispatchers.IO) {
+                        val suBinary = rootChecker.resolvedSuPath ?: "su"
+                        val apkPath = rootChecker.getAppApkPath()
+                        injectorClient.start(
+                            suBinary = suBinary,
+                            apkPath = apkPath,
+                            preferredSampleRate = 48000,
+                            appPackage = context.packageName,
+                            modeTag = "temp_shizuku"
+                        )
+                    }
+                    if (injectionGeneration.get() != injGen) {
+                        if (result is InjectorStartResult.Ready) {
+                            withContext(Dispatchers.IO) { injectorClient.stop() }
+                        }
+                        return@launch
+                    }
+                    when (result) {
+                        is InjectorStartResult.Ready -> {
+                            injectorClient.updateMyVoice(_myVoiceEnabled.value)
+                            runCatching { audioManager.isMicrophoneMute = false }
+                            val shizukuTag = if (shizuku.isRunning && shizuku.isPermissionGranted) " + Shizuku" else ""
+                            _injectionStatus.value = InjectionStatus(
+                                mode = InjectionMode.ACTIVE_AUDIOPOLICY,
+                                label = "Injection ON (Temp Root$shizukuTag)",
+                                diagnosticReason = "Dynamic AudioPolicy (${result.sampleRate} Hz) — no /system mount used"
+                            )
+                        }
+                        is InjectorStartResult.Failed -> {
+                            restoreNormalAudioState()
+                            val shizukuHint = when {
+                                shizuku.isRunning && shizuku.isPermissionGranted -> "Shizuku ready"
+                                shizuku.isRunning -> "Shizuku permission needed"
+                                else -> "Shizuku not running"
+                            }
+                            _injectionStatus.value = InjectionStatus(
+                                mode = InjectionMode.SPEAKER_FALLBACK,
+                                label = "Fallback Active (Soundboard Ready)",
+                                diagnosticReason = "${result.reason} • $shizukuHint. My Voice & Sound Library active — tap Retry/Reset."
+                            )
+                        }
+                    }
+                } else {
+                    restoreNormalAudioState()
+                    val label: String
+                    val reason: String
+                    when {
+                        shizuku.isRunning && shizuku.isPermissionGranted -> {
+                            label = "Shizuku Mode (Soundboard Fallback)"
+                            reason = "Shizuku connected (UID ${shizuku.shizukuUid ?: "shell"}). Deep VC injection unavailable without root; Soundboard & local controls ready."
+                        }
+                        shizuku.isRunning && shizuku.isPermissionExplicitlyDenied -> {
+                            label = "Soundboard Fallback (Shizuku Denied)"
+                            reason = "Shizuku binder permission denied. Grant it in Settings → Shizuku, or keep using Soundboard mode."
+                        }
+                        shizuku.isRunning -> {
+                            label = "Soundboard Fallback (Perm Required)"
+                            reason = "Shizuku is running but needs permission. Soundboard & My Voice controls remain active."
+                        }
+                        else -> {
+                            label = "Soundboard Fallback (Shizuku Off)"
+                            reason = "Shizuku is not running. Start Shizuku for elevated routing, or use Soundboard mode normally."
+                        }
+                    }
+                    _injectionStatus.value = InjectionStatus(
+                        mode = InjectionMode.SPEAKER_FALLBACK,
+                        label = label,
+                        diagnosticReason = reason
+                    )
+                }
+                updateRouteState()
+            }
+            return true
+        }
+
+        // Auto-Detect non-root safe fallback when su is unavailable
         if (!rootChecker.isRootGranted) {
+            if (modePref == PrivilegeModePreference.AUTO) {
+                val shizuku = shizukuStatusProvider()
+                val label = when {
+                    shizuku.isRunning && shizuku.isPermissionGranted -> "Shizuku Mode (Soundboard Fallback)"
+                    shizuku.isRunning -> "Soundboard Fallback (Perm Required)"
+                    else -> "Soundboard Fallback (Non-Root)"
+                }
+                val reason = when {
+                    shizuku.isRunning && shizuku.isPermissionGranted ->
+                        "Auto-Detect using Shizuku fallback — Soundboard & local controls ready."
+                    else ->
+                        "Root (su) unavailable — switched safely to Soundboard fallback. Tap Retry/Reset anytime."
+                }
+                _injectionStatus.value = InjectionStatus(
+                    mode = InjectionMode.SPEAKER_FALLBACK,
+                    label = label,
+                    diagnosticReason = reason
+                )
+                updateRouteState()
+                return true
+            }
             _injectionStatus.value = InjectionStatus(
                 mode = InjectionMode.FAILED,
                 label = "Injection Failed / Unsupported",
-                diagnosticReason = "Root access (su) is not granted."
+                diagnosticReason = "Permanent Root (su) is not granted. Retry Root or enable Temp Root / Shizuku Mode in Settings."
             )
             updateRouteState()
             return false
         }
 
+        // Existing Permanent Root flow (default, preserved intact)
         val injGen = injectionGeneration.incrementAndGet()
         _injectionStatus.value = InjectionStatus(
             mode = InjectionMode.STARTING,
@@ -181,7 +306,9 @@ class SoundEngine(
                 injectorClient.start(
                     suBinary = suBinary,
                     apkPath = apkPath,
-                    preferredSampleRate = 48000
+                    preferredSampleRate = 48000,
+                    appPackage = context.packageName,
+                    modeTag = "permanent"
                 )
             }
 
@@ -227,7 +354,7 @@ class SoundEngine(
                         _injectionStatus.value = InjectionStatus(
                             mode = InjectionMode.FAILED,
                             label = "Injection Failed / Unsupported",
-                            diagnosticReason = result.reason
+                            diagnosticReason = "${result.reason} • Soundboard & My Voice controls remain active (Tap to Retry/Reset)"
                         )
                     }
                 }
@@ -237,9 +364,32 @@ class SoundEngine(
         return true
     }
 
+    /**
+     * Cleanly resets injection state back to OFF (Speaker Mode) without stopping soundboard UI
+     * or clearing session auth. Safe to call after FAILED or SPEAKER_FALLBACK states.
+     */
+    fun resetInjection(): Boolean {
+        injectionGeneration.incrementAndGet()
+        _injectionStatus.value = InjectionStatus(
+            mode = InjectionMode.OFF,
+            label = "Injection OFF (Speaker Mode)",
+            diagnosticReason = null
+        )
+        updateRouteState()
+        engineScope.launch(Dispatchers.IO) {
+            injectorClient.stop()
+            stopLoopbackProcessOnly()
+            rootChecker.restoreHardwareMicCleanly()
+            restoreNormalAudioState()
+        }
+        return true
+    }
+
     fun toggleInjection(): Boolean {
         val currentMode = _injectionStatus.value.mode
-        val shouldEnable = currentMode == InjectionMode.OFF || currentMode == InjectionMode.FAILED
+        val shouldEnable = currentMode == InjectionMode.OFF ||
+            currentMode == InjectionMode.FAILED ||
+            currentMode == InjectionMode.SPEAKER_FALLBACK
         return setInjectionEnabled(shouldEnable)
     }
 
@@ -265,8 +415,8 @@ class SoundEngine(
     }
 
     /**
-     * Toggles direct live microphone pass-through ONLY. Keeps soundboard volume steady
-     * and never cuts off or mutes active soundboard playback or Injection state.
+     * Toggles live microphone pass-through. Keeps soundboard volume steady and stays responsive
+     * in Temp Root / Shizuku / Fallback modes even when deep VC injection is unavailable.
      */
     fun setMyVoiceEnabled(enabled: Boolean): Boolean {
         if (enabled && !accessGateCheck()) {
@@ -274,13 +424,9 @@ class SoundEngine(
             shutdown()
             return false
         }
-        if (!rootChecker.isRootGranted) {
-            _myVoiceEnabled.value = false
-            return false
-        }
         _myVoiceEnabled.value = enabled
         injectorClient.updateMyVoice(enabled)
-        if (_injectionStatus.value.mode == InjectionMode.ACTIVE_ALSA_LOOPBACK) {
+        if (_injectionStatus.value.mode == InjectionMode.ACTIVE_ALSA_LOOPBACK && rootChecker.isRootGranted) {
             val isSoundboardPlaying = _playingCardId.value != null
             engineScope.launch {
                 rootChecker.applyAlsaUplinkState(
@@ -301,12 +447,20 @@ class SoundEngine(
         val mode = _injectionStatus.value.mode
         if (mode == InjectionMode.OFF) return
         injectionGeneration.incrementAndGet()
-        _myVoiceEnabled.value = false
-        _injectionStatus.value = InjectionStatus(
-            mode = InjectionMode.OFF,
-            label = "Injection OFF (Speaker Mode)",
-            diagnosticReason = "Privilege disconnected — switched safely to Non-Root playback"
-        )
+        if (prefs.privilegeMode.value == PrivilegeModePreference.SHIZUKU) {
+            _injectionStatus.value = InjectionStatus(
+                mode = InjectionMode.SPEAKER_FALLBACK,
+                label = "Soundboard Fallback (Shizuku Off)",
+                diagnosticReason = "Shizuku disconnected — Soundboard & My Voice controls remain active."
+            )
+        } else {
+            _myVoiceEnabled.value = false
+            _injectionStatus.value = InjectionStatus(
+                mode = InjectionMode.OFF,
+                label = "Injection OFF (Speaker Mode)",
+                diagnosticReason = "Privilege disconnected — switched safely to Non-Root playback"
+            )
+        }
         updateRouteState()
         engineScope.launch(Dispatchers.IO) {
             injectorClient.stop()
