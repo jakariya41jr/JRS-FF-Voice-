@@ -214,10 +214,19 @@ class AuthApiClient(
         }
 
     suspend fun revalidateActiveSession(): KeyVerifyResult = withContext(Dispatchers.IO) {
+        val gate = sessionManager.checkAccessGate()
         val current = sessionManager.session.value
-        if (current == null || !current.isValid()) {
-            sessionManager.clearSession(KeyVerifyMessages.EXPIRED_KEY)
-            return@withContext KeyVerifyResult.Rejected(KeyVerifyMessages.EXPIRED_KEY, shouldClearSavedKey = true)
+        if (current == null || gate != com.example.security.NativeGateStatus.GRANTED || !current.isValid()) {
+            val reason = when (gate) {
+                com.example.security.NativeGateStatus.BANNED -> KeyVerifyMessages.DEVICE_BANNED
+                com.example.security.NativeGateStatus.EXPIRED -> KeyVerifyMessages.EXPIRED_KEY
+                else -> KeyVerifyMessages.SESSION_EXPIRED_LOGIN_REQUIRED
+            }
+            sessionManager.clearSession(reason)
+            return@withContext KeyVerifyResult.Rejected(
+                reason,
+                shouldClearSavedKey = gate != com.example.security.NativeGateStatus.UNAUTHENTICATED
+            )
         }
 
         val verifyPayload = coreOps.buildVerifyPayload(current.credentialCode, current.deviceId)

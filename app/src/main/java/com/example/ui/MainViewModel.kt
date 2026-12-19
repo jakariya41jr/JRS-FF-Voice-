@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.JrsVoiceApp
+import com.example.auth.AuthSession
 import com.example.auth.DynamicLinks
 import com.example.auth.KeyVerifyMessages
 import com.example.auth.KeyVerifyResult
@@ -15,6 +16,7 @@ import com.example.backup.ParsedVoicePack
 import com.example.data.db.SoundCardEntity
 import com.example.data.db.SoundFolderEntity
 import com.example.data.repository.LibraryFilterHelper
+import com.example.security.NativeGateStatus
 import com.example.system.ActivePrivilegeBackend
 import com.example.system.PrivilegeModePreference
 import com.example.system.RootAccessState
@@ -51,6 +53,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val startupCheckStarted = AtomicBoolean(false)
 
     val isAuthenticated: StateFlow<Boolean> = sessionManager.isAuthorizedFlow
+    val activeSession: StateFlow<AuthSession?> = sessionManager.session
     val runtimeConfig: StateFlow<RemoteRuntimeConfig?> = sessionManager.runtimeConfig
     val rootState: StateFlow<RootAccessState> = rootChecker.rootState
     val audioCapabilities: StateFlow<RootAudioCapabilities> = rootChecker.audioCapabilities
@@ -92,6 +95,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val isAuthLoading: StateFlow<Boolean> = _isAuthLoading.asStateFlow()
 
     private val _isCheckingStatus = MutableStateFlow(false)
+
+    @Volatile
+    private var lastServerSyncMillis: Long = 0L
 
     private val _authErrorMessage = MutableStateFlow<String?>(null)
     val authErrorMessage: StateFlow<String?> = _authErrorMessage.asStateFlow()
@@ -200,9 +206,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             while (isActive) {
                 delay(SESSION_WATCHDOG_INTERVAL_MS)
-                if (sessionManager.session.value != null && !authGuard.requireValidAccessOrLock { soundEngine.shutdown() }) {
-                    clearSavedKeyOnRejection()
-                    _authErrorMessage.value = KeyVerifyMessages.EXPIRED_KEY
+                val hasActiveSession = sessionManager.session.value != null
+                if (hasActiveSession) {
+                    val stillValid = authGuard.requireValidAccessOrLock { lockedNotice ->
+                        soundEngine.shutdown()
+                        clearSavedKeyOnRejection()
+                        _authErrorMessage.value = lockedNotice
+                    }
+                    if (!stillValid) {
+                        soundEngine.shutdown()
+                        lastServerSyncMillis = 0L
+                    } else if (System.currentTimeMillis() - lastServerSyncMillis >= SERVER_REVALIDATE_INTERVAL_MS) {
+                        verifyActiveKeySession(silent = true)
+                    }
                 }
             }
         }
@@ -232,6 +248,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun requireFreshLoginOnStart() {
+        lastServerSyncMillis = 0L
         soundEngine.shutdown()
         sessionManager.clearSession(null)
         _pendingVoicePack.value?.let { repository.cleanupPendingPack(it) }
@@ -266,6 +283,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                 when (result) {
                     is KeyVerifyResult.Success -> {
+                        lastServerSyncMillis = System.currentTimeMillis()
                         secureKeyStore.saveKey(trimmed)
                         _savedAccessKey.value = trimmed
                         _authErrorMessage.value = null
@@ -292,8 +310,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun currentNativeGateStatus(nowMillis: Long = System.currentTimeMillis()): NativeGateStatus {
+        return sessionManager.checkAccessGate(nowMillis)
+    }
+
+    fun triggerCriticalSessionSync() {
+        if (!authGuard.hasValidAccess()) {
+            soundEngine.shutdown()
+            return
+        }
+        if (System.currentTimeMillis() - lastServerSyncMillis >= CRITICAL_ACTION_SYNC_COOLDOWN_MS) {
+            verifyActiveKeySession(silent = true)
+        }
+    }
+
     fun verifyActiveKeySession(silent: Boolean = true) {
-        if (!authGuard.requireValidAccessOrLock { soundEngine.shutdown() } || _isCheckingStatus.value) {
+        if (!requireProtectedAccess() || _isCheckingStatus.value) {
             return
         }
         viewModelScope.launch {
@@ -305,11 +337,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                 when (result) {
                     is KeyVerifyResult.Success -> {
+                        lastServerSyncMillis = System.currentTimeMillis()
                         if (!silent) {
                             _uiMessages.tryEmit(KeyVerifyMessages.SESSION_ACTIVE)
                         }
                     }
                     is KeyVerifyResult.Rejected -> {
+                        lastServerSyncMillis = 0L
                         soundEngine.shutdown()
                         sessionManager.clearSession(result.message)
                         if (result.shouldClearSavedKey) {
@@ -318,6 +352,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         _authErrorMessage.value = result.message
                     }
                     is KeyVerifyResult.NetworkError -> {
+                        // Keep the already-validated session alive across brief offline/network drops
                         if (!silent) {
                             _uiMessages.tryEmit(result.message)
                         }
@@ -488,6 +523,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setInjectionEnabled(enabled: Boolean) {
         if (!requireProtectedAccess()) return
+        if (enabled) {
+            triggerCriticalSessionSync()
+        }
         if (enabled && !rootChecker.isRootGranted) {
             val msg = if (activeBackend.value == ActivePrivilegeBackend.SHIZUKU) {
                 "Shizuku মোড চালু আছে। কার্নেল ভয়েস-ইনজেকশনের জন্য Root (su) প্রয়োজন, তবে সাউন্ডবোর্ড স্বাভাবিকভাবে চলবে।"
@@ -502,6 +540,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun toggleInjection() {
         if (!requireProtectedAccess()) return
+        triggerCriticalSessionSync()
         if (!rootChecker.isRootGranted) {
             val msg = if (activeBackend.value == ActivePrivilegeBackend.SHIZUKU) {
                 "Shizuku মোড চালু আছে। কার্নেল ভয়েস-ইনজেকশনের জন্য Root (su) প্রয়োজন, তবে সাউন্ডবোর্ড স্বাভাবিকভাবে চলবে।"
@@ -606,6 +645,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun exportVoicePack(targetUri: Uri) {
         if (!requireProtectedAccess() || _isPackBusy.value) return
+        triggerCriticalSessionSync()
         viewModelScope.launch {
             _isPackBusy.value = true
             try {
@@ -651,6 +691,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         duplicateMode: DuplicateImportMode = DuplicateImportMode.SKIP_DUPLICATES
     ) {
         if (!requireProtectedAccess() || _isPackBusy.value) return
+        triggerCriticalSessionSync()
         val pack = _pendingVoicePack.value ?: return
         _pendingVoicePack.value = null
         viewModelScope.launch {
@@ -670,13 +711,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun requireProtectedAccess(): Boolean {
-        return authGuard.requireValidAccessOrLock { expiredNotice ->
+        val allowed = authGuard.requireValidAccessOrLock { expiredNotice ->
             soundEngine.shutdown()
             _authErrorMessage.value = expiredNotice
         }
+        if (!allowed) {
+            soundEngine.shutdown()
+            lastServerSyncMillis = 0L
+        }
+        return allowed
     }
 
     companion object {
         private const val SESSION_WATCHDOG_INTERVAL_MS = 30_000L
+        private const val SERVER_REVALIDATE_INTERVAL_MS = 60_000L
+        private const val CRITICAL_ACTION_SYNC_COOLDOWN_MS = 15_000L
     }
 }

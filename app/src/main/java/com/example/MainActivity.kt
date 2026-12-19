@@ -83,6 +83,7 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
     val snackbarHostState = remember { SnackbarHostState() }
 
     val isAuthenticated by viewModel.isAuthenticated.collectAsStateWithLifecycle()
+    val activeSession by viewModel.activeSession.collectAsStateWithLifecycle()
     val runtimeConfig by viewModel.runtimeConfig.collectAsStateWithLifecycle()
     val isAuthLoading by viewModel.isAuthLoading.collectAsStateWithLifecycle()
     val authErrorMessage by viewModel.authErrorMessage.collectAsStateWithLifecycle()
@@ -228,6 +229,7 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
 
     fun toggleFloatingPanel() {
         if (!hasAuthorizedSession) return
+        viewModel.triggerCriticalSessionSync()
         val serviceIntent = Intent(context, FloatingOverlayService::class.java)
         if (isOverlayRunning) {
             context.stopService(serviceIntent)
@@ -291,6 +293,8 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
                     }
                     routeKey == "settings" -> {
                         SettingsScreen(
+                            activeSession = activeSession,
+                            resolveGateStatus = viewModel::currentNativeGateStatus,
                             rootState = rootState,
                             activeBackend = activeBackend,
                             privilegeModePreference = privilegeModePreference,

@@ -40,6 +40,7 @@ import androidx.compose.material.icons.filled.FolderZip
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material.icons.filled.VerifiedUser
@@ -61,6 +62,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -70,11 +72,17 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.audio.InjectionMode
 import com.example.audio.InjectionStatus
+import com.example.auth.AuthSession
+import com.example.auth.SessionExpiryFormatter
+import com.example.auth.SessionExpiryState
 import com.example.backup.DuplicateImportMode
 import com.example.backup.ParsedVoicePack
+import com.example.security.NativeGateStatus
+import kotlinx.coroutines.delay
 import com.example.system.ActivePrivilegeBackend
 import com.example.system.PrivilegeModePreference
 import com.example.system.RootAccessState
@@ -94,6 +102,8 @@ import com.example.ui.theme.VioletPlaying
 
 @Composable
 fun SettingsScreen(
+    activeSession: AuthSession? = null,
+    resolveGateStatus: (Long) -> NativeGateStatus = { NativeGateStatus.GRANTED },
     rootState: RootAccessState,
     activeBackend: ActivePrivilegeBackend,
     privilegeModePreference: PrivilegeModePreference,
@@ -132,11 +142,29 @@ fun SettingsScreen(
     var showShizukuGuide by remember(focusShizukuSection, shizukuStatus.isRunning) {
         mutableStateOf(focusShizukuSection || !shizukuStatus.isRunning || !shizukuStatus.isPermissionGranted)
     }
+    var nowMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(30_000L)
+            nowMillis = System.currentTimeMillis()
+        }
+    }
     LaunchedEffect(Unit) {
         onRefreshShizukuStatus()
         if (focusShizukuSection) {
             scrollState.animateScrollTo(240)
         }
+    }
+
+    val gateStatus = remember(activeSession, nowMillis) {
+        resolveGateStatus(nowMillis)
+    }
+    val expiryDisplay = remember(activeSession, gateStatus, nowMillis) {
+        SessionExpiryFormatter.format(
+            session = activeSession,
+            gateStatus = gateStatus,
+            nowMillis = nowMillis
+        )
     }
 
     val isRootGranted = rootState == RootAccessState.GRANTED
@@ -228,32 +256,122 @@ fun SettingsScreen(
                     modifier = Modifier.padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
+                    val badgeText = when (gateStatus) {
+                        NativeGateStatus.GRANTED -> "VERIFIED"
+                        NativeGateStatus.EXPIRED -> "EXPIRED"
+                        NativeGateStatus.BANNED -> "BLOCKED"
+                        NativeGateStatus.UNAUTHENTICATED -> "LOCKED"
+                    }
+                    val badgeColor = when (gateStatus) {
+                        NativeGateStatus.GRANTED -> EmeraldActive
+                        NativeGateStatus.EXPIRED, NativeGateStatus.BANNED -> SoftRedStop
+                        NativeGateStatus.UNAUTHENTICATED -> AmberHighlight
+                    }
+                    val expiryColor = when (expiryDisplay.state) {
+                        SessionExpiryState.ACTIVE -> CyanVoice
+                        SessionExpiryState.EXPIRING_SOON -> AmberHighlight
+                        SessionExpiryState.EXPIRED -> SoftRedStop
+                        SessionExpiryState.FALLBACK -> MaterialTheme.colorScheme.onSurface
+                    }
+                    val expiryBorder = when (expiryDisplay.state) {
+                        SessionExpiryState.ACTIVE -> MutedBorder
+                        SessionExpiryState.EXPIRING_SOON -> AmberHighlight.copy(alpha = 0.55f)
+                        SessionExpiryState.EXPIRED -> SoftRedStop.copy(alpha = 0.65f)
+                        SessionExpiryState.FALLBACK -> MutedBorder
+                    }
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
                             Icon(
                                 imageVector = Icons.Filled.VerifiedUser,
                                 contentDescription = "Session Status",
-                                tint = EmeraldActive
+                                tint = badgeColor,
+                                modifier = Modifier.size(20.dp)
                             )
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text("Session & Access", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                text = "Session & Access",
+                                style = MaterialTheme.typography.titleMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                         Surface(
                             shape = RoundedCornerShape(8.dp),
-                            color = EmeraldActive.copy(alpha = 0.16f),
-                            border = BorderStroke(1.dp, EmeraldActive)
+                            color = badgeColor.copy(alpha = 0.16f),
+                            border = BorderStroke(1.dp, badgeColor)
                         ) {
                             Text(
-                                text = "VERIFIED",
+                                text = badgeText,
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.Bold,
-                                color = EmeraldActive,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                color = badgeColor,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                                    .testTag("settings_session_status_badge")
                             )
+                        }
+                    }
+
+                    // Key Expiry info strip placed below header to prevent crowding/overlap on narrow screens
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MutedCard,
+                        border = BorderStroke(1.dp, expiryBorder),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Schedule,
+                                contentDescription = "Access Key Expiry",
+                                tint = expiryColor,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = "Access Key Expiry",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MutedText,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = expiryDisplay.headline,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = expiryColor,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.testTag("settings_key_expiry_text")
+                                )
+                                expiryDisplay.detail?.let { detailText ->
+                                    Text(
+                                        text = detailText,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MutedText,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
                         }
                     }
 

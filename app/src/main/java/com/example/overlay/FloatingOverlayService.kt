@@ -305,7 +305,13 @@ class FloatingOverlayService : Service() {
             }
             attachPressScale(this, 0.95f)
             setOnClickListener {
-                (application as JrsVoiceApp).container.soundEngine.toggleInjection()
+                val c = (application as JrsVoiceApp).container
+                if (c.authGuard.requireValidAccessOrLock()) {
+                    c.soundEngine.toggleInjection()
+                } else {
+                    c.soundEngine.shutdown()
+                    stopSelf()
+                }
             }
         }
         injectionBtn = injectionToggle
@@ -332,7 +338,13 @@ class FloatingOverlayService : Service() {
             }
             attachPressScale(this, 0.95f)
             setOnClickListener {
-                (application as JrsVoiceApp).container.soundEngine.toggleMyVoice()
+                val c = (application as JrsVoiceApp).container
+                if (c.authGuard.requireValidAccessOrLock()) {
+                    c.soundEngine.toggleMyVoice()
+                } else {
+                    c.soundEngine.shutdown()
+                    stopSelf()
+                }
             }
         }
         myVoiceBtn = voiceToggle

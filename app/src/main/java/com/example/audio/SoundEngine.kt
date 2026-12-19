@@ -60,7 +60,8 @@ data class InjectionStatus(
 class SoundEngine(
     private val context: Context,
     private val prefs: AppPreferences,
-    private val rootChecker: RootChecker
+    private val rootChecker: RootChecker,
+    private val accessGateCheck: () -> Boolean = { true }
 ) {
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -148,6 +149,11 @@ class SoundEngine(
                 restoreNormalAudioState()
             }
             return true
+        }
+
+        if (!accessGateCheck()) {
+            shutdown()
+            return false
         }
 
         if (!rootChecker.isRootGranted) {
@@ -263,6 +269,11 @@ class SoundEngine(
      * and never cuts off or mutes active soundboard playback or Injection state.
      */
     fun setMyVoiceEnabled(enabled: Boolean): Boolean {
+        if (enabled && !accessGateCheck()) {
+            _myVoiceEnabled.value = false
+            shutdown()
+            return false
+        }
         if (!rootChecker.isRootGranted) {
             _myVoiceEnabled.value = false
             return false
@@ -308,6 +319,10 @@ class SoundEngine(
         if (_playingCardId.value == card.id) {
             stopPlaybackOnly()
             return true
+        }
+        if (!accessGateCheck()) {
+            shutdown()
+            return false
         }
 
         val file = File(card.filePath)
@@ -395,6 +410,7 @@ class SoundEngine(
         var totalDurMs = card.durationMs.coerceAtLeast(1L)
         var detectedRate = 48000
         var detectedChannels = 1
+        var chunkCounter = 0
 
         val decodedInfo = PcmAudioDecoder.streamDecodedPcm(
             file = file,
@@ -442,6 +458,12 @@ class SoundEngine(
             onPcmChunk = { samples, count, posMs ->
                 val t = track ?: return@streamDecodedPcm
                 if (cancelled.get() || playbackGeneration.get() != generation) return@streamDecodedPcm
+                if (chunkCounter % 25 == 0 && !accessGateCheck()) {
+                    cancelled.set(true)
+                    engineScope.launch { shutdown() }
+                    return@streamDecodedPcm
+                }
+                chunkCounter++
 
                 PcmLimiterMath.applySteadyGainAndLimit(samples, count, clipLinearGain)
                 val volScalar = steadyVolumeScalar()

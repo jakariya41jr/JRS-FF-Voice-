@@ -22,7 +22,12 @@ class AppContainer(app: Application) {
     val authGuard = AuthGuard(sessionManager)
     val rootChecker = RootChecker(prefs, app)
     val database = AppDatabase.getInstance(app)
-    val soundEngine = SoundEngine(app, prefs, rootChecker)
+    val soundEngine = SoundEngine(
+        context = app,
+        prefs = prefs,
+        rootChecker = rootChecker,
+        accessGateCheck = { authGuard.requireValidAccessOrLock() }
+    )
     val privilegeManager = PrivilegeManager(
         context = app,
         prefs = prefs,

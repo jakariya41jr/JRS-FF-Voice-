@@ -741,4 +741,132 @@ class ExampleUnitTest {
             com.example.data.repository.OverlayTabHelper.accentHexFor(6)
         )
     }
+
+    @Test
+    fun `session expiry formatter handles active expiring soon expired blocked and fallback states`() {
+        val now = 1_766_000_000_000L
+        val utc = java.util.TimeZone.getTimeZone("UTC")
+
+        // 1. Active (> 1h remaining: 2d 5h)
+        val activeSession = com.example.auth.AuthSession(
+            token = "tok_1",
+            credentialCode = "JRS-KEY",
+            deviceId = "dev_1",
+            issuedAtMillis = now,
+            expiresAtMillis = now + (2 * 86_400_000L) + (5 * 3_600_000L),
+            durationHours = 53,
+            maxDevices = 1
+        )
+        val active = com.example.auth.SessionExpiryFormatter.format(
+            session = activeSession,
+            gateStatus = com.example.security.NativeGateStatus.GRANTED,
+            nowMillis = now,
+            timeZone = utc
+        )
+        assertEquals(com.example.auth.SessionExpiryState.ACTIVE, active.state)
+        assertEquals("2d 5h remaining", active.headline)
+        assertTrue(active.detail!!.startsWith("Expires "))
+
+        // 2. Expiring soon (45 minutes left)
+        val soonSession = activeSession.copy(expiresAtMillis = now + 45 * 60_000L)
+        val soon = com.example.auth.SessionExpiryFormatter.format(
+            session = soonSession,
+            gateStatus = com.example.security.NativeGateStatus.GRANTED,
+            nowMillis = now,
+            timeZone = utc
+        )
+        assertEquals(com.example.auth.SessionExpiryState.EXPIRING_SOON, soon.state)
+        assertEquals("45m remaining", soon.headline)
+
+        // 3. Expired (timestamp passed OR native gate reports EXPIRED)
+        val expiredByTime = com.example.auth.SessionExpiryFormatter.format(
+            session = activeSession.copy(expiresAtMillis = now - 10_000L),
+            gateStatus = com.example.security.NativeGateStatus.GRANTED,
+            nowMillis = now,
+            timeZone = utc
+        )
+        assertEquals(com.example.auth.SessionExpiryState.EXPIRED, expiredByTime.state)
+        assertEquals("Expired", expiredByTime.headline)
+        assertTrue(expiredByTime.detail!!.startsWith("Expired on "))
+
+        val expiredByGate = com.example.auth.SessionExpiryFormatter.format(
+            session = activeSession,
+            gateStatus = com.example.security.NativeGateStatus.EXPIRED,
+            nowMillis = now,
+            timeZone = utc
+        )
+        assertEquals(com.example.auth.SessionExpiryState.EXPIRED, expiredByGate.state)
+        assertEquals("Expired", expiredByGate.headline)
+
+        // 4. Banned / Blocked
+        val banned = com.example.auth.SessionExpiryFormatter.format(
+            session = activeSession,
+            gateStatus = com.example.security.NativeGateStatus.BANNED,
+            nowMillis = now,
+            timeZone = utc
+        )
+        assertEquals(com.example.auth.SessionExpiryState.EXPIRED, banned.state)
+        assertEquals("Blocked", banned.headline)
+
+        // 5. Fallback when server omits expiry timestamp
+        val noExpirySession = activeSession.copy(expiresAtMillis = null, durationHours = 24)
+        val fallback = com.example.auth.SessionExpiryFormatter.format(
+            session = noExpirySession,
+            gateStatus = com.example.security.NativeGateStatus.GRANTED,
+            nowMillis = now,
+            timeZone = utc
+        )
+        assertEquals(com.example.auth.SessionExpiryState.FALLBACK, fallback.state)
+        assertEquals("Active session", fallback.headline)
+        assertEquals("24h access plan", fallback.detail)
+
+        // 6. Unauthenticated / bypassed state
+        val unauth = com.example.auth.SessionExpiryFormatter.format(
+            session = null,
+            gateStatus = com.example.security.NativeGateStatus.UNAUTHENTICATED,
+            nowMillis = now,
+            timeZone = utc
+        )
+        assertEquals(com.example.auth.SessionExpiryState.FALLBACK, unauth.state)
+        assertEquals("Session unavailable", unauth.headline)
+    }
+
+    @Test
+    fun `auth guard blocks unauthenticated expired and banned native gate states`() {
+        val ops = TestSecurityCoreOps()
+        val sessionManager = com.example.auth.SessionManager(coreOps = ops)
+        val guard = com.example.auth.AuthGuard(sessionManager)
+
+        // Bypass attempt with no session committed
+        var lockedMsg: String? = null
+        assertFalse(guard.requireValidAccessOrLock { lockedMsg = it })
+        assertNull(guard.currentSessionOrNull())
+
+        // Start a valid session, then expire it
+        val now = System.currentTimeMillis()
+        val cfg = com.example.auth.RemoteRuntimeConfig(
+            validated = true, banned = false, durationHours = 1, maxDevices = 1, totalSteps = 1, keyPrefix = "JRS"
+        )
+        val expiredSession = com.example.auth.AuthSession(
+            token = "tok_exp",
+            credentialCode = "JRS-EXP",
+            deviceId = "dev_1",
+            issuedAtMillis = now - 7_200_000L,
+            expiresAtMillis = now - 1_000L,
+            durationHours = 1,
+            maxDevices = 1
+        )
+        sessionManager.startSession(expiredSession, cfg)
+        assertFalse(guard.requireValidAccessOrLock { lockedMsg = it })
+        assertEquals(com.example.auth.KeyVerifyMessages.EXPIRED_KEY, lockedMsg)
+        assertNull(sessionManager.session.value)
+
+        // Banned session is also blocked immediately
+        val bannedSession = expiredSession.copy(expiresAtMillis = now + 60_000L)
+        sessionManager.startSession(bannedSession, cfg.copy(banned = true))
+        lockedMsg = null
+        assertFalse(guard.requireValidAccessOrLock { lockedMsg = it })
+        assertEquals(com.example.auth.KeyVerifyMessages.DEVICE_BANNED, lockedMsg)
+        assertNull(sessionManager.session.value)
+    }
 }

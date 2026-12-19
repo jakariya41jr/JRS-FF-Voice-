@@ -166,4 +166,35 @@ class ExampleRobolectricTest {
         assertEquals("RIFF", header)
         out.delete()
     }
+
+    @Test
+    fun `sound engine blocks injection mic and playback when access gate denies session`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = AppPreferences(context)
+        val rootChecker = RootChecker()
+        var gateGranted = false
+        val engine = SoundEngine(
+            context = context,
+            prefs = prefs,
+            rootChecker = rootChecker,
+            accessGateCheck = { gateGranted }
+        )
+        val audioFile = File(context.cacheDir, "gate_blocked_test.wav")
+        try {
+            WavSynth.writeChimePad(audioFile)
+            val card = SoundCardEntity(
+                id = 99L,
+                title = "Blocked Clip",
+                filePath = audioFile.absolutePath,
+                format = "WAV",
+                durationMs = 500L
+            )
+            org.junit.Assert.assertFalse(engine.setInjectionEnabled(true))
+            org.junit.Assert.assertFalse(engine.setMyVoiceEnabled(true))
+            org.junit.Assert.assertFalse(engine.playOrStopCard(card))
+            assertEquals(null, engine.playingCardId.value)
+        } finally {
+            audioFile.delete()
+        }
+    }
 }
