@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.JrsVoiceApp
 import com.example.auth.AuthSession
 import com.example.auth.DynamicLinks
+import com.example.auth.ForceUpdateInfo
 import com.example.auth.KeyVerifyMessages
 import com.example.auth.KeyVerifyResult
 import com.example.auth.RemoteRuntimeConfig
@@ -46,6 +47,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val sessionManager = container.sessionManager
     private val authGuard = container.authGuard
     private val authApiClient = container.authApiClient
+    private val forceUpdateController = container.forceUpdateController
     private val repository = container.repository
     private val soundEngine = container.soundEngine
     private val rootChecker = container.rootChecker
@@ -55,6 +57,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val isAuthenticated: StateFlow<Boolean> = sessionManager.isAuthorizedFlow
     val activeSession: StateFlow<AuthSession?> = sessionManager.session
     val runtimeConfig: StateFlow<RemoteRuntimeConfig?> = sessionManager.runtimeConfig
+    val forceUpdateState: StateFlow<ForceUpdateInfo?> = forceUpdateController.forceUpdateState
     val rootState: StateFlow<RootAccessState> = rootChecker.rootState
     val audioCapabilities: StateFlow<RootAudioCapabilities> = rootChecker.audioCapabilities
     val activeBackend: StateFlow<ActivePrivilegeBackend> = privilegeManager.activeBackend
@@ -190,6 +193,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         syncDynamicLinks()
         checkPrivilegesOnStartup()
         viewModelScope.launch {
+            forceUpdateController.forceUpdateState.collect { info ->
+                if (info != null) {
+                    lastServerSyncMillis = 0L
+                    soundEngine.shutdown()
+                    sessionManager.clearSession(info.message)
+                    _authErrorMessage.value = info.message
+                }
+            }
+        }
+        viewModelScope.launch {
             sessionManager.sessionNotice.collect { notice ->
                 if (!notice.isNullOrBlank()) {
                     soundEngine.shutdown()
@@ -265,6 +278,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun verifyAccessKey(keyCode: String) {
+        if (forceUpdateController.isBlocked()) {
+            _authErrorMessage.value = forceUpdateController.forceUpdateState.value?.message
+                ?: ForceUpdateInfo.DEFAULT_FORCE_UPDATE_MESSAGE
+            return
+        }
         val trimmed = keyCode.trim()
         if (trimmed.isEmpty()) {
             _authErrorMessage.value = KeyVerifyMessages.EMPTY_KEY
@@ -706,6 +724,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun requireProtectedAccess(): Boolean {
+        if (forceUpdateController.isBlocked()) {
+            soundEngine.shutdown()
+            sessionManager.clearSession(
+                forceUpdateController.forceUpdateState.value?.message
+                    ?: ForceUpdateInfo.DEFAULT_FORCE_UPDATE_MESSAGE
+            )
+            lastServerSyncMillis = 0L
+            return false
+        }
         val allowed = authGuard.requireValidAccessOrLock { expiredNotice ->
             soundEngine.shutdown()
             _authErrorMessage.value = expiredNotice

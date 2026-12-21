@@ -31,6 +31,8 @@
 -keep class com.example.auth.AuthSession { *; }
 -keep class com.example.auth.RemoteRuntimeConfig { *; }
 -keep class com.example.auth.DynamicLinks { *; }
+-keep class com.example.auth.ForceUpdateInfo { *; }
+-keep class com.example.auth.ForceUpdateController { *; }
 
 # Room entities & DAOs (including custom folders)
 -keep class com.example.data.db.SoundCardEntity { *; }

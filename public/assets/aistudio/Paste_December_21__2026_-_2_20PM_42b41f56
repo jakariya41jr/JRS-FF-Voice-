@@ -1,0 +1,1229 @@
+import crypto from "crypto";
+
+const MIN_RETURN_SECONDS = 120; // অন্তত ২ মিনিট বাইরে থাকতে হবে
+const MAX_RETURN_SECONDS = 360; // ৬ মিনিটের বেশি হলে Time Over
+const MIN_KEY_GENERATE_SECONDS = 120;
+const MAX_BYPASS_STRIKES = 4; // সার্ভার-সাইড স্ট্রাইক সীমা
+const RATE_LIMIT_WINDOW_MS = 60 * 1000; // ১ মিনিটে সর্বোচ্চ কল
+const RATE_LIMIT_MAX_CALLS = 25;
+
+const DEFAULT_ALLOWED_ORIGINS = [
+  "https://jrs-ff-voice-server.vercel.app"
+];
+
+export default async function handler(req, res) {
+  const envOrigins = String(process.env.ALLOWED_ORIGINS || "")
+    .split(",")
+    .map((s) => s.trim().replace(/\/+$/, "").toLowerCase())
+    .filter(Boolean);
+
+  const allowedOrigins = Array.from(
+    new Set([
+      ...DEFAULT_ALLOWED_ORIGINS.map((s) => s.toLowerCase()),
+      ...envOrigins
+    ])
+  );
+
+  const rawOrigin = String(req.headers?.origin || "")
+    .trim()
+    .replace(/\/+$/, "")
+    .toLowerCase();
+  const rawReferer = String(req.headers?.referer || "").trim();
+
+  let refererOrigin = "";
+  if (rawReferer) {
+    try {
+      refererOrigin = new URL(rawReferer).origin.toLowerCase();
+    } catch {
+      refererOrigin = "";
+    }
+  }
+
+  const effectiveOrigin = rawOrigin || refererOrigin;
+  const isOriginAllowed =
+    !effectiveOrigin || allowedOrigins.includes(effectiveOrigin);
+
+  if (rawOrigin && allowedOrigins.includes(rawOrigin)) {
+    res.setHeader("Access-Control-Allow-Origin", req.headers.origin);
+    res.setHeader("Vary", "Origin");
+  } else if (!rawOrigin) {
+    res.setHeader("Access-Control-Allow-Origin", DEFAULT_ALLOWED_ORIGINS[0]);
+  }
+
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+
+  if (req.method === "OPTIONS") {
+    if (!isOriginAllowed) {
+      return res.status(403).json({ ok: false, message: "Origin not allowed" });
+    }
+    return res.status(200).end();
+  }
+
+  if (req.method === "POST" && !isOriginAllowed) {
+    return res.status(403).json({
+      ok: false,
+      code: "ORIGIN_BLOCKED",
+      message: "Unauthorized origin"
+    });
+  }
+
+  const DB_URL = (process.env.FIREBASE_DB_URL || "").replace(/\/+$/, "");
+  const DB_AUTH =
+    process.env.FIREBASE_DB_SECRET || process.env.FIREBASE_AUTH_TOKEN || "";
+  const ADMIN_PIN = process.env.ADMIN_PIN || "Hasan123";
+  const CALLBACK_SECRET =
+    process.env.SHORTENER_CALLBACK_SECRET || "JRS_CALLBACK_SECRET_CHANGE_ME";
+
+  if (!DB_URL) {
+    return res
+      .status(500)
+      .json({ ok: false, message: "FIREBASE_DB_URL set kora nei" });
+  }
+
+  function getClientIp(request) {
+    const xff = String(request.headers?.["x-forwarded-for"] || "");
+    const first = xff.split(",")[0].trim();
+    return first || String(request.socket?.remoteAddress || "unknown").trim();
+  }
+
+  function hashBucket(raw) {
+    return crypto.createHash("sha256").update(String(raw)).digest("hex").slice(0, 24);
+  }
+
+  function buildFbUrl(path) {
+    const cleanPath = String(path || "").replace(/^\/+|\/+$/g, "");
+    const base = `${DB_URL}/${cleanPath}.json`;
+    if (!DB_AUTH) return base;
+    const sep = base.includes("?") ? "&" : "?";
+    return `${base}${sep}auth=${encodeURIComponent(DB_AUTH)}`;
+  }
+
+  async function fbRequest(method, path, data = null) {
+    const url = buildFbUrl(path);
+    const options = {
+      method,
+      headers: { "Content-Type": "application/json" }
+    };
+    if (data !== null) {
+      options.body = JSON.stringify(data);
+    }
+
+    const r = await fetch(url, options);
+    const text = await r.text();
+    let parsed = null;
+    try {
+      parsed = text ? JSON.parse(text) : null;
+    } catch {
+      parsed = { raw: text };
+    }
+
+    if (!r.ok) {
+      const errMsg =
+        parsed && typeof parsed === "object" && parsed.error
+          ? parsed.error
+          : `Firebase HTTP ${r.status}`;
+      throw new Error(errMsg);
+    }
+
+    if (parsed && typeof parsed === "object" && parsed.error && !parsed.key) {
+      throw new Error(String(parsed.error));
+    }
+
+    return parsed;
+  }
+
+  const fbGet = (path) => fbRequest("GET", path);
+  const fbPut = (path, data) => fbRequest("PUT", path, data);
+  const fbPatch = (path, data) => fbRequest("PATCH", path, data);
+  const fbPost = (path, data) => fbRequest("POST", path, data);
+
+  function safeKey(value) {
+    return encodeURIComponent(String(value || "").trim());
+  }
+
+  function makeRandomCode(prefix = "JRS") {
+    const part1 = Math.random().toString(36).substring(2, 7).toUpperCase();
+    const part2 = Date.now().toString().slice(-4);
+    return `${prefix}-${part1}-${part2}`;
+  }
+
+  function makeSessionId() {
+    return crypto.randomBytes(16).toString("hex");
+  }
+
+  function signSession(sessionId, deviceId) {
+    return crypto
+      .createHmac("sha256", CALLBACK_SECRET)
+      .update(`${sessionId}:${deviceId}`)
+      .digest("hex");
+  }
+
+  function timingSafeEqualStr(a, b) {
+    const strA = String(a || "");
+    const strB = String(b || "");
+    if (!strA || strA.length !== strB.length) return false;
+    return crypto.timingSafeEqual(Buffer.from(strA), Buffer.from(strB));
+  }
+
+  function isAdminAuthorized(pin) {
+    return String(pin || "") === String(ADMIN_PIN);
+  }
+
+  function parseBody(rawBody) {
+    if (!rawBody) return {};
+    if (typeof rawBody === "string") {
+      try {
+        return JSON.parse(rawBody);
+      } catch {
+        return {};
+      }
+    }
+    return typeof rawBody === "object" ? rawBody : {};
+  }
+
+  function normalizeLinks(rawLinks = {}) {
+    const shortenerUrl = String(
+      rawLinks.shortenerUrl || rawLinks.adDirectLink || ""
+    ).trim();
+    return {
+      shortenerUrl,
+      adDirectLink: shortenerUrl,
+      telegramLink: String(rawLinks.telegramLink || "").trim(),
+      youtubeLink: String(rawLinks.youtubeLink || "").trim()
+    };
+  }
+
+  async function checkRateLimit(ip, deviceId) {
+    const now = Date.now();
+    const bucketKey = hashBucket(`${ip}:${deviceId || "anon"}`);
+    const existing = (await fbGet(`rateLimits/${safeKey(bucketKey)}`)) || {};
+    const windowStart = Number(existing.windowStart || 0);
+    const count = Number(existing.count || 0);
+
+    if (!windowStart || now - windowStart > RATE_LIMIT_WINDOW_MS) {
+      await fbPut(`rateLimits/${safeKey(bucketKey)}`, {
+        windowStart: now,
+        count: 1,
+        updatedAt: now
+      });
+      return { allowed: true };
+    }
+
+    if (count >= RATE_LIMIT_MAX_CALLS) {
+      return { allowed: false };
+    }
+
+    await fbPatch(`rateLimits/${safeKey(bucketKey)}`, {
+      count: count + 1,
+      updatedAt: now
+    });
+    return { allowed: true };
+  }
+
+  async function recordBypassStrike(deviceId, reason, ip) {
+    const cleanDeviceId = String(deviceId || "").trim();
+    if (!cleanDeviceId) {
+      return { strikes: 0, maxStrikes: MAX_BYPASS_STRIKES, banned: false };
+    }
+
+    const now = Date.now();
+    const user = (await fbGet(`users/${safeKey(cleanDeviceId)}`)) || {};
+    const nextStrikes = Number(user.bypassStrikes || 0) + 1;
+    const shouldBan = Boolean(user.banned) || nextStrikes >= MAX_BYPASS_STRIKES;
+
+    await fbPatch(`users/${safeKey(cleanDeviceId)}`, {
+      deviceId: cleanDeviceId,
+      bypassStrikes: nextStrikes,
+      lastStrikeReason: String(reason || "bypass_attempt").slice(0, 60),
+      lastStrikeAt: now,
+      lastIp: ip,
+      banned: shouldBan,
+      autoBanned: shouldBan ? true : Boolean(user.autoBanned),
+      bannedAt: shouldBan ? user.bannedAt || now : null
+    });
+
+    if (shouldBan && !user.banned) {
+      await fbPost("logs/autoBans", {
+        deviceId: cleanDeviceId,
+        reason: String(reason || "max_strikes").slice(0, 60),
+        strikes: nextStrikes,
+        ip,
+        createdAt: now
+      }).catch(() => {});
+    }
+
+    return {
+      strikes: nextStrikes,
+      maxStrikes: MAX_BYPASS_STRIKES,
+      banned: shouldBan
+    };
+  }
+
+  function evaluateReturnWindow(session, now) {
+    const minSec = Number(session.minReturnSeconds || MIN_RETURN_SECONDS);
+    const maxSec = Number(session.maxReturnSeconds || MAX_RETURN_SECONDS);
+
+    if (session.used && session.generatedKey) {
+      return {
+        state: "ALREADY_GENERATED",
+        statusCode: 200,
+        elapsedSeconds: Number(session.elapsedSeconds || 0),
+        minSec,
+        maxSec
+      };
+    }
+
+    if (session.expired || now > Number(session.expiresAt || 0)) {
+      return {
+        state: "TIME_OVER",
+        statusCode: 410,
+        elapsedSeconds: 0,
+        minSec,
+        maxSec,
+        reason: "session_expired"
+      };
+    }
+
+    const anchorLeftAt = Number(session.firstLeftAt || session.leftAt || 0);
+    if (!anchorLeftAt) {
+      return {
+        state: "IDLE",
+        statusCode: 200,
+        elapsedSeconds: 0,
+        minSec,
+        maxSec
+      };
+    }
+
+    const totalAwaySeconds = Math.floor((now - anchorLeftAt) / 1000);
+    const lastAwaySeconds = session.leftAt
+      ? Math.floor((now - Number(session.leftAt)) / 1000)
+      : totalAwaySeconds;
+
+    if (totalAwaySeconds > maxSec) {
+      return {
+        state: "TIME_OVER",
+        statusCode: 410,
+        elapsedSeconds: totalAwaySeconds,
+        minSec,
+        maxSec,
+        reason: "max_window_exceeded"
+      };
+    }
+
+    if (session.verified) {
+      return {
+        state: "READY_FOR_KEY",
+        statusCode: 200,
+        elapsedSeconds: Number(session.elapsedSeconds || totalAwaySeconds),
+        minSec,
+        maxSec
+      };
+    }
+
+    if (lastAwaySeconds < minSec) {
+      return {
+        state: "TOO_EARLY",
+        statusCode: 409,
+        elapsedSeconds: lastAwaySeconds,
+        minSec,
+        maxSec
+      };
+    }
+
+    return {
+      state: "READY_FOR_KEY",
+      statusCode: 200,
+      elapsedSeconds: totalAwaySeconds,
+      minSec,
+      maxSec
+    };
+  }
+
+  const clientIp = getClientIp(req);
+
+  // GET Callback endpoint for shortener/VP redirect
+  if (req.method === "GET") {
+    try {
+      const sessionId = String(req.query?.session || "").trim();
+      const sig = String(req.query?.sig || "").trim();
+      const redirectTo = String(req.query?.redirect || "").trim();
+
+      if (!sessionId || !sig) {
+        return res
+          .status(400)
+          .json({ ok: false, message: "session o sig parameter missing" });
+      }
+
+      const session = await fbGet(`sessions/${safeKey(sessionId)}`);
+      if (!session) {
+        return res
+          .status(404)
+          .json({ ok: false, message: "Session not found" });
+      }
+
+      const user = (await fbGet(`users/${safeKey(session.deviceId)}`)) || {};
+      if (user.banned) {
+        return res.status(403).json({
+          ok: false,
+          banned: true,
+          code: "BANNED",
+          message: "Ei device ti ban kora hoyeche"
+        });
+      }
+
+      const now = Date.now();
+      const expectedSig = signSession(sessionId, session.deviceId);
+      if (!timingSafeEqualStr(sig, expectedSig)) {
+        const strike = await recordBypassStrike(
+          session.deviceId,
+          "invalid_get_callback_sig",
+          clientIp
+        );
+        return res.status(403).json({
+          ok: false,
+          banned: strike.banned,
+          strikes: strike.strikes,
+          maxStrikes: strike.maxStrikes,
+          message: "Invalid callback signature"
+        });
+      }
+
+      const check = evaluateReturnWindow(session, now);
+      if (check.state === "TIME_OVER") {
+        await fbPatch(`sessions/${safeKey(sessionId)}`, {
+          expired: true,
+          status: "TIME_OVER",
+          expiredAt: now
+        });
+        return res.status(410).json({
+          ok: false,
+          code: "TIME_OVER",
+          message: "Time Over! Somoy sesh hoye geche."
+        });
+      }
+
+      await fbPatch(`sessions/${safeKey(sessionId)}`, {
+        verified: true,
+        verifiedAt: now,
+        verifyMethod: "get_callback",
+        status: "READY_FOR_KEY",
+        elapsedSeconds: check.elapsedSeconds
+      });
+
+      if (redirectTo && /^https?:\/\//i.test(redirectTo)) {
+        const sep = redirectTo.includes("?") ? "&" : "?";
+        return res.redirect(
+          302,
+          `${redirectTo}${sep}session=${encodeURIComponent(sessionId)}&sig=${encodeURIComponent(sig)}&verified=1`
+        );
+      }
+
+      return res.status(200).json({
+        ok: true,
+        verified: true,
+        sessionId
+      });
+    } catch (err) {
+      return res.status(500).json({ ok: false, message: err.message });
+    }
+  }
+
+  if (req.method !== "POST") {
+    return res.status(405).json({ ok: false, message: "Method not allowed" });
+  }
+
+  try {
+    const body = parseBody(req.body);
+    const { action } = body;
+
+    if (!String(action || "").startsWith("admin_")) {
+      const rl = await checkRateLimit(clientIp, body.deviceId);
+      if (!rl.allowed) {
+        return res.status(429).json({
+          ok: false,
+          code: "RATE_LIMITED",
+          message: "Khb druto request dichhen. Ektu pore abar chesta korun."
+        });
+      }
+    }
+
+    // 1. Public settings, shortener/ad links, auto key config & ban check
+    if (action === "get_public_config") {
+      const settings = (await fbGet("settings")) || {};
+      const links = normalizeLinks(settings.links);
+      const autoKeyConfig = settings.autoKeyConfig || {
+        durationHours: 24,
+        maxDevices: 1,
+        totalSteps: 3,
+        prefix: "JRS-AUTO",
+        sessionTtlMinutes: 15
+      };
+
+      let banned = false;
+      let bypassStrikes = 0;
+      if (body.deviceId) {
+        const user = await fbGet(`users/${safeKey(body.deviceId)}`);
+        if (user) {
+          banned = Boolean(user.banned);
+          bypassStrikes = Number(user.bypassStrikes || 0);
+        }
+      }
+
+      return res.status(200).json({
+        ok: true,
+        banned,
+        bypassStrikes,
+        maxStrikes: MAX_BYPASS_STRIKES,
+        links,
+        autoKeyConfig
+      });
+    }
+
+    // 2. Start a session before opening BP Link / shortener
+    if (action === "start_session") {
+      const { deviceId } = body;
+      if (!deviceId) {
+        return res
+          .status(400)
+          .json({ ok: false, message: "deviceId proyojon" });
+      }
+
+      const cleanDeviceId = String(deviceId).trim();
+      const existingUser =
+        (await fbGet(`users/${safeKey(cleanDeviceId)}`)) || {};
+      if (existingUser.banned) {
+        return res.status(403).json({
+          ok: false,
+          banned: true,
+          code: "BANNED",
+          strikes: Number(existingUser.bypassStrikes || 0),
+          maxStrikes: MAX_BYPASS_STRIKES,
+          message: "Ei device ti ban kora hoyeche"
+        });
+      }
+
+      const settings = (await fbGet("settings")) || {};
+      const links = normalizeLinks(settings.links);
+      const ttlMinutes = Math.max(
+        6,
+        Number(settings.autoKeyConfig?.sessionTtlMinutes || 15)
+      );
+
+      const now = Date.now();
+      const expiresAt = now + ttlMinutes * 60 * 1000;
+      const sessionId = makeSessionId();
+      const signature = signSession(sessionId, cleanDeviceId);
+
+      const sessionRecord = {
+        sessionId,
+        deviceId: cleanDeviceId,
+        signature,
+        status: "IDLE",
+        verified: false,
+        expired: false,
+        used: false,
+        awayCount: 0,
+        firstLeftAt: null,
+        leftAt: null,
+        lastReturnedAt: null,
+        minReturnSeconds: MIN_RETURN_SECONDS,
+        maxReturnSeconds: MAX_RETURN_SECONDS,
+        createdAt: now,
+        expiresAt
+      };
+
+      await fbPut(`sessions/${safeKey(sessionId)}`, sessionRecord);
+      await fbPatch(`users/${safeKey(cleanDeviceId)}`, {
+        deviceId: cleanDeviceId,
+        lastSessionId: sessionId,
+        lastActiveAt: now,
+        lastIp: clientIp,
+        createdAt: existingUser.createdAt || now,
+        banned: false
+      });
+
+      return res.status(200).json({
+        ok: true,
+        sessionId,
+        signature,
+        expiresAt,
+        shortenerUrl: links.shortenerUrl
+      });
+    }
+
+    // 2b. User portal থেকে বেরিয়ে BP Link / অন্য ট্যাবে যাওয়ার মুহূর্ত রেকর্ড
+    if (action === "mark_left") {
+      const { deviceId, sessionId, reason } = body;
+      if (!deviceId || !sessionId) {
+        return res
+          .status(400)
+          .json({ ok: false, message: "deviceId o sessionId proyojon" });
+      }
+
+      const cleanDeviceId = String(deviceId).trim();
+      const cleanSessionId = String(sessionId).trim();
+
+      const existingUser =
+        (await fbGet(`users/${safeKey(cleanDeviceId)}`)) || {};
+      if (existingUser.banned) {
+        return res.status(403).json({
+          ok: false,
+          banned: true,
+          code: "BANNED",
+          message: "Ei device ti ban kora hoyeche"
+        });
+      }
+
+      const session = await fbGet(`sessions/${safeKey(cleanSessionId)}`);
+      if (!session || session.deviceId !== cleanDeviceId) {
+        const strike = await recordBypassStrike(
+          cleanDeviceId,
+          "mark_left_invalid_session",
+          clientIp
+        );
+        return res.status(404).json({
+          ok: false,
+          banned: strike.banned,
+          strikes: strike.strikes,
+          maxStrikes: strike.maxStrikes,
+          message: "Session valid noy"
+        });
+      }
+
+      const now = Date.now();
+      if (session.expired || now > Number(session.expiresAt || 0)) {
+        await fbPatch(`sessions/${safeKey(cleanSessionId)}`, {
+          expired: true,
+          status: "TIME_OVER"
+        });
+        return res.status(410).json({
+          ok: false,
+          code: "TIME_OVER",
+          message: "Time Over! Somoy sesh hoye geche."
+        });
+      }
+
+      if (session.used) {
+        return res.status(200).json({
+          ok: true,
+          status: "ALREADY_GENERATED",
+          generatedKey: session.generatedKey
+        });
+      }
+
+      const firstLeftAt = session.firstLeftAt || now;
+      const awayCount = Number(session.awayCount || 0) + 1;
+
+      await fbPatch(`sessions/${safeKey(cleanSessionId)}`, {
+        firstLeftAt,
+        leftAt: now,
+        awayCount,
+        lastLeaveReason: String(reason || "exit").slice(0, 40),
+        status: "AWAY"
+      });
+
+      return res.status(200).json({
+        ok: true,
+        status: "AWAY",
+        awayCount
+      });
+    }
+
+    // 3. Verify return window or callback token
+    if (action === "verify_session" || action === "check_return") {
+      const { deviceId, sessionId, signature, verified } = body;
+      if (!deviceId || !sessionId) {
+        return res.status(400).json({
+          ok: false,
+          verified: false,
+          message: "deviceId o sessionId proyojon"
+        });
+      }
+
+      const cleanDeviceId = String(deviceId).trim();
+      const cleanSessionId = String(sessionId).trim();
+
+      const existingUser =
+        (await fbGet(`users/${safeKey(cleanDeviceId)}`)) || {};
+      if (existingUser.banned) {
+        return res.status(403).json({
+          ok: false,
+          verified: false,
+          banned: true,
+          code: "BANNED",
+          strikes: Number(existingUser.bypassStrikes || 0),
+          maxStrikes: MAX_BYPASS_STRIKES,
+          message: "Ei device ti ban kora hoyeche"
+        });
+      }
+
+      const session = await fbGet(`sessions/${safeKey(cleanSessionId)}`);
+      if (!session || session.deviceId !== cleanDeviceId) {
+        const strike = await recordBypassStrike(
+          cleanDeviceId,
+          "check_return_invalid_session",
+          clientIp
+        );
+        return res.status(404).json({
+          ok: false,
+          verified: false,
+          banned: strike.banned,
+          strikes: strike.strikes,
+          maxStrikes: strike.maxStrikes,
+          message: "Session valid noy"
+        });
+      }
+
+      const now = Date.now();
+      const check = evaluateReturnWindow(session, now);
+
+      if (check.state === "ALREADY_GENERATED") {
+        return res.status(200).json({
+          ok: true,
+          verified: true,
+          used: true,
+          status: "ALREADY_GENERATED",
+          key: session.generatedKey,
+          sessionId: cleanSessionId
+        });
+      }
+
+      if (check.state === "TIME_OVER") {
+        await fbPatch(`sessions/${safeKey(cleanSessionId)}`, {
+          expired: true,
+          status: "TIME_OVER",
+          expiredAt: now
+        });
+        return res.status(410).json({
+          ok: false,
+          verified: false,
+          code: "TIME_OVER",
+          status: "TIME_OVER",
+          message: "Time Over! Somoy sesh hoye geche. Notun kore start korun."
+        });
+      }
+
+      if (check.state === "IDLE") {
+        return res.status(200).json({
+          ok: true,
+          verified: false,
+          status: "IDLE",
+          message: "Dhaap sompurno kore abar firun."
+        });
+      }
+
+      const expectedSig = signSession(cleanSessionId, cleanDeviceId);
+      const isSigOk =
+        Boolean(signature) && timingSafeEqualStr(signature, expectedSig);
+
+      if (verified && !isSigOk) {
+        const strike = await recordBypassStrike(
+          cleanDeviceId,
+          "forged_verified_flag",
+          clientIp
+        );
+        return res.status(strike.banned ? 403 : 409).json({
+          ok: false,
+          verified: false,
+          banned: strike.banned,
+          code: strike.banned ? "BANNED" : "TOO_EARLY",
+          strikes: strike.strikes,
+          maxStrikes: strike.maxStrikes,
+          message: strike.banned
+            ? "Barbar bypass cheshtar karone device ban kora hoyeche."
+            : "Dhaap sompurno hoyni — shothik niyome sompurno korun."
+        });
+      }
+
+      if (check.state === "TOO_EARLY" && !isSigOk) {
+        await fbPatch(`sessions/${safeKey(cleanSessionId)}`, {
+          leftAt: null,
+          lastReturnedAt: now,
+          status: "TOO_EARLY"
+        });
+
+        const strike = await recordBypassStrike(
+          cleanDeviceId,
+          "early_return_bypass",
+          clientIp
+        );
+
+        return res.status(strike.banned ? 403 : 409).json({
+          ok: false,
+          verified: false,
+          banned: strike.banned,
+          code: strike.banned ? "BANNED" : "TOO_EARLY",
+          status: strike.banned ? "BANNED" : "TOO_EARLY",
+          strikes: strike.strikes,
+          maxStrikes: strike.maxStrikes,
+          message: strike.banned
+            ? "Barbar bypass cheshtar karone ei device ti permanent ban kora hoyeche."
+            : "Apni dhaap sompurno korenni — dhaap sompurno kore abar firun."
+        });
+      }
+
+      await fbPatch(`sessions/${safeKey(cleanSessionId)}`, {
+        verified: true,
+        verifiedAt: now,
+        lastReturnedAt: now,
+        elapsedSeconds: check.elapsedSeconds,
+        verifyMethod: isSigOk ? "signed_callback" : "away_window",
+        status: "READY_FOR_KEY"
+      });
+
+      return res.status(200).json({
+        ok: true,
+        verified: true,
+        used: Boolean(session.used),
+        status: "READY_FOR_KEY",
+        sessionId: cleanSessionId
+      });
+    }
+
+    // 4. Step completion tracking (kept for UI progress display)
+    if (action === "complete_step") {
+      const { deviceId, step, sessionId } = body;
+      const settings = (await fbGet("settings")) || {};
+      const totalSteps = Number(settings.autoKeyConfig?.totalSteps || 3);
+      const stepNum = Number(step);
+
+      if (!deviceId || !stepNum || stepNum < 1 || stepNum > totalSteps) {
+        return res
+          .status(400)
+          .json({ ok: false, message: "Invalid step or deviceId" });
+      }
+
+      const cleanDeviceId = String(deviceId).trim();
+      const existingUser =
+        (await fbGet(`users/${safeKey(cleanDeviceId)}`)) || {};
+      if (existingUser.banned) {
+        return res.status(403).json({
+          ok: false,
+          banned: true,
+          code: "BANNED",
+          message: "Ei device ti ban kora hoyeche"
+        });
+      }
+
+      await fbPatch(`users/${safeKey(cleanDeviceId)}`, {
+        deviceId: cleanDeviceId,
+        currentStep: stepNum,
+        activeSessionId: sessionId || existingUser.lastSessionId || "",
+        lastActiveAt: Date.now(),
+        createdAt: existingUser.createdAt || Date.now(),
+        banned: false
+      });
+
+      return res.status(200).json({
+        ok: true,
+        step: stepNum,
+        totalSteps
+      });
+    }
+
+    // 5. Generate Auto Key ONLY after verified away-window
+    if (action === "generate_auto_key") {
+      const { deviceId, sessionId } = body;
+      if (!deviceId || !sessionId) {
+        return res.status(403).json({
+          ok: false,
+          message: "Verified shortener session proyojon"
+        });
+      }
+
+      const cleanDeviceId = String(deviceId).trim();
+      const cleanSessionId = String(sessionId).trim();
+
+      const user = (await fbGet(`users/${safeKey(cleanDeviceId)}`)) || {};
+      if (user.banned) {
+        return res.status(403).json({
+          ok: false,
+          banned: true,
+          code: "BANNED",
+          strikes: Number(user.bypassStrikes || 0),
+          maxStrikes: MAX_BYPASS_STRIKES,
+          message: "Ei device ti ban kora hoyeche"
+        });
+      }
+
+      const session = await fbGet(`sessions/${safeKey(cleanSessionId)}`);
+      if (!session || session.deviceId !== cleanDeviceId) {
+        const strike = await recordBypassStrike(
+          cleanDeviceId,
+          "generate_key_invalid_session",
+          clientIp
+        );
+        return res.status(403).json({
+          ok: false,
+          banned: strike.banned,
+          code: strike.banned ? "BANNED" : "INVALID_SESSION",
+          strikes: strike.strikes,
+          maxStrikes: strike.maxStrikes,
+          message: "Invalid session"
+        });
+      }
+
+      const now = Date.now();
+      const check = evaluateReturnWindow(session, now);
+
+      if (check.state === "TIME_OVER") {
+        await fbPatch(`sessions/${safeKey(cleanSessionId)}`, {
+          expired: true,
+          status: "TIME_OVER",
+          expiredAt: now
+        });
+        return res.status(410).json({
+          ok: false,
+          code: "TIME_OVER",
+          message: "Time Over! Somoy sesh hoye geche. Notun key session nin."
+        });
+      }
+
+      if (session.used && session.generatedKey) {
+        return res.status(200).json({
+          ok: true,
+          key: session.generatedKey,
+          expiresAt: session.keyExpiresAt,
+          durationHours: session.durationHours,
+          maxDevices: session.maxDevices,
+          reusedSession: true
+        });
+      }
+
+      if (!session.verified && check.state !== "READY_FOR_KEY") {
+        const strike = await recordBypassStrike(
+          cleanDeviceId,
+          "generate_key_unverified",
+          clientIp
+        );
+        return res.status(strike.banned ? 403 : 409).json({
+          ok: false,
+          banned: strike.banned,
+          code: strike.banned ? "BANNED" : check.state,
+          strikes: strike.strikes,
+          maxStrikes: strike.maxStrikes,
+          message: strike.banned
+            ? "Barbar bypass cheshtar karone ei device ti ban kora hoyeche."
+            : "Dhaap sompurno kore abar firun, tahole Key generate hobe."
+        });
+      }
+
+      const elapsedSeconds = Number(
+        session.elapsedSeconds || check.elapsedSeconds || 0
+      );
+      if (elapsedSeconds < MIN_KEY_GENERATE_SECONDS) {
+        return res.status(429).json({
+          ok: false,
+          code: "RATE_LIMITED",
+          message: "Dhaap sompurno hoyni — ektu pore abar chesta korun."
+        });
+      }
+
+      // Soft one-time generation guard
+      if (session.generatingAt && now - Number(session.generatingAt) < 10000) {
+        return res.status(409).json({
+          ok: false,
+          code: "IN_PROGRESS",
+          message: "Key ইতিমধ্যে তৈরি হচ্ছে, অপেক্ষা করুন।"
+        });
+      }
+      await fbPatch(`sessions/${safeKey(cleanSessionId)}`, {
+        generatingAt: now
+      });
+
+      const settings = (await fbGet("settings")) || {};
+      const autoCfg = settings.autoKeyConfig || {
+        durationHours: 24,
+        maxDevices: 1,
+        totalSteps: 3,
+        prefix: "JRS-AUTO"
+      };
+
+      const hours = Math.max(1, Number(autoCfg.durationHours || 24));
+      const maxDevices = Math.max(0, Number(autoCfg.maxDevices ?? 1));
+      const expiresAt = now + hours * 60 * 60 * 1000;
+      const keyCode = makeRandomCode(autoCfg.prefix || "JRS-AUTO");
+
+      const keyRecord = {
+        key: keyCode,
+        type: "auto",
+        maxDevices,
+        usedDevices: {},
+        createdAt: now,
+        expiresAt,
+        durationHours: hours,
+        createdByDevice: cleanDeviceId,
+        sessionId: cleanSessionId,
+        status: "active"
+      };
+
+      await fbPut(`keys/${safeKey(keyCode)}`, keyRecord);
+      await fbPatch(`sessions/${safeKey(cleanSessionId)}`, {
+        used: true,
+        usedAt: now,
+        generatingAt: null,
+        status: "USED",
+        elapsedSeconds,
+        generatedKey: keyCode,
+        keyExpiresAt: expiresAt,
+        durationHours: hours,
+        maxDevices
+      });
+      await fbPatch(`users/${safeKey(cleanDeviceId)}`, {
+        deviceId: cleanDeviceId,
+        lastKey: keyCode,
+        lastKeyAt: now,
+        bypassStrikes: 0,
+        keysGeneratedCount: Number(user.keysGeneratedCount || 0) + 1
+      });
+      await fbPost("logs/keyGenerations", {
+        key: keyCode,
+        type: "auto",
+        deviceId: cleanDeviceId,
+        sessionId: cleanSessionId,
+        elapsedSeconds,
+        createdAt: now
+      });
+
+      return res.status(200).json({
+        ok: true,
+        key: keyCode,
+        expiresAt,
+        durationHours: hours,
+        maxDevices
+      });
+    }
+
+    // 6. Verify Key + check expiry + check device limit + check ban
+    if (action === "verify_key") {
+      const rawCode = body.code ?? body.key;
+      const rawDeviceId = body.deviceId;
+      if (!rawCode || !rawDeviceId) {
+        return res
+          .status(400)
+          .json({ ok: false, valid: false, message: "Key o deviceId proyojon" });
+      }
+
+      const cleanCode = String(rawCode).trim();
+      const cleanDeviceId = String(rawDeviceId).trim();
+
+      const user = await fbGet(`users/${safeKey(cleanDeviceId)}`);
+      if (user && user.banned) {
+        return res
+          .status(403)
+          .json({ ok: false, valid: false, banned: true, message: "Device banned" });
+      }
+
+      const keyData = await fbGet(`keys/${safeKey(cleanCode)}`);
+      if (!keyData || keyData.status !== "active") {
+        return res
+          .status(404)
+          .json({ ok: false, valid: false, message: "Key invalid ba inactive" });
+      }
+
+      if (keyData.expiresAt && Date.now() > Number(keyData.expiresAt)) {
+        return res
+          .status(410)
+          .json({ ok: false, valid: false, message: "Key er meyad sesh" });
+      }
+
+      const usedDevices =
+        keyData.usedDevices && typeof keyData.usedDevices === "object"
+          ? keyData.usedDevices
+          : {};
+      const alreadyUsedOnThisDevice = Boolean(usedDevices[cleanDeviceId]);
+      const currentDeviceCount = Object.keys(usedDevices).length;
+      const maxDevices = Number(keyData.maxDevices ?? 1);
+
+      if (
+        !alreadyUsedOnThisDevice &&
+        maxDevices > 0 &&
+        currentDeviceCount >= maxDevices
+      ) {
+        return res.status(403).json({
+          ok: false,
+          valid: false,
+          message: `Ei key ti sorboddho ${maxDevices} ti device-e cholte pare`
+        });
+      }
+
+      if (!alreadyUsedOnThisDevice) {
+        await fbPatch(`keys/${safeKey(cleanCode)}/usedDevices`, {
+          [cleanDeviceId]: Date.now()
+        });
+      }
+
+      return res.status(200).json({
+        ok: true,
+        valid: true,
+        keyData: {
+          key: keyData.key,
+          type: keyData.type,
+          expiresAt: keyData.expiresAt,
+          maxDevices
+        }
+      });
+    }
+
+    // 7. Admin Actions
+    if (String(action || "").startsWith("admin_")) {
+      if (!isAdminAuthorized(body.adminPin)) {
+        return res.status(401).json({ ok: false, message: "Admin PIN bhul" });
+      }
+
+      if (action === "admin_dashboard") {
+        const usersRaw = await fbGet("users");
+        const keysRaw = await fbGet("keys");
+        const logsRaw = await fbGet("logs/keyGenerations");
+        const settingsRaw = await fbGet("settings");
+
+        const usersObj =
+          usersRaw && typeof usersRaw === "object" ? usersRaw : {};
+        const keysObj = keysRaw && typeof keysRaw === "object" ? keysRaw : {};
+        const logsObj = logsRaw && typeof logsRaw === "object" ? logsRaw : {};
+        const settings =
+          settingsRaw && typeof settingsRaw === "object" ? settingsRaw : {};
+
+        const now = Date.now();
+        const oneDayMs = 24 * 60 * 60 * 1000;
+        const sevenDaysMs = 7 * oneDayMs;
+        const thirtyDaysMs = 30 * oneDayMs;
+
+        const logsList = Object.values(logsObj).filter(
+          (x) => x && typeof x === "object"
+        );
+
+        return res.status(200).json({
+          ok: true,
+          stats: {
+            totalUsers: Object.keys(usersObj).length,
+            totalKeys: Object.keys(keysObj).length,
+            todayKeys: logsList.filter(
+              (x) => now - Number(x.createdAt || 0) <= oneDayMs
+            ).length,
+            last7DaysKeys: logsList.filter(
+              (x) => now - Number(x.createdAt || 0) <= sevenDaysMs
+            ).length,
+            last30DaysKeys: logsList.filter(
+              (x) => now - Number(x.createdAt || 0) <= thirtyDaysMs
+            ).length
+          },
+          settings: {
+            links: normalizeLinks(settings.links),
+            autoKeyConfig: settings.autoKeyConfig || {
+              durationHours: 24,
+              maxDevices: 1,
+              totalSteps: 3,
+              prefix: "JRS-AUTO",
+              sessionTtlMinutes: 15
+            }
+          },
+          users: Object.values(usersObj).filter((x) => x && typeof x === "object"),
+          keys: Object.values(keysObj).filter((x) => x && typeof x === "object")
+        });
+      }
+
+      if (action === "admin_save_settings") {
+        const { links, autoKeyConfig } = body;
+        const payload = {
+          links: normalizeLinks(links),
+          autoKeyConfig: {
+            durationHours: Math.max(1, Number(autoKeyConfig?.durationHours || 24)),
+            maxDevices: Math.max(0, Number(autoKeyConfig?.maxDevices ?? 1)),
+            totalSteps: Math.max(1, Number(autoKeyConfig?.totalSteps || 3)),
+            prefix:
+              String(autoKeyConfig?.prefix || "JRS-AUTO").trim() || "JRS-AUTO",
+            sessionTtlMinutes: Math.max(
+              6,
+              Number(autoKeyConfig?.sessionTtlMinutes || 15)
+            )
+          },
+          updatedAt: Date.now()
+        };
+
+        await fbPatch("settings", payload);
+
+        return res.status(200).json({
+          ok: true,
+          message: "Settings save hoyeche",
+          settings: payload
+        });
+      }
+
+      if (action === "admin_create_custom_key") {
+        const { customCode, days, maxDevices, note } = body;
+        const finalCode =
+          String(customCode || "").trim() || makeRandomCode("JRS-VIP");
+        const validDays = Math.max(1, Number(days || 7));
+        const devLimit = Math.max(0, Number(maxDevices ?? 1));
+        const now = Date.now();
+        const expiresAt = now + validDays * 24 * 60 * 60 * 1000;
+
+        const record = {
+          key: finalCode,
+          type: "custom",
+          days: validDays,
+          maxDevices: devLimit,
+          usedDevices: {},
+          note: String(note || "").trim(),
+          createdAt: now,
+          expiresAt,
+          status: "active"
+        };
+
+        await fbPut(`keys/${safeKey(finalCode)}`, record);
+        await fbPost("logs/keyGenerations", {
+          key: finalCode,
+          type: "custom",
+          deviceId: "ADMIN",
+          createdAt: now
+        });
+
+        return res.status(200).json({ ok: true, keyRecord: record });
+      }
+
+      if (action === "admin_toggle_ban_device") {
+        const { deviceId, banned } = body;
+        if (!deviceId) {
+          return res.status(400).json({ ok: false, message: "deviceId lagbe" });
+        }
+        const cleanDeviceId = String(deviceId).trim();
+        const isBan = Boolean(banned);
+        await fbPatch(`users/${safeKey(cleanDeviceId)}`, {
+          deviceId: cleanDeviceId,
+          banned: isBan,
+          autoBanned: isBan ? undefined : false,
+          bypassStrikes: isBan ? undefined : 0,
+          updatedAt: Date.now()
+        });
+        return res.status(200).json({ ok: true });
+      }
+
+      if (action === "admin_toggle_key_status") {
+        const { keyCode, status } = body;
+        if (!keyCode) {
+          return res.status(400).json({ ok: false, message: "keyCode lagbe" });
+        }
+        await fbPatch(`keys/${safeKey(keyCode)}`, {
+          status: status === "revoked" ? "revoked" : "active"
+        });
+        return res.status(200).json({ ok: true });
+      }
+
+      if (action === "admin_delete_key") {
+        const { keyCode } = body;
+        if (!keyCode) {
+          return res.status(400).json({ ok: false, message: "keyCode lagbe" });
+        }
+        await fbRequest("DELETE", `keys/${safeKey(keyCode)}`);
+        return res.status(200).json({ ok: true, message: "Key deleted" });
+      }
+    }
+
+    return res.status(400).json({ ok: false, message: "Unknown action" });
+  } catch (err) {
+    return res.status(500).json({ ok: false, message: err.message });
+  }
+}

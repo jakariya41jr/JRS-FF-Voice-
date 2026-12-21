@@ -1145,7 +1145,7 @@ private fun ShizukuAndPrivilegeCard(
                             color = if (tempShizukuEnabled) VioletPlaying else MaterialTheme.colorScheme.onSurface
                         )
                         Text(
-                            text = "No /system mount or permissive SELinux assumed. Falls back safely to Soundboard if deep VC injection fails.",
+                            text = "No /system mount or permissive SELinux assumed. Direct Free Fire VC injection needs Root (uid=0); non-root Shizuku (uid=2000) runs safely in Soundboard Fallback.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MutedText
                         )

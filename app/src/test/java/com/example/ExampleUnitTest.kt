@@ -927,4 +927,132 @@ class ExampleUnitTest {
         assertEquals("Permanent Root", com.example.system.PrivilegeModePreference.ROOT.displayLabel)
         assertEquals("Auto-Detect", com.example.system.PrivilegeModePreference.AUTO.displayLabel)
     }
+
+    @Test
+    fun `version comparator and force update parser enforce minimum version and https download url`() {
+        // Integer versionCode always takes precedence
+        assertTrue(com.example.auth.AppVersionComparator.isVersionOutdated(1, "1.0", minCode = 3, minName = "1.2"))
+        assertFalse(com.example.auth.AppVersionComparator.isVersionOutdated(3, "1.2", minCode = 3, minName = "1.2"))
+        // Semantic fallback handles multi-digit minor versions properly (1.2 < 1.10)
+        assertTrue(com.example.auth.AppVersionComparator.isVersionOutdated(1, "1.1", minCode = null, minName = "1.2"))
+        assertFalse(com.example.auth.AppVersionComparator.isVersionOutdated(1, "1.10", minCode = null, minName = "1.2"))
+
+        // Explicit forceUpdate: true with valid https download URL
+        val explicit = com.example.auth.ForceUpdateParser.parseIfRequired(
+            httpCode = 200,
+            rawJson = """{"forceUpdate":true,"minVersion":"1.2","minVersionCode":3,"downloadUrl":"https://jrs-ff-voice-server.vercel.app/download/latest.apk","message":"Please update now"}""",
+            currentVersionCode = 1,
+            currentVersionName = "1.0"
+        )!!
+        assertTrue(explicit.required)
+        assertEquals(3, explicit.minVersionCode)
+        assertEquals("1.2", explicit.minVersionName)
+        assertEquals("https://jrs-ff-voice-server.vercel.app/download/latest.apk", explicit.downloadUrl)
+        assertEquals("Please update now", explicit.message)
+
+        // Unsafe http:// downloadUrl is stripped to null
+        val unsafeUrl = com.example.auth.ForceUpdateParser.parseIfRequired(
+            httpCode = 426,
+            rawJson = """{"downloadUrl":"http://insecure.example.com/app.apk"}""",
+            currentVersionCode = 1,
+            currentVersionName = "1.0"
+        )!!
+        assertTrue(unsafeUrl.required)
+        assertNull(unsafeUrl.downloadUrl)
+
+        // Server only sends minVersion = "1.2" -> app 1.1 still triggers force update
+        val byMinVersion = com.example.auth.ForceUpdateParser.parseIfRequired(
+            httpCode = 200,
+            rawJson = """{"ok":true,"minVersion":"1.2","download_url":"https://jrs-ff-voice-server.vercel.app/app.apk"}""",
+            currentVersionCode = 2,
+            currentVersionName = "1.1"
+        )!!
+        assertTrue(byMinVersion.required)
+
+        // Up-to-date version passes with null
+        assertNull(
+            com.example.auth.ForceUpdateParser.parseIfRequired(
+                httpCode = 200,
+                rawJson = """{"ok":true,"forceUpdate":false,"minVersionCode":2,"minVersion":"1.2"}""",
+                currentVersionCode = 3,
+                currentVersionName = "1.3"
+            )
+        )
+    }
+
+    @Test
+    fun `version interceptor sends version metadata and enforcement interceptor wipes session on force update`() {
+        val ops = TestSecurityCoreOps()
+        val sessionManager = com.example.auth.SessionManager(coreOps = ops)
+        val guard = com.example.auth.AuthGuard(sessionManager)
+
+        val activeSession = com.example.auth.AuthSession(
+            token = "tok_active",
+            credentialCode = "JRS-KEY",
+            deviceId = "dev_1",
+            issuedAtMillis = System.currentTimeMillis(),
+            expiresAtMillis = System.currentTimeMillis() + 60_000L,
+            durationHours = 24,
+            maxDevices = 1
+        )
+        sessionManager.startSession(
+            activeSession,
+            com.example.auth.RemoteRuntimeConfig(
+                validated = true, banned = false, durationHours = 24, maxDevices = 1, totalSteps = 1, keyPrefix = "JRS"
+            )
+        )
+        assertTrue(guard.hasValidAccess())
+
+        var capturedUrl = ""
+        var capturedCodeHeader: String? = null
+        var capturedNameHeader: String? = null
+        var capturedUpdate: com.example.auth.ForceUpdateInfo? = null
+
+        val req = com.example.network.ApiRequest(
+            url = "https://example.invalid/config",
+            method = "GET",
+            requiresAuthToken = false,
+            deviceId = "dev_1"
+        )
+        val chain = com.example.network.RealNetworkChain(
+            interceptors = listOf(
+                com.example.network.AppVersionInterceptor(versionCode = 1, versionName = "1.0"),
+                com.example.network.SessionEnforcementInterceptor(
+                    sessionManager = sessionManager,
+                    coreOps = ops,
+                    versionCode = 1,
+                    versionName = "1.0",
+                    onForceUpdateRequired = { capturedUpdate = it },
+                    onSessionInvalidated = {}
+                )
+            ),
+            index = 0,
+            request = req
+        ) { forwarded ->
+            capturedUrl = forwarded.url
+            capturedCodeHeader = forwarded.headers["X-App-Version-Code"]
+            capturedNameHeader = forwarded.headers["X-App-Version-Name"]
+            com.example.network.ApiResponse(
+                httpCode = 200,
+                body = """{"forceUpdate":true,"minVersionCode":3,"minVersion":"1.2","downloadUrl":"https://example.invalid/update.apk"}"""
+            )
+        }
+
+        chain.proceed(req)
+        assertEquals("1", capturedCodeHeader)
+        assertEquals("1.0", capturedNameHeader)
+        assertTrue(capturedUrl.contains("versionCode=1"))
+        assertTrue(capturedUrl.contains("versionName=1.0"))
+        assertFalse(guard.hasValidAccess())
+        assertNull(sessionManager.currentTokenOrNull())
+        assertEquals("1.2", capturedUpdate?.minVersionName)
+
+        val injected = com.example.auth.AppVersionPayloadHelper.injectVersionIntoJsonBody(
+            """{"action":"verifyKey"}""",
+            versionCode = 2,
+            versionName = "1.1"
+        )!!
+        assertTrue(injected.contains("\"versionCode\":2"))
+        assertTrue(injected.contains("\"versionName\":\"1.1\""))
+    }
 }

@@ -5,6 +5,7 @@ import com.example.audio.SoundEngine
 import com.example.auth.AuthApiClient
 import com.example.auth.AuthGuard
 import com.example.auth.DeviceFingerprint
+import com.example.auth.ForceUpdateController
 import com.example.auth.SessionManager
 import com.example.data.db.AppDatabase
 import com.example.data.prefs.AppPreferences
@@ -38,8 +39,13 @@ class AppContainer(app: Application) {
             }
         }
     )
+    val forceUpdateController = ForceUpdateController()
     val authApiClient = AuthApiClient(
         sessionManager = sessionManager,
+        onForceUpdateRequired = { info ->
+            soundEngine.shutdown()
+            forceUpdateController.triggerForceUpdate(info)
+        },
         onSessionInvalidated = { soundEngine.shutdown() }
     )
     val repository = SoundboardRepository(app, database, prefs, soundEngine)

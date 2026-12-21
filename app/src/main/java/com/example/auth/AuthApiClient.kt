@@ -1,6 +1,7 @@
 package com.example.auth
 
 import com.example.network.ApiRequest
+import com.example.network.AppVersionInterceptor
 import com.example.network.AuthTokenInterceptor
 import com.example.network.BackendConfig
 import com.example.network.HttpClientExecutor
@@ -107,12 +108,19 @@ object KeyVerifyMapper {
 class AuthApiClient(
     private val sessionManager: SessionManager,
     private val coreOps: SecurityCoreOps = sessionManager.coreOps,
+    private val onForceUpdateRequired: (ForceUpdateInfo) -> Unit = {},
     onSessionInvalidated: (String) -> Unit = {}
 ) {
     private val executor = HttpClientExecutor(
         interceptors = listOf(
+            AppVersionInterceptor(),
             AuthTokenInterceptor(sessionManager, coreOps),
-            SessionEnforcementInterceptor(sessionManager, coreOps, onSessionInvalidated)
+            SessionEnforcementInterceptor(
+                sessionManager = sessionManager,
+                coreOps = coreOps,
+                onForceUpdateRequired = onForceUpdateRequired,
+                onSessionInvalidated = onSessionInvalidated
+            )
         )
     )
 

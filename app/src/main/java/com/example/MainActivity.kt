@@ -47,6 +47,7 @@ import com.example.overlay.FloatingOverlayService
 import com.example.system.RootAccessState
 import com.example.ui.MainViewModel
 import com.example.ui.screens.DashboardScreen
+import com.example.ui.screens.ForceUpdateScreen
 import com.example.ui.screens.LoginScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.theme.JrsFfVoiceTheme
@@ -89,6 +90,7 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
     val authErrorMessage by viewModel.authErrorMessage.collectAsStateWithLifecycle()
     val savedAccessKey by viewModel.savedAccessKey.collectAsStateWithLifecycle()
     val dynamicLinks by viewModel.dynamicLinks.collectAsStateWithLifecycle()
+    val forceUpdateState by viewModel.forceUpdateState.collectAsStateWithLifecycle()
 
     val rootState by viewModel.rootState.collectAsStateWithLifecycle()
     val audioCapabilities by viewModel.audioCapabilities.collectAsStateWithLifecycle()
@@ -135,8 +137,10 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
                 hasOverlayPermission =
                     Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)
                 viewModel.refreshShizukuStatus()
-                if (hasAuthorizedSession) {
+                if (hasAuthorizedSession && forceUpdateState == null) {
                     viewModel.verifyActiveKeySession(silent = true)
+                } else if (forceUpdateState == null) {
+                    viewModel.syncDynamicLinks()
                 }
             }
         }
@@ -144,8 +148,8 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    LaunchedEffect(hasAuthorizedSession) {
-        if (!hasAuthorizedSession) {
+    LaunchedEffect(hasAuthorizedSession, forceUpdateState) {
+        if (!hasAuthorizedSession || forceUpdateState != null) {
             showSettings = false
             context.stopService(Intent(context, FloatingOverlayService::class.java))
         }
@@ -263,7 +267,12 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
             snackbarHost = { SnackbarHost(hostState = snackbarHostState) }
         ) { innerPadding ->
             AnimatedContent(
-                targetState = if (!hasAuthorizedSession) "login" else if (showSettings) "settings" else "dashboard",
+                targetState = when {
+                    forceUpdateState != null -> "force_update"
+                    !hasAuthorizedSession -> "login"
+                    showSettings -> "settings"
+                    else -> "dashboard"
+                },
                 transitionSpec = {
                     if (targetState == "settings") {
                         (slideInHorizontally(tween(220)) { it / 4 } + fadeIn(tween(200)))
@@ -278,7 +287,18 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
                 label = "screen_transition",
                 modifier = Modifier.padding(innerPadding)
             ) { routeKey ->
+                val requiredUpdate = forceUpdateState
                 when {
+                    requiredUpdate != null || routeKey == "force_update" -> {
+                        if (requiredUpdate != null) {
+                            ForceUpdateScreen(
+                                info = requiredUpdate,
+                                currentVersionName = BuildConfig.VERSION_NAME,
+                                currentVersionCode = BuildConfig.VERSION_CODE,
+                                onDownloadUpdate = ::openExternalHttpsUrl
+                            )
+                        }
+                    }
                     !hasAuthorizedSession || routeKey == "login" -> {
                         LoginScreen(
                             savedAccessKey = savedAccessKey,

@@ -1,5 +1,9 @@
 package com.example.network
 
+import com.example.BuildConfig
+import com.example.auth.AppVersionPayloadHelper
+import com.example.auth.ForceUpdateInfo
+import com.example.auth.ForceUpdateParser
 import com.example.auth.KeyVerifyMessages
 import com.example.auth.SessionManager
 import com.example.security.NativeEnforcementStatus
@@ -34,6 +38,44 @@ interface NetworkChain {
 }
 
 /**
+ * Attaches current BuildConfig versionCode and versionName to every outgoing request
+ * (headers + GET query params + JSON POST body) so the server can enforce Minimum Version.
+ */
+class AppVersionInterceptor(
+    private val versionCode: Int = BuildConfig.VERSION_CODE,
+    private val versionName: String = BuildConfig.VERSION_NAME
+) : NetworkInterceptor {
+    override fun intercept(chain: NetworkChain): ApiResponse {
+        val original = chain.request()
+        val updatedHeaders = LinkedHashMap<String, String>(original.headers.size + 3)
+        updatedHeaders.putAll(original.headers)
+        updatedHeaders["X-App-Version-Code"] = versionCode.toString()
+        updatedHeaders["X-App-Version-Name"] = versionName
+        updatedHeaders["X-App-Platform"] = "android"
+
+        val updatedUrl = if (original.method.equals("GET", ignoreCase = true)) {
+            AppVersionPayloadHelper.appendVersionQueryParams(original.url, versionCode, versionName)
+        } else {
+            original.url
+        }
+
+        val updatedBody = if (!original.method.equals("GET", ignoreCase = true)) {
+            AppVersionPayloadHelper.injectVersionIntoJsonBody(original.body, versionCode, versionName)
+        } else {
+            original.body
+        }
+
+        return chain.proceed(
+            original.copy(
+                url = updatedUrl,
+                headers = updatedHeaders,
+                body = updatedBody
+            )
+        )
+    }
+}
+
+/**
  * Delegates request header assembly and token attachment to the native C++ layer
  * so header keys and bearer token handling stay out of Kotlin/DEX.
  */
@@ -65,17 +107,47 @@ class AuthTokenInterceptor(
 }
 
 /**
- * Evaluates protected API responses via native C++ and clears the session immediately
- * if the backend reports an invalid, blocked, or expired token.
+ * Evaluates backend responses for mandatory Force Update directives (on every request)
+ * and protected API auth enforcement via native C++, clearing the session immediately
+ * if the backend reports an outdated app version or invalid/blocked/expired token.
  */
 class SessionEnforcementInterceptor(
     private val sessionManager: SessionManager,
     private val coreOps: SecurityCoreOps = sessionManager.coreOps,
+    private val versionCode: Int = BuildConfig.VERSION_CODE,
+    private val versionName: String = BuildConfig.VERSION_NAME,
+    private val onForceUpdateRequired: (ForceUpdateInfo) -> Unit = {},
     private val onSessionInvalidated: (String) -> Unit
 ) : NetworkInterceptor {
+    constructor(
+        sessionManager: SessionManager,
+        coreOps: SecurityCoreOps = sessionManager.coreOps,
+        onSessionInvalidated: (String) -> Unit
+    ) : this(
+        sessionManager = sessionManager,
+        coreOps = coreOps,
+        versionCode = BuildConfig.VERSION_CODE,
+        versionName = BuildConfig.VERSION_NAME,
+        onForceUpdateRequired = {},
+        onSessionInvalidated = onSessionInvalidated
+    )
+
     override fun intercept(chain: NetworkChain): ApiResponse {
         val request = chain.request()
         val response = chain.proceed(request)
+
+        val forceUpdate = ForceUpdateParser.parseIfRequired(
+            httpCode = response.httpCode,
+            rawJson = response.body,
+            currentVersionCode = versionCode,
+            currentVersionName = versionName
+        )
+        if (forceUpdate != null) {
+            sessionManager.clearSession(forceUpdate.message)
+            onSessionInvalidated(forceUpdate.message)
+            onForceUpdateRequired(forceUpdate)
+            return response
+        }
 
         if (!request.requiresAuthToken) {
             return response

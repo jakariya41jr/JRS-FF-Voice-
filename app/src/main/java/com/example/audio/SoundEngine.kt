@@ -231,8 +231,8 @@ class SoundEngine(
                     val reason: String
                     when {
                         shizuku.isRunning && shizuku.isPermissionGranted -> {
-                            label = "Shizuku Mode (Soundboard Fallback)"
-                            reason = "Shizuku connected (UID ${shizuku.shizukuUid ?: "shell"}). Deep VC injection unavailable without root; Soundboard & local controls ready."
+                            label = "Shizuku Active (Soundboard Fallback)"
+                            reason = "Shizuku connected (UID ${shizuku.shizukuUid ?: 2000}). Android OS blocks non-root Shizuku from direct Free Fire VC mic injection; Root (uid=0) is required for VC routing. Soundboard mode active."
                         }
                         shizuku.isRunning && shizuku.isPermissionExplicitlyDenied -> {
                             label = "Soundboard Fallback (Shizuku Denied)"
