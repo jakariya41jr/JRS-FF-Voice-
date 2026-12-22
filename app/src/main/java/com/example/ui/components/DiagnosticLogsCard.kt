@@ -69,7 +69,7 @@ fun DiagnosticLogsCard(
     shizukuRebindState: String,
     isKeepAliveRunning: Boolean,
     entries: List<DiagnosticLogEntry>,
-    expanded: Boolean,
+    expanded: Boolean = false,
     onToggleExpanded: () -> Unit,
     onCopyLogs: () -> Unit,
     onSaveLogsTxt: () -> Unit,

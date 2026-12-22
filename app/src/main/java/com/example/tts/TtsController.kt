@@ -3,6 +3,7 @@ package com.example.tts
 import android.content.Context
 import com.example.audio.SoundEngine
 import com.example.data.prefs.AppPreferences
+import com.example.system.DiagnosticLogger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -193,7 +194,7 @@ class TtsController(
                 boundVoiceName = lockedVoiceName
             )
 
-            val result = geminiClient.synthesizeVerbatim(
+            var result = geminiClient.synthesizeVerbatim(
                 apiKey = apiKey,
                 preferredModel = preferredModel,
                 fallbackModels = prefs.ttsFallbackModels.value,
@@ -203,20 +204,39 @@ class TtsController(
 
             if (requestId != activeRequestId) return@launch
 
-            when (result) {
+            // Reject mismatched voice metadata (never cache) and regenerate once with the locked voice.
+            if (result is GeminiSynthesisResult.AudioReady &&
+                !TtsVoiceProfile.isVoiceBindingValid(lockedProfile, result.boundVoiceName)
+            ) {
+                DiagnosticLogger.warn(
+                    "TTS",
+                    "Voice mismatch detected for profile=${lockedProfile.storageKey} expected=$lockedVoiceName got=${result.boundVoiceName} — regenerating once"
+                )
+                result = geminiClient.synthesizeVerbatim(
+                    apiKey = apiKey,
+                    preferredModel = preferredModel,
+                    fallbackModels = prefs.ttsFallbackModels.value,
+                    rawText = text,
+                    profile = lockedProfile
+                )
+                if (requestId != activeRequestId) return@launch
+            }
+
+            when (val finalResult = result) {
                 is GeminiSynthesisResult.AudioReady -> {
-                    // Fail closed if returned voice metadata does not match the strictly locked profile voice.
-                    if (!TtsVoiceProfile.isVoiceBindingValid(lockedProfile, result.boundVoiceName)) {
-                        val msg = "ভয়েস লক ভেরিফিকেশন ব্যর্থ হয়েছে (${result.boundVoiceName} != $lockedVoiceName)।"
+                    // Fail closed if returned voice metadata still does not match the strictly locked profile voice.
+                    if (!TtsVoiceProfile.isVoiceBindingValid(lockedProfile, finalResult.boundVoiceName)) {
+                        val msg = "ভয়েস লক ভেরিফিকেশন ব্যর্থ হয়েছে (${finalResult.boundVoiceName} != $lockedVoiceName)।"
+                        DiagnosticLogger.error("TTS", msg)
                         _speakState.value = TtsSpeakState.Error(msg, GeminiErrorKind.UNKNOWN)
                         onStatusMessage?.invoke(msg)
                         return@launch
                     }
 
-                    val engineLabel = GeminiTtsClient.formatEngineLabel(result.modelId)
-                    if (result.modelId != prefs.ttsDetectedModel.value) {
+                    val engineLabel = GeminiTtsClient.formatEngineLabel(finalResult.modelId)
+                    if (finalResult.modelId != prefs.ttsDetectedModel.value) {
                         prefs.saveTtsDetectedModelInfo(
-                            modelId = result.modelId,
+                            modelId = finalResult.modelId,
                             engineLabel = engineLabel,
                             fallbackModels = prefs.ttsFallbackModels.value,
                             verifiedAtMs = System.currentTimeMillis()
@@ -224,7 +244,12 @@ class TtsController(
                     }
                     _lastUsedEngineBadge.value = engineLabel
 
-                    val wavFile = cacheBridge.writeGeminiAudioToWavFile(result.audioBytes, result.mimeType)
+                    val wavFile = cacheBridge.writeGeminiAudioToWavFile(
+                        audioBytes = finalResult.audioBytes,
+                        mimeType = finalResult.mimeType,
+                        profile = lockedProfile,
+                        boundVoiceName = finalResult.boundVoiceName
+                    )
                     if (requestId != activeRequestId) return@launch
                     if (wavFile == null) {
                         handleGeminiFailure(
@@ -254,7 +279,7 @@ class TtsController(
                 is GeminiSynthesisResult.Failure -> {
                     handleGeminiFailure(
                         requestId = requestId,
-                        failure = result,
+                        failure = finalResult,
                         text = text,
                         profile = lockedProfile,
                         fallbackAllowed = fallbackAllowed,
@@ -313,7 +338,7 @@ class TtsController(
         val fallbackFile = cacheBridge.synthesizeWithAndroidFallback(text, profile)
         if (requestId != activeRequestId) return
         if (fallbackFile == null) {
-            val msg = "Android TTS Fallbackও ব্যর্থ হয়েছে।"
+            val msg = "Android TTS Fallback (${profile.displayName}) পাওয়া যায়নি বা বিপরীত জেন্ডার ভয়েস ব্লক করা হয়েছে।"
             _speakState.value = TtsSpeakState.Error(msg, GeminiErrorKind.UNKNOWN)
             onStatusMessage?.invoke(msg)
             return

@@ -189,7 +189,7 @@ fun SettingsScreen(
     var voicePackExpanded by rememberSaveable { mutableStateOf(false) }
     var volumeExpanded by rememberSaveable { mutableStateOf(false) }
     var sessionExpanded by rememberSaveable { mutableStateOf(false) }
-    var diagExpanded by rememberSaveable { mutableStateOf(true) }
+    var diagExpanded by rememberSaveable { mutableStateOf(false) }
 
     var showShizukuGuide by remember(focusShizukuSection, shizukuStatus.isRunning) {
         mutableStateOf(focusShizukuSection || !shizukuStatus.isRunning || !shizukuStatus.isPermissionGranted)
@@ -1050,12 +1050,12 @@ fun SettingsScreen(
                         modifier = Modifier.testTag("settings_app_version_text")
                     )
                     Text(
-                        text = "Developer: Md Jakariya Hasan (jakariya41jr)",
+                        text = "Main Developer: Md Jakariya Hasan (jakariya41jr)",
                         style = MaterialTheme.typography.bodySmall,
                         color = MutedText
                     )
                     Text(
-                        text = "Supported by: MOHAMMAD RISHAD",
+                        text = "Supported by: Mohammad Rishad",
                         style = MaterialTheme.typography.bodySmall,
                         color = MutedText
                     )

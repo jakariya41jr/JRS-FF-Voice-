@@ -40,10 +40,11 @@ data class RemoteRuntimeConfig(
 
 /**
  * Strictly in-memory session bridge backed by native C++ integrity state (`libjrs_core.so`).
- * Guarantees no auto-login or persistent auth token survives across app launches.
+ * Guarantees no auto-login or persistent auth token survives across app launches or Recents dismissal.
  */
 class SessionManager(
-    val coreOps: SecurityCoreOps = NativeSecurityBridge
+    val coreOps: SecurityCoreOps = NativeSecurityBridge,
+    private val onRequireReauthChanged: ((Boolean) -> Unit)? = null
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
@@ -56,8 +57,19 @@ class SessionManager(
     private val _sessionNotice = MutableStateFlow<String?>(null)
     val sessionNotice: StateFlow<String?> = _sessionNotice.asStateFlow()
 
-    val isAuthorizedFlow: StateFlow<Boolean> = combine(_session, _runtimeConfig) { active, cfg ->
-        isAuthorizedInternal(active, cfg, System.currentTimeMillis())
+    private val _activeSessionVerified = MutableStateFlow(false)
+    val activeSessionVerified: StateFlow<Boolean> = _activeSessionVerified.asStateFlow()
+
+    private val _requireReauthOnNextOpen = MutableStateFlow(true)
+    val requireReauthOnNextOpen: StateFlow<Boolean> = _requireReauthOnNextOpen.asStateFlow()
+
+    val isAuthorizedFlow: StateFlow<Boolean> = combine(
+        _session,
+        _runtimeConfig,
+        _activeSessionVerified,
+        _requireReauthOnNextOpen
+    ) { active, cfg, verified, requireReauth ->
+        !requireReauth && verified && isAuthorizedInternal(active, cfg, System.currentTimeMillis())
     }.stateIn(
         scope = scope,
         started = SharingStarted.Eagerly,
@@ -79,6 +91,9 @@ class SessionManager(
         _sessionNotice.value = null
         _runtimeConfig.value = config
         _session.value = session
+        _activeSessionVerified.value = true
+        _requireReauthOnNextOpen.value = false
+        onRequireReauthChanged?.invoke(false)
     }
 
     fun updateRuntimeConfig(config: RemoteRuntimeConfig) {
@@ -90,7 +105,27 @@ class SessionManager(
         coreOps.clearSession()
         _session.value = null
         _runtimeConfig.value = null
+        _activeSessionVerified.value = false
+        _requireReauthOnNextOpen.value = true
+        onRequireReauthChanged?.invoke(true)
         _sessionNotice.value = noticeMessage
+    }
+
+    /**
+     * Immediately invalidates active auth state when the app is swiped/removed from Recents
+     * (even if Background Keep-Alive is enabled), forcing Login on next open without wiping
+     * device permissions, saved preferences, or .jrsff voice packs.
+     */
+    fun invalidateForTaskRemoved(noticeMessage: String? = null) {
+        _requireReauthOnNextOpen.value = true
+        _activeSessionVerified.value = false
+        coreOps.clearSession()
+        _session.value = null
+        _runtimeConfig.value = null
+        onRequireReauthChanged?.invoke(true)
+        if (noticeMessage != null) {
+            _sessionNotice.value = noticeMessage
+        }
     }
 
     fun clearNotice() {
@@ -98,14 +133,19 @@ class SessionManager(
     }
 
     fun currentTokenOrNull(nowMillis: Long = System.currentTimeMillis()): String? {
+        if (_requireReauthOnNextOpen.value || !_activeSessionVerified.value) return null
         return coreOps.getActiveToken(nowMillis)
     }
 
     fun checkAccessGate(nowMillis: Long = System.currentTimeMillis()): NativeGateStatus {
+        if (_requireReauthOnNextOpen.value || !_activeSessionVerified.value) {
+            return NativeGateStatus.UNAUTHENTICATED
+        }
         return coreOps.checkAccessGate(nowMillis)
     }
 
     fun isCurrentlyAuthorized(nowMillis: Long = System.currentTimeMillis()): Boolean {
+        if (_requireReauthOnNextOpen.value || !_activeSessionVerified.value) return false
         return isAuthorizedInternal(_session.value, _runtimeConfig.value, nowMillis)
     }
 

@@ -68,6 +68,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     // Auth / License / Force Update state
     val isAuthenticated: StateFlow<Boolean> = sessionManager.isAuthorizedFlow
+    val activeSessionVerified: StateFlow<Boolean> = sessionManager.activeSessionVerified
+    val requireReauthOnNextOpen: StateFlow<Boolean> = sessionManager.requireReauthOnNextOpen
     val activeSession: StateFlow<AuthSession?> = sessionManager.session
     val forceUpdateInfo: StateFlow<ForceUpdateInfo?> = forceUpdateController.forceUpdateState
 
@@ -332,6 +334,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 else -> Unit
             }
+        }
+    }
+
+    fun invalidateSessionForRecentsDismissal(source: String = "MainActivity") {
+        KeepAliveService.stop(getApplication())
+        container.invalidateSessionForRecentsDismissal(source)
+    }
+
+    fun enforceLoginGateOnFreshLaunch() {
+        if (prefs.requireReauthOnNextOpen || !sessionManager.activeSessionVerified.value) {
+            KeepAliveService.stop(getApplication())
+            sessionManager.invalidateForTaskRemoved()
         }
     }
 

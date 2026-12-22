@@ -63,6 +63,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (savedInstanceState == null) {
+            viewModel.enforceLoginGateOnFreshLaunch()
             viewModel.checkVersionPolicyOnLaunch()
         }
         enableEdgeToEdge()
@@ -72,8 +73,9 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        if (isFinishing) {
+        if (isFinishing && !isChangingConfigurations) {
             viewModel.shutdownIfOverlayClosed()
+            viewModel.invalidateSessionForRecentsDismissal("MainActivity.onDestroy(isFinishing)")
         }
         super.onDestroy()
     }
@@ -86,6 +88,8 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
     val snackbarHostState = remember { SnackbarHostState() }
 
     val isAuthenticated by viewModel.isAuthenticated.collectAsStateWithLifecycle()
+    val activeSessionVerified by viewModel.activeSessionVerified.collectAsStateWithLifecycle()
+    val requireReauthOnNextOpen by viewModel.requireReauthOnNextOpen.collectAsStateWithLifecycle()
     val activeSession by viewModel.activeSession.collectAsStateWithLifecycle()
     val forceUpdateInfo by viewModel.forceUpdateInfo.collectAsStateWithLifecycle()
     val savedAccessKey by viewModel.savedAccessKey.collectAsStateWithLifecycle()
@@ -169,8 +173,8 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    LaunchedEffect(isAuthenticated, forceUpdateInfo) {
-        if (!isAuthenticated || forceUpdateInfo != null) {
+    LaunchedEffect(isAuthenticated, activeSessionVerified, requireReauthOnNextOpen, forceUpdateInfo) {
+        if (!isAuthenticated || !activeSessionVerified || requireReauthOnNextOpen || forceUpdateInfo != null) {
             showSettings = false
             context.stopService(Intent(context, FloatingOverlayService::class.java))
             KeepAliveService.stop(context)
@@ -379,7 +383,7 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
             val currentForceUpdate = forceUpdateInfo
             val targetRoute = when {
                 currentForceUpdate != null -> "force_update"
-                !isAuthenticated -> "login"
+                !isAuthenticated || !activeSessionVerified || requireReauthOnNextOpen -> "login"
                 showSettings -> "settings"
                 else -> "dashboard"
             }

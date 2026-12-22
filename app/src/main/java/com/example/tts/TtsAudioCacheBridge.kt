@@ -7,6 +7,7 @@ import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
+import com.example.system.DiagnosticLogger
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.io.File
 import java.io.FileOutputStream
@@ -38,8 +39,20 @@ class TtsAudioCacheBridge(context: Context) {
     // Deterministic per-profile + locale voice lock cache so offline fallback never drifts
     private val lockedOfflineVoiceCache = ConcurrentHashMap<String, String>()
 
-    fun writeGeminiAudioToWavFile(audioBytes: ByteArray, mimeType: String): File? {
+    fun writeGeminiAudioToWavFile(
+        audioBytes: ByteArray,
+        mimeType: String,
+        profile: TtsVoiceProfile? = null,
+        boundVoiceName: String? = null
+    ): File? {
         if (audioBytes.isEmpty()) return null
+        if (profile != null && boundVoiceName != null && !TtsVoiceProfile.isVoiceBindingValid(profile, boundVoiceName)) {
+            DiagnosticLogger.warn(
+                "TTS",
+                "Rejected cache write: voice mismatch for profile=${profile.storageKey} expected=${TtsVoiceProfile.boundVoiceNameFor(profile)} got=$boundVoiceName"
+            )
+            return null
+        }
         pruneOldCacheFiles()
         val wavBytes = if (isAlreadyWavContainer(audioBytes) || isCompressedAudioContainer(audioBytes, mimeType)) {
             audioBytes
@@ -53,7 +66,12 @@ class TtsAudioCacheBridge(context: Context) {
             mimeType.contains("ogg", ignoreCase = true) -> "ogg"
             else -> "wav"
         }
-        val outFile = File(cacheFolder, "tts_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}.$ext")
+        val profileTag = if (profile != null && boundVoiceName != null) {
+            "${profile.storageKey}_${boundVoiceName}_"
+        } else {
+            ""
+        }
+        val outFile = File(cacheFolder, "tts_${profileTag}${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}.$ext")
         return runCatching {
             FileOutputStream(outFile).use { fos ->
                 fos.write(wavBytes)
@@ -113,11 +131,30 @@ class TtsAudioCacheBridge(context: Context) {
                     val preferredLocale = selectBestLocale(tts, clean)
                     tts.language = preferredLocale
                     val lockedVoice = selectLockedOfflineVoice(tts, preferredLocale, profile)
+                    val localeVoicesExist = runCatching {
+                        val langLower = preferredLocale.language.lowercase(Locale.ROOT)
+                        tts.voices?.any { it.locale?.language.orEmpty().lowercase(Locale.ROOT) == langLower } == true
+                    }.getOrDefault(false)
+                    if (lockedVoice == null && localeVoicesExist) {
+                        DiagnosticLogger.warn(
+                            "TTS",
+                            "Offline TTS fallback blocked: no non-opposite-gender voice found for profile=${profile.storageKey} (${profile.expectedGender}) in locale=${preferredLocale.toLanguageTag()}"
+                        )
+                        if (cont.isActive) {
+                            runCatching { targetFile.delete() }
+                            cont.resume(null)
+                        }
+                        return@runCatching
+                    }
                     if (lockedVoice != null) {
                         runCatching { tts.voice = lockedVoice }
                     }
                     tts.setPitch(profile.androidFallbackPitch)
                     tts.setSpeechRate(profile.androidFallbackRate)
+                    DiagnosticLogger.info(
+                        "TTS",
+                        "Offline TTS fallback profile=${profile.storageKey} gender=${profile.expectedGender} boundVoice=${TtsVoiceProfile.boundVoiceNameFor(profile)} offlineVoice=${lockedVoice?.name ?: "engine_default"} pitch=${profile.androidFallbackPitch} rate=${profile.androidFallbackRate}"
+                    )
                     runCatching {
                         android.util.Log.d(
                             "JrsGeminiTts",
@@ -213,7 +250,8 @@ class TtsAudioCacheBridge(context: Context) {
             candidates = descriptors,
             targetLang = locale.language.lowercase(Locale.ROOT),
             targetCountry = locale.country.uppercase(Locale.ROOT),
-            expectedGender = profile.expectedGender
+            expectedGender = profile.expectedGender,
+            variantIndex = profile.offlineMaleVariantIndex
         ) ?: return null
 
         lockedOfflineVoiceCache[cacheKey] = chosen.name
@@ -273,14 +311,16 @@ class TtsAudioCacheBridge(context: Context) {
 
         /**
          * Deterministically picks a single offline Android TTS voice matching [expectedGender]
-         * and [targetLang]. Zero randomness, zero rotation; prefers exact gender match and
-         * local (offline) voices, breaking ties deterministically by voice name.
+         * and [targetLang]. Strictly rejects opposite-gender voices (returns null if only
+         * opposite-gender voices exist). For male profiles, [variantIndex] picks distinct
+         * sorted male voices (0 -> Male A, 1 -> Male B when >= 2 male voices are available).
          */
         fun pickLockedOfflineVoiceCandidate(
             candidates: List<OfflineVoiceDescriptor>,
             targetLang: String,
             targetCountry: String,
-            expectedGender: VoiceGender
+            expectedGender: VoiceGender,
+            variantIndex: Int = 0
         ): OfflineVoiceDescriptor? {
             if (candidates.isEmpty()) return null
             val langLower = targetLang.lowercase(Locale.ROOT)
@@ -307,12 +347,16 @@ class TtsAudioCacheBridge(context: Context) {
                 }
             }
 
+            // Strictly filter OUT opposite-gender voices so a female voice can NEVER play on a male profile or vice versa.
+            val oppositeGender = if (expectedGender == VoiceGender.FEMALE) VoiceGender.MALE else VoiceGender.FEMALE
+            val safeMatches = langMatches.filter { detectGender(it) != oppositeGender }
+            if (safeMatches.isEmpty()) return null
+
             fun score(v: OfflineVoiceDescriptor): Int {
                 val detected = detectGender(v)
                 var s = when (detected) {
                     expectedGender -> 100
-                    null -> 10
-                    else -> -100 // Strictly penalize opposite-gender voice so it's never chosen if any alternative exists
+                    else -> 10
                 }
                 if (!v.isNetworkRequired) s += 30
                 if (v.country == countryUpper) s += 15
@@ -320,10 +364,32 @@ class TtsAudioCacheBridge(context: Context) {
                 return s
             }
 
-            return langMatches.sortedWith(
+            val exactGenderMatches = safeMatches
+                .filter { detectGender(it) == expectedGender }
+                .sortedWith(
+                    compareByDescending<OfflineVoiceDescriptor> { score(it) }
+                        .thenBy { it.name }
+                )
+
+            if (exactGenderMatches.isNotEmpty()) {
+                val idx = if (expectedGender == VoiceGender.MALE) {
+                    variantIndex.coerceIn(0, exactGenderMatches.lastIndex)
+                } else {
+                    0
+                }
+                return exactGenderMatches[idx]
+            }
+
+            val neutralSorted = safeMatches.sortedWith(
                 compareByDescending<OfflineVoiceDescriptor> { score(it) }
                     .thenBy { it.name }
-            ).firstOrNull()
+            )
+            val neutralIdx = if (expectedGender == VoiceGender.MALE) {
+                variantIndex.coerceIn(0, neutralSorted.lastIndex)
+            } else {
+                0
+            }
+            return neutralSorted[neutralIdx]
         }
 
         fun parseSampleRateFromMime(mimeType: String?): Int {

@@ -1155,25 +1155,33 @@ class ExampleUnitTest {
 
         assertEquals("Gemini TTS (gemini-3.8-flash-tts)", com.example.tts.GeminiTtsClient.formatEngineLabel("models/gemini-3.8-flash-tts"))
 
-        // Deterministic voice bindings for both profiles (zero drift/rotation)
+        // Deterministic voice bindings for all 3 profiles (zero drift/rotation)
         val girl = com.example.tts.TtsVoiceProfile.GIRL_PORI_MONI
-        val boy = com.example.tts.TtsVoiceProfile.BOY_HERO_ALOM
+        val boyA = com.example.tts.TtsVoiceProfile.BOY_HERO_ALOM
+        val boyB = com.example.tts.TtsVoiceProfile.BOY_RAFI_DEEP
         assertEquals("পরি মনি (Girl)", girl.displayName)
-        assertEquals("হিরো আলম (Boy)", boy.displayName)
+        assertEquals("হিরো আলম (Boy 1)", boyA.displayName)
+        assertEquals("রাফি (Boy 2)", boyB.displayName)
         assertEquals("Kore", girl.geminiVoiceName)
-        assertEquals("Charon", boy.geminiVoiceName)
+        assertEquals("Charon", boyA.geminiVoiceName)
+        assertEquals("Fenrir", boyB.geminiVoiceName)
+        assertEquals(3, setOf(girl.geminiVoiceName, boyA.geminiVoiceName, boyB.geminiVoiceName).size)
         repeat(5) {
             assertEquals("Kore", com.example.tts.TtsVoiceProfile.boundVoiceNameFor(girl))
-            assertEquals("Charon", com.example.tts.TtsVoiceProfile.boundVoiceNameFor(boy))
+            assertEquals("Charon", com.example.tts.TtsVoiceProfile.boundVoiceNameFor(boyA))
+            assertEquals("Fenrir", com.example.tts.TtsVoiceProfile.boundVoiceNameFor(boyB))
         }
         // Legacy key migration remains deterministic
         assertEquals(girl, com.example.tts.TtsVoiceProfile.fromKey("girl_jannat"))
-        assertEquals(boy, com.example.tts.TtsVoiceProfile.fromKey("boy_jakariya"))
+        assertEquals(boyA, com.example.tts.TtsVoiceProfile.fromKey("boy_jakariya"))
+        assertEquals(boyB, com.example.tts.TtsVoiceProfile.fromKey("boy_male_b"))
         // Offline TTS fallback pitch & rate remain fixed per profile
         assertEquals(1.22f, girl.androidFallbackPitch, 0.0001f)
         assertEquals(1.00f, girl.androidFallbackRate, 0.0001f)
-        assertEquals(0.86f, boy.androidFallbackPitch, 0.0001f)
-        assertEquals(0.98f, boy.androidFallbackRate, 0.0001f)
+        assertEquals(0.88f, boyA.androidFallbackPitch, 0.0001f)
+        assertEquals(0.99f, boyA.androidFallbackRate, 0.0001f)
+        assertEquals(0.74f, boyB.androidFallbackPitch, 0.0001f)
+        assertEquals(0.95f, boyB.androidFallbackRate, 0.0001f)
     }
 
     @Test
@@ -1198,19 +1206,27 @@ class ExampleUnitTest {
     @Test
     fun `strict single voice locking enforces gender canonical ids and binding validation`() {
         val girl = com.example.tts.TtsVoiceProfile.GIRL_PORI_MONI
-        val boy = com.example.tts.TtsVoiceProfile.BOY_HERO_ALOM
+        val boyA = com.example.tts.TtsVoiceProfile.BOY_HERO_ALOM
+        val boyB = com.example.tts.TtsVoiceProfile.BOY_RAFI_DEEP
 
         assertEquals(com.example.tts.VoiceGender.FEMALE, girl.expectedGender)
-        assertEquals(com.example.tts.VoiceGender.MALE, boy.expectedGender)
+        assertEquals(com.example.tts.VoiceGender.MALE, boyA.expectedGender)
+        assertEquals(com.example.tts.VoiceGender.MALE, boyB.expectedGender)
 
         assertEquals(girl, com.example.tts.TtsVoiceProfile.canonicalProfileForId("girl_pori_moni"))
-        assertEquals(boy, com.example.tts.TtsVoiceProfile.canonicalProfileForId("boy_hero_alom"))
+        assertEquals(boyA, com.example.tts.TtsVoiceProfile.canonicalProfileForId("boy_hero_alom"))
+        assertEquals(boyB, com.example.tts.TtsVoiceProfile.canonicalProfileForId("boy_male_b"))
         assertEquals(girl, com.example.tts.TtsVoiceProfile.canonicalProfileForId("পরি মনি (Girl)"))
 
         assertTrue(com.example.tts.TtsVoiceProfile.isVoiceBindingValid(girl, "Kore"))
         assertFalse(com.example.tts.TtsVoiceProfile.isVoiceBindingValid(girl, "Charon"))
-        assertTrue(com.example.tts.TtsVoiceProfile.isVoiceBindingValid(boy, "Charon"))
-        assertFalse(com.example.tts.TtsVoiceProfile.isVoiceBindingValid(boy, "Kore"))
+        assertFalse(com.example.tts.TtsVoiceProfile.isVoiceBindingValid(girl, "Fenrir"))
+        assertTrue(com.example.tts.TtsVoiceProfile.isVoiceBindingValid(boyA, "Charon"))
+        assertFalse(com.example.tts.TtsVoiceProfile.isVoiceBindingValid(boyA, "Kore"))
+        assertFalse(com.example.tts.TtsVoiceProfile.isVoiceBindingValid(boyA, "Fenrir"))
+        assertTrue(com.example.tts.TtsVoiceProfile.isVoiceBindingValid(boyB, "Fenrir"))
+        assertFalse(com.example.tts.TtsVoiceProfile.isVoiceBindingValid(boyB, "Kore"))
+        assertFalse(com.example.tts.TtsVoiceProfile.isVoiceBindingValid(boyB, "Charon"))
 
         val voices = listOf(
             com.example.tts.TtsAudioCacheBridge.OfflineVoiceDescriptor(
@@ -1219,6 +1235,14 @@ class ExampleUnitTest {
                 country = "BD",
                 isNetworkRequired = false,
                 quality = 500,
+                features = setOf("gender=male")
+            ),
+            com.example.tts.TtsAudioCacheBridge.OfflineVoiceDescriptor(
+                name = "bn-bd-x-iom-local",
+                language = "bn",
+                country = "BD",
+                isNetworkRequired = false,
+                quality = 450,
                 features = setOf("gender=male")
             ),
             com.example.tts.TtsAudioCacheBridge.OfflineVoiceDescriptor(
@@ -1240,14 +1264,133 @@ class ExampleUnitTest {
             )
             assertEquals("bn-bd-x-bnc-local", pickedGirl?.name)
 
-            val pickedBoy = com.example.tts.TtsAudioCacheBridge.pickLockedOfflineVoiceCandidate(
+            val pickedBoyA = com.example.tts.TtsAudioCacheBridge.pickLockedOfflineVoiceCandidate(
                 candidates = voices,
                 targetLang = "bn",
                 targetCountry = "BD",
-                expectedGender = com.example.tts.VoiceGender.MALE
+                expectedGender = com.example.tts.VoiceGender.MALE,
+                variantIndex = boyA.offlineMaleVariantIndex
             )
-            assertEquals("bn-bd-x-bnm-local", pickedBoy?.name)
+            val pickedBoyB = com.example.tts.TtsAudioCacheBridge.pickLockedOfflineVoiceCandidate(
+                candidates = voices,
+                targetLang = "bn",
+                targetCountry = "BD",
+                expectedGender = com.example.tts.VoiceGender.MALE,
+                variantIndex = boyB.offlineMaleVariantIndex
+            )
+            assertEquals("bn-bd-x-bnm-local", pickedBoyA?.name)
+            assertEquals("bn-bd-x-iom-local", pickedBoyB?.name)
         }
+
+        // Strict opposite-gender rejection: return null if only opposite-gender voices exist
+        val femaleOnly = voices.filter { it.features.contains("gender=female") }
+        val maleOnly = voices.filter { it.features.contains("gender=male") }
+        assertNull(
+            com.example.tts.TtsAudioCacheBridge.pickLockedOfflineVoiceCandidate(
+                candidates = femaleOnly,
+                targetLang = "bn",
+                targetCountry = "BD",
+                expectedGender = com.example.tts.VoiceGender.MALE,
+                variantIndex = 0
+            )
+        )
+        assertNull(
+            com.example.tts.TtsAudioCacheBridge.pickLockedOfflineVoiceCandidate(
+                candidates = maleOnly,
+                targetLang = "bn",
+                targetCountry = "BD",
+                expectedGender = com.example.tts.VoiceGender.FEMALE
+            )
+        )
+    }
+
+    @Test
+    fun `persistent fallback hmac device id is deterministic across clear data and recents invalidates session`() {
+        val id1 = com.example.auth.DeviceFingerprint.computeFallbackHmacDeviceId(
+            board = "taro",
+            brand = "vivo",
+            device = "PD2324",
+            hardware = "qcom",
+            model = "I2223",
+            manufacturer = "vivo",
+            androidId = "a1b2c3d4e5f60708"
+        )
+        val id2 = com.example.auth.DeviceFingerprint.computeFallbackHmacDeviceId(
+            board = " TARO ",
+            brand = "VIVO",
+            device = "pd2324",
+            hardware = "QCOM",
+            model = "i2223",
+            manufacturer = "Vivo",
+            androidId = "A1B2C3D4E5F60708"
+        )
+        assertEquals(64, id1.length)
+        assertEquals(id1, id2)
+
+        val emptyHashOps = object : com.example.security.SecurityCoreOps by TestSecurityCoreOps() {
+            override fun computeDeviceHash(
+                board: String?,
+                brand: String?,
+                device: String?,
+                hardware: String?,
+                model: String?,
+                manufacturer: String?,
+                androidId: String?
+            ): String = ""
+        }
+        val fallbackWhenNativeEmpty = com.example.auth.DeviceFingerprint.computeHardwareHash(
+            board = "taro",
+            brand = "vivo",
+            device = "PD2324",
+            hardware = "qcom",
+            model = "I2223",
+            manufacturer = "vivo",
+            androidId = "a1b2c3d4e5f60708",
+            ops = emptyHashOps
+        )
+        assertEquals(id1, fallbackWhenNativeEmpty)
+
+        var persistedFlag: Boolean? = null
+        val ops = TestSecurityCoreOps()
+        val sessionManager = com.example.auth.SessionManager(
+            coreOps = ops,
+            onRequireReauthChanged = { required -> persistedFlag = required }
+        )
+        assertTrue(sessionManager.requireReauthOnNextOpen.value)
+        assertFalse(sessionManager.activeSessionVerified.value)
+
+        val now = 1_700_000_000_000L
+        sessionManager.startSession(
+            session = com.example.auth.AuthSession(
+                token = "tok_test_valid",
+                credentialCode = "JRS-TEST-1234",
+                deviceId = id1,
+                issuedAtMillis = now,
+                expiresAtMillis = now + 3_600_000L,
+                durationHours = 1,
+                maxDevices = 1
+            ),
+            config = com.example.auth.RemoteRuntimeConfig(
+                validated = true,
+                banned = false,
+                durationHours = 1,
+                maxDevices = 1,
+                totalSteps = 1,
+                keyPrefix = "JRS-"
+            )
+        )
+        assertTrue(sessionManager.activeSessionVerified.value)
+        assertFalse(sessionManager.requireReauthOnNextOpen.value)
+        assertEquals(false, persistedFlag)
+        assertTrue(sessionManager.isCurrentlyAuthorized(now))
+
+        sessionManager.invalidateForTaskRemoved()
+        assertFalse(sessionManager.activeSessionVerified.value)
+        assertTrue(sessionManager.requireReauthOnNextOpen.value)
+        assertEquals(true, persistedFlag)
+        assertFalse(sessionManager.isCurrentlyAuthorized(now))
+        assertEquals(com.example.security.NativeGateStatus.UNAUTHENTICATED, sessionManager.checkAccessGate(now))
+        assertNull(sessionManager.currentTokenOrNull(now))
     }
 
     @Test

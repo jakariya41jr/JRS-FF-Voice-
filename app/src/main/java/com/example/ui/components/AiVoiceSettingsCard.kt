@@ -506,15 +506,15 @@ fun AiVoiceSettingsCard(
             }
         }
 
-        // Voice Profile Selector (পরি মনি / Kore vs হিরো আলম / Charon)
+        // Voice Profile Selector (1 Female: Kore | 2 Distinct Male: Charon, Fenrir)
         Text(
             text = "Voice Profile (Locked Binding)",
             style = MaterialTheme.typography.labelLarge,
             color = MaterialTheme.colorScheme.onSurface
         )
-        Row(
+        Column(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             VoiceProfileSelectorCard(
                 profile = TtsVoiceProfile.GIRL_PORI_MONI,
@@ -522,16 +522,29 @@ fun AiVoiceSettingsCard(
                 accent = NeonRoseJannat,
                 onClick = { onSelectProfile(TtsVoiceProfile.GIRL_PORI_MONI) },
                 testTag = "settings_voice_profile_pori_moni",
-                modifier = Modifier.weight(1f)
+                modifier = Modifier.fillMaxWidth()
             )
-            VoiceProfileSelectorCard(
-                profile = TtsVoiceProfile.BOY_HERO_ALOM,
-                selected = selectedProfile == TtsVoiceProfile.BOY_HERO_ALOM,
-                accent = CyanVoice,
-                onClick = { onSelectProfile(TtsVoiceProfile.BOY_HERO_ALOM) },
-                testTag = "settings_voice_profile_hero_alom",
-                modifier = Modifier.weight(1f)
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                VoiceProfileSelectorCard(
+                    profile = TtsVoiceProfile.BOY_HERO_ALOM,
+                    selected = selectedProfile == TtsVoiceProfile.BOY_HERO_ALOM,
+                    accent = CyanVoice,
+                    onClick = { onSelectProfile(TtsVoiceProfile.BOY_HERO_ALOM) },
+                    testTag = "settings_voice_profile_hero_alom",
+                    modifier = Modifier.weight(1f)
+                )
+                VoiceProfileSelectorCard(
+                    profile = TtsVoiceProfile.BOY_RAFI_DEEP,
+                    selected = selectedProfile == TtsVoiceProfile.BOY_RAFI_DEEP,
+                    accent = VioletPlaying,
+                    onClick = { onSelectProfile(TtsVoiceProfile.BOY_RAFI_DEEP) },
+                    testTag = "settings_voice_profile_rafi_deep",
+                    modifier = Modifier.weight(1f)
+                )
+            }
         }
 
         // Optional Android TTS Fallback Toggle
@@ -689,10 +702,11 @@ private fun VoiceProfileSelectorCard(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = if (profile == TtsVoiceProfile.GIRL_PORI_MONI) "Girl Mode • Kore" else "Boy Mode • Charon",
+                    text = profile.subtitle,
                     style = MaterialTheme.typography.labelSmall,
                     color = MutedText,
-                    maxLines = 1
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         }

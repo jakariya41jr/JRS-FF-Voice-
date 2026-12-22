@@ -226,6 +226,17 @@ class KeepAliveService : Service() {
             .build()
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        val container = (application as? JrsVoiceApp)?.container
+        if (container != null) {
+            container.invalidateSessionForRecentsDismissal("KeepAliveService.onTaskRemoved")
+        } else {
+            DiagnosticLogger.info("AUTH", "Task removed in KeepAliveService — stopping service")
+        }
+        stopSelf()
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
         _isRunning.value = false
         heartbeatJob?.cancel()

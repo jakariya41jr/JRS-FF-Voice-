@@ -93,7 +93,11 @@ fun InstantVoiceCard(
     val playInteraction = remember { MutableInteractionSource() }
 
     val profileAccent by animateColorAsState(
-        targetValue = if (selectedProfile == TtsVoiceProfile.GIRL_PORI_MONI) NeonRoseJannat else CyanVoice,
+        targetValue = when (selectedProfile) {
+            TtsVoiceProfile.GIRL_PORI_MONI -> NeonRoseJannat
+            TtsVoiceProfile.BOY_HERO_ALOM -> CyanVoice
+            TtsVoiceProfile.BOY_RAFI_DEEP -> VioletPlaying
+        },
         animationSpec = tween(180),
         label = "instant_voice_accent"
     )
@@ -260,7 +264,11 @@ fun InstantVoiceCard(
                             isPlaying || isBusy -> SoftRedStop
                             else -> profileAccent
                         },
-                        contentColor = if (isPlaying || isBusy) Color.White else Color(0xFF0A1014)
+                        contentColor = if (isPlaying || isBusy || selectedProfile == TtsVoiceProfile.BOY_RAFI_DEEP) {
+                            Color.White
+                        } else {
+                            Color(0xFF0A1014)
+                        }
                     ),
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                     shape = RoundedCornerShape(12.dp),
@@ -295,13 +303,13 @@ fun InstantVoiceCard(
                 }
             }
 
-            // Quick Girl Mode (পরি মনি / Kore) vs Boy Mode (হিরো আলম / Charon) switcher
+            // Quick 3-profile locked switcher: Girl (Kore) | Boy 1 (Charon) | Boy 2 (Fenrir)
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 QuickVoiceProfileChip(
-                    label = TtsVoiceProfile.GIRL_PORI_MONI.displayName,
+                    label = TtsVoiceProfile.GIRL_PORI_MONI.shortLabel,
                     selected = selectedProfile == TtsVoiceProfile.GIRL_PORI_MONI,
                     accent = NeonRoseJannat,
                     onClick = { onSelectProfile(TtsVoiceProfile.GIRL_PORI_MONI) },
@@ -309,11 +317,19 @@ fun InstantVoiceCard(
                     modifier = Modifier.weight(1f)
                 )
                 QuickVoiceProfileChip(
-                    label = TtsVoiceProfile.BOY_HERO_ALOM.displayName,
+                    label = TtsVoiceProfile.BOY_HERO_ALOM.shortLabel,
                     selected = selectedProfile == TtsVoiceProfile.BOY_HERO_ALOM,
                     accent = CyanVoice,
                     onClick = { onSelectProfile(TtsVoiceProfile.BOY_HERO_ALOM) },
                     testTag = "instant_voice_mode_hero_alom",
+                    modifier = Modifier.weight(1f)
+                )
+                QuickVoiceProfileChip(
+                    label = TtsVoiceProfile.BOY_RAFI_DEEP.shortLabel,
+                    selected = selectedProfile == TtsVoiceProfile.BOY_RAFI_DEEP,
+                    accent = VioletPlaying,
+                    onClick = { onSelectProfile(TtsVoiceProfile.BOY_RAFI_DEEP) },
+                    testTag = "instant_voice_mode_rafi_deep",
                     modifier = Modifier.weight(1f)
                 )
             }

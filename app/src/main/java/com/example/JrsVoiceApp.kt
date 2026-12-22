@@ -1,6 +1,7 @@
 package com.example
 
 import android.app.Application
+import android.content.Intent
 import com.example.audio.SoundEngine
 import com.example.auth.AuthApiClient
 import com.example.auth.AuthGuard
@@ -11,17 +12,22 @@ import com.example.data.db.AppDatabase
 import com.example.data.prefs.AppPreferences
 import com.example.data.prefs.SecureKeyStore
 import com.example.data.repository.SoundboardRepository
+import com.example.overlay.FloatingOverlayService
 import com.example.system.ActivePrivilegeBackend
 import com.example.system.DiagnosticLogger
 import com.example.system.PrivilegeManager
 import com.example.system.RootChecker
 import com.example.tts.TtsController
 
-class AppContainer(app: Application) {
+class AppContainer(private val app: Application) {
     val prefs = AppPreferences(app)
     val secureKeyStore = SecureKeyStore(app)
     val deviceHash: String = DeviceFingerprint.getPersistentDeviceHash(app)
-    val sessionManager = SessionManager()
+    val sessionManager = SessionManager(
+        onRequireReauthChanged = { required ->
+            prefs.requireReauthOnNextOpen = required
+        }
+    )
     val authGuard = AuthGuard(sessionManager)
     val rootChecker = RootChecker(prefs, app)
     val database = AppDatabase.getInstance(app)
@@ -64,10 +70,30 @@ class AppContainer(app: Application) {
     val repository = SoundboardRepository(app, database, prefs, soundEngine)
 
     init {
+        // Cold process start must always require fresh Login verification.
+        prefs.requireReauthOnNextOpen = true
+        sessionManager.invalidateForTaskRemoved()
         soundEngine.attachPrivilegeProvider(
             activeBackendProvider = { privilegeManager.activeBackend.value },
             shizukuStatusProvider = { privilegeManager.checkShizukuStatusSafe() }
         )
+    }
+
+    /**
+     * Immediately locks session auth state on Recents dismissal (even if Keep-Alive is ON),
+     * while preserving saved battery/overlay/notification preferences, .jrsff packs, and key.
+     */
+    fun invalidateSessionForRecentsDismissal(source: String) {
+        DiagnosticLogger.info(
+            "AUTH",
+            "Recents dismissal detected ($source) — invalidating active session; login required on next open."
+        )
+        sessionManager.invalidateForTaskRemoved()
+        ttsController.stopSpeaking()
+        soundEngine.shutdown()
+        runCatching {
+            app.stopService(Intent(app, FloatingOverlayService::class.java))
+        }
     }
 }
 

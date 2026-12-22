@@ -1,6 +1,7 @@
 package com.example.tts
 
 import android.util.Base64
+import com.example.system.DiagnosticLogger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -288,6 +289,10 @@ class GeminiTtsClient {
             sanitizedText = sanitizedText,
             profile = profile
         )
+        DiagnosticLogger.info(
+            "TTS",
+            "Gemini synthesize profileId=${profile.storageKey} gender=${profile.expectedGender} boundVoice=$boundVoiceName model=$cleanModel"
+        )
         runCatching {
             android.util.Log.d(
                 LOG_TAG,
@@ -330,7 +335,7 @@ class GeminiTtsClient {
                 )
             }
 
-            parseAudioResponse(body, cleanModel, latencyMs, boundVoiceName)
+            parseAudioResponse(body, cleanModel, latencyMs, boundVoiceName, profile)
         } catch (_: SocketTimeoutException) {
             GeminiSynthesisResult.Failure(
                 errorKind = GeminiErrorKind.NETWORK_TIMEOUT,
@@ -360,8 +365,19 @@ class GeminiTtsClient {
         jsonBody: String,
         modelId: String,
         latencyMs: Long,
-        boundVoiceName: String = ""
+        boundVoiceName: String = "",
+        profile: TtsVoiceProfile? = null
     ): GeminiSynthesisResult {
+        if (profile != null && !TtsVoiceProfile.isVoiceBindingValid(profile, boundVoiceName)) {
+            DiagnosticLogger.warn(
+                "TTS",
+                "Voice lock mismatch in response parser: profile=${profile.storageKey} expected=${TtsVoiceProfile.boundVoiceNameFor(profile)} got=$boundVoiceName"
+            )
+            return GeminiSynthesisResult.Failure(
+                errorKind = GeminiErrorKind.UNKNOWN,
+                message = "ভয়েস লক ভেরিফিকেশন ব্যর্থ হয়েছে ($boundVoiceName)।"
+            )
+        }
         val root = runCatching { JSONObject(jsonBody) }.getOrElse {
             return GeminiSynthesisResult.Failure(
                 errorKind = GeminiErrorKind.EMPTY_AUDIO,

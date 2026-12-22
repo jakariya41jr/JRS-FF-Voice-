@@ -66,6 +66,12 @@ class AppPreferences(context: Context) {
             prefs.edit().putBoolean(KEY_SEEDED_STARTER, value).apply()
         }
 
+    var requireReauthOnNextOpen: Boolean
+        get() = prefs.getBoolean(KEY_REQUIRE_REAUTH_ON_NEXT_OPEN, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_REQUIRE_REAUTH_ON_NEXT_OPEN, value).apply()
+        }
+
     fun getCachedDynamicLinks(): DynamicLinks {
         val getKeyStored = prefs.getString(KEY_CACHED_GET_KEY_URL, null)
         return DynamicLinks(
@@ -212,6 +218,7 @@ class AppPreferences(context: Context) {
         private const val KEY_FILTER_TAB_ORDER = "library_filter_tab_order_v1"
         private const val KEY_HAS_SAVED_ROOT_MODE = "has_saved_root_mode"
         private const val KEY_SEEDED_STARTER = "seeded_starter_clips_v3"
+        private const val KEY_REQUIRE_REAUTH_ON_NEXT_OPEN = "require_reauth_on_next_open_v1"
 
         private const val KEY_TTS_VOICE_PROFILE = "tts_voice_profile_key_v1"
         private const val KEY_TTS_DETECTED_MODEL = "tts_detected_gemini_model_v1"
