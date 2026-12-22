@@ -18,6 +18,10 @@ import com.example.data.db.SoundFolderEntity
 import com.example.data.repository.LibraryFilterHelper
 import com.example.security.NativeGateStatus
 import com.example.system.ActivePrivilegeBackend
+import com.example.system.DiagnosticDeviceSnapshot
+import com.example.system.DiagnosticLogEntry
+import com.example.system.DiagnosticLogger
+import com.example.system.KeepAliveService
 import com.example.system.PrivilegeModePreference
 import com.example.system.RootAccessState
 import com.example.system.RootAudioCapabilities
@@ -81,9 +85,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val rootState: StateFlow<RootAccessState> = rootChecker.rootState
     val audioCapabilities: StateFlow<RootAudioCapabilities> = rootChecker.audioCapabilities
+    private val _isProbingShizuku = MutableStateFlow(false)
+    val isProbing: StateFlow<Boolean> = combine(
+        rootChecker.isProbing,
+        _isProbingShizuku
+    ) { rootProbing, shizukuProbing ->
+        rootProbing || shizukuProbing
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
     val activeBackend: StateFlow<ActivePrivilegeBackend> = privilegeManager.activeBackend
     val privilegeModePreference: StateFlow<PrivilegeModePreference> = privilegeManager.modePreference
     val shizukuStatus: StateFlow<ShizukuServiceStatus> = privilegeManager.shizukuStatus
+    val shizukuRebindState: StateFlow<String> = privilegeManager.shizukuRebindState
+    val isRebindingShizuku: StateFlow<Boolean> = privilegeManager.isRebindingShizuku
+    val keepAliveEnabled: StateFlow<Boolean> = prefs.keepAliveEnabled
+    val isKeepAliveRunning: StateFlow<Boolean> = KeepAliveService.isRunning
+    val keepAliveHeartbeatCount: StateFlow<Long> = KeepAliveService.heartbeatCount
+    val lastHeartbeatText: StateFlow<String> = KeepAliveService.lastHeartbeatText
+    val diagnosticEntries: StateFlow<List<DiagnosticLogEntry>> = DiagnosticLogger.entries
+
     val injectionStatus = soundEngine.injectionStatus
     val myVoiceEnabled = soundEngine.myVoiceEnabled
     val playingCardId = soundEngine.playingCardId
@@ -224,7 +244,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         repository.ensureStarterClipsSeeded()
                     }
                     checkPrivilegesOnStartup()
+                    if (prefs.keepAliveEnabled.value) {
+                        KeepAliveService.start(getApplication())
+                    }
                 } else {
+                    KeepAliveService.stop(getApplication())
                     ttsController.stopSpeaking()
                     soundEngine.shutdown()
                 }
@@ -301,6 +325,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         secureKeyStore.clearSavedKey()
                         _savedAccessKey.value = ""
                     }
+                    KeepAliveService.stop(getApplication())
                     ttsController.stopSpeaking()
                     soundEngine.shutdown()
                     _loginError.value = result.message
@@ -311,6 +336,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun logout() {
+        KeepAliveService.stop(getApplication())
         ttsController.stopSpeaking()
         soundEngine.shutdown()
         secureKeyStore.clearSavedKey()
@@ -323,6 +349,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (forceUpdateController.isBlocked()) return false
         return authGuard.requireValidAccessOrLock { msg ->
             _loginError.value = msg
+            KeepAliveService.stop(getApplication())
             ttsController.stopSpeaking()
             soundEngine.shutdown()
         }
@@ -407,15 +434,91 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun reProbeAudioRoute() {
         if (!requireAuthorizedOrLock()) return
         viewModelScope.launch {
-            if (activeBackend.value == ActivePrivilegeBackend.SHIZUKU) {
-                val (code, uidOut) = privilegeManager.executeCommand("id -u")
-                val label = if (code == 0) "Shizuku Shell Active (uid=${uidOut.trim()})" else "Shizuku Unavailable"
-                _uiMessages.tryEmit(label)
+            val useShizuku = activeBackend.value == ActivePrivilegeBackend.SHIZUKU ||
+                privilegeModePreference.value == PrivilegeModePreference.SHIZUKU
+            if (useShizuku) {
+                _isProbingShizuku.value = true
+                try {
+                    val (_, msg) = privilegeManager.probeShizukuShell()
+                    _uiMessages.tryEmit(msg)
+                } finally {
+                    _isProbingShizuku.value = false
+                }
             } else {
                 val caps = rootChecker.probeAudioRoutingCapabilities()
-                _uiMessages.tryEmit("Audio Route: ${caps.summaryLabel}")
+                _uiMessages.tryEmit("Audio Route: ${caps.summaryLabel} (SELinux: ${caps.selinuxMode})")
             }
         }
+    }
+
+    fun retryShizukuBind() {
+        if (!requireAuthorizedOrLock()) return
+        viewModelScope.launch {
+            val ok = privilegeManager.retryShizukuBindNow()
+            val statusMsg = if (ok) {
+                "Shizuku পুনরায় সংযুক্ত হয়েছে।"
+            } else {
+                "Shizuku: ${privilegeManager.shizukuRebindState.value}"
+            }
+            _uiMessages.tryEmit(statusMsg)
+        }
+    }
+
+    fun setKeepAliveEnabled(enabled: Boolean) {
+        prefs.setKeepAliveEnabled(enabled)
+        if (enabled && authGuard.hasValidAccess() && !forceUpdateController.isBlocked()) {
+            KeepAliveService.start(getApplication())
+            DiagnosticLogger.ok("KEEPALIVE", "Keep-Alive protection enabled by user")
+            _uiMessages.tryEmit("Background Keep-Alive চালু করা হয়েছে।")
+        } else {
+            KeepAliveService.stop(getApplication())
+            DiagnosticLogger.info("KEEPALIVE", "Keep-Alive protection disabled by user")
+            _uiMessages.tryEmit("Background Keep-Alive বন্ধ করা হয়েছে।")
+        }
+    }
+
+    fun onAppResumedRecovery() {
+        privilegeManager.refreshShizukuStatusPassively()
+        if (!authGuard.hasValidAccess() || forceUpdateController.isBlocked()) return
+        viewModelScope.launch {
+            if (prefs.keepAliveEnabled.value && !KeepAliveService.isRunning.value) {
+                KeepAliveService.start(getApplication())
+            }
+            val pref = privilegeModePreference.value
+            val needShizukuCheck = pref == PrivilegeModePreference.SHIZUKU ||
+                (pref == PrivilegeModePreference.AUTO && !rootChecker.isRootGranted)
+            if (needShizukuCheck && !privilegeManager.isShizukuUserServiceBound()) {
+                privilegeManager.pingShizukuHeartbeat()
+            }
+            soundEngine.sendHeartbeatCheck()
+        }
+    }
+
+    fun buildDiagnosticReport(snapshot: DiagnosticDeviceSnapshot): String {
+        return DiagnosticLogger.buildDiagnosticReport(
+            snapshot = snapshot,
+            rootState = rootState.value,
+            activeBackend = activeBackend.value,
+            privilegeMode = privilegeModePreference.value,
+            audioCapabilities = audioCapabilities.value,
+            shizukuStatus = shizukuStatus.value,
+            shizukuRebindState = shizukuRebindState.value,
+            injectionStatus = injectionStatus.value,
+            isOverlayRunning = isOverlayRunning.value,
+            isKeepAliveRunning = isKeepAliveRunning.value,
+            keepAliveHeartbeatCount = keepAliveHeartbeatCount.value,
+            lastHeartbeatText = lastHeartbeatText.value,
+            entries = diagnosticEntries.value
+        )
+    }
+
+    fun clearDiagnosticLogs() {
+        DiagnosticLogger.clear()
+        _uiMessages.tryEmit("Diagnostic logs cleared.")
+    }
+
+    fun emitUiMessage(message: String) {
+        _uiMessages.tryEmit(message)
     }
 
     // ---------- Soundboard Library & Folder actions ----------
@@ -519,6 +622,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun toggleInjection() {
         if (!requireAuthorizedOrLock()) return
+        DiagnosticLogger.info(
+            "AUDIO",
+            "Test/Toggle Injection pressed (mode=${privilegeModePreference.value.name}, backend=${activeBackend.value.name}, current=${injectionStatus.value.mode.name})"
+        )
         soundEngine.toggleInjection()
     }
 

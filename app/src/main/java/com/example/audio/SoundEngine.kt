@@ -12,6 +12,7 @@ import android.os.Build
 import com.example.data.db.SoundCardEntity
 import com.example.data.prefs.AppPreferences
 import com.example.system.ActivePrivilegeBackend
+import com.example.system.DiagnosticLogger
 import com.example.system.PrivilegeModePreference
 import com.example.system.RootAudioCapabilities
 import com.example.system.RootChecker
@@ -131,7 +132,56 @@ class SoundEngine(
     val isOverlayRunning: StateFlow<Boolean> = _isOverlayRunning.asStateFlow()
 
     init {
+        injectorClient.onUnexpectedDrop = { reason ->
+            engineScope.launch {
+                handleUnexpectedInjectorDrop(reason)
+            }
+        }
         enforceDefaultMicBlock()
+    }
+
+    private suspend fun handleUnexpectedInjectorDrop(reason: String) {
+        val prevMode = _injectionStatus.value.mode
+        if (prevMode != InjectionMode.ACTIVE_AUDIOPOLICY) return
+        DiagnosticLogger.error("AUDIO", "Root injector dropped mid-session: $reason")
+        val caps = withContext(Dispatchers.IO) { rootChecker.probeAudioRoutingCapabilities() }
+        if (rootChecker.isRootGranted && caps.loopbackCardIndex != null && caps.tinyplayPath != null) {
+            rootChecker.applyAlsaUplinkState(
+                injecting = _playingCardId.value != null,
+                keepLiveMicOn = _myVoiceEnabled.value
+            )
+            _injectionStatus.value = InjectionStatus(
+                mode = InjectionMode.ACTIVE_ALSA_LOOPBACK,
+                label = "Fallback Active (ALSA Loopback)",
+                diagnosticReason = "AudioPolicy dropped ($reason); switched safely to ALSA Card ${caps.loopbackCardIndex}"
+            )
+            DiagnosticLogger.warn("AUDIO", "Switched safely to ALSA Loopback Card ${caps.loopbackCardIndex}")
+        } else {
+            restoreNormalAudioState()
+            _injectionStatus.value = InjectionStatus(
+                mode = InjectionMode.SPEAKER_FALLBACK,
+                label = "Fallback Active (Tap to Retry)",
+                diagnosticReason = "Injector dropped ($reason) • SELinux=${caps.selinuxMode}, Binder=${if (caps.binderReady) "OK" else "FAIL"}. Soundboard ready — tap Retry/Re-probe."
+            )
+            DiagnosticLogger.warn("AUDIO", "Switched safely to Speaker Fallback after drop (SELinux=${caps.selinuxMode})")
+        }
+        updateRouteState()
+    }
+
+    fun sendHeartbeatCheck(): Boolean {
+        return when (_injectionStatus.value.mode) {
+            InjectionMode.ACTIVE_AUDIOPOLICY -> {
+                val alive = injectorClient.sendPing(_myVoiceEnabled.value)
+                if (!alive) {
+                    engineScope.launch {
+                        handleUnexpectedInjectorDrop("Heartbeat ping failed (process exited)")
+                    }
+                }
+                alive
+            }
+            InjectionMode.ACTIVE_ALSA_LOOPBACK -> rootChecker.isRootGranted
+            else -> true
+        }
     }
 
     /**
@@ -213,6 +263,7 @@ class SoundEngine(
                         }
                         is InjectorStartResult.Failed -> {
                             restoreNormalAudioState()
+                            DiagnosticLogger.warn("AUDIO", "Temp Root AudioPolicy failed: ${result.reason}")
                             val shizukuHint = when {
                                 shizuku.isRunning && shizuku.isPermissionGranted -> "Shizuku ready"
                                 shizuku.isRunning -> "Shizuku permission needed"
@@ -233,18 +284,22 @@ class SoundEngine(
                         shizuku.isRunning && shizuku.isPermissionGranted -> {
                             label = "Shizuku Active (Soundboard Fallback)"
                             reason = "Shizuku connected (UID ${shizuku.shizukuUid ?: 2000}). Android OS blocks non-root Shizuku from direct Free Fire VC mic injection; Root (uid=0) is required for VC routing. Soundboard mode active."
+                            DiagnosticLogger.ok("AUDIO", "Shizuku Test Injection OK — connected (UID ${shizuku.shizukuUid ?: 2000}), Soundboard Fallback ready")
                         }
                         shizuku.isRunning && shizuku.isPermissionExplicitlyDenied -> {
                             label = "Soundboard Fallback (Shizuku Denied)"
                             reason = "Shizuku binder permission denied. Grant it in Settings → Shizuku, or keep using Soundboard mode."
+                            DiagnosticLogger.warn("SHIZUKU", "Test Injection: Shizuku permission denied")
                         }
                         shizuku.isRunning -> {
                             label = "Soundboard Fallback (Perm Required)"
                             reason = "Shizuku is running but needs permission. Soundboard & My Voice controls remain active."
+                            DiagnosticLogger.warn("SHIZUKU", "Test Injection: Shizuku permission required")
                         }
                         else -> {
                             label = "Soundboard Fallback (Shizuku Off)"
                             reason = "Shizuku is not running. Start Shizuku for elevated routing, or use Soundboard mode normally."
+                            DiagnosticLogger.warn("SHIZUKU", "Test Injection: Shizuku daemon not running")
                         }
                     }
                     _injectionStatus.value = InjectionStatus(
@@ -336,9 +391,12 @@ class SoundEngine(
                         label = "Injection ON (Root AudioPolicy)",
                         diagnosticReason = detail
                     )
+                    DiagnosticLogger.ok("AUDIO", "Root AudioPolicy started cleanly ($detail)")
                 }
                 is InjectorStartResult.Failed -> {
-                    val caps = rootChecker.audioCapabilities.value
+                    DiagnosticLogger.error("AUDIO", "Root AudioPolicy start failed: ${result.reason}")
+                    // Safely re-probe environment (SELinux / Binder / AudioService / ALSA) before falling back
+                    val caps = withContext(Dispatchers.IO) { rootChecker.probeAudioRoutingCapabilities() }
                     if (caps.loopbackCardIndex != null && caps.tinyplayPath != null) {
                         rootChecker.applyAlsaUplinkState(
                             injecting = _playingCardId.value != null,
@@ -349,13 +407,16 @@ class SoundEngine(
                             label = "Injection ON (ALSA Loopback)",
                             diagnosticReason = "AudioPolicy failed (${result.reason}); using ALSA Card ${caps.loopbackCardIndex}"
                         )
+                        DiagnosticLogger.warn("AUDIO", "Fell back to ALSA Loopback Card ${caps.loopbackCardIndex}")
                     } else {
                         restoreNormalAudioState()
+                        val envNote = "SELinux=${caps.selinuxMode}, Binder=${if (caps.binderReady) "OK" else "FAIL"}, Audio=${if (caps.audioServiceReady) "OK" else "FAIL"}"
                         _injectionStatus.value = InjectionStatus(
-                            mode = InjectionMode.FAILED,
-                            label = "Injection Failed / Unsupported",
-                            diagnosticReason = "${result.reason} • Soundboard & My Voice controls remain active (Tap to Retry/Reset)"
+                            mode = InjectionMode.SPEAKER_FALLBACK,
+                            label = "Fallback Active (Unsupported)",
+                            diagnosticReason = "Audio Injector Failed - Unsupported (${result.reason}) • $envNote • Soundboard ready (Tap to Retry/Re-probe)"
                         )
+                        DiagnosticLogger.warn("AUDIO", "Audio Injector Failed - Unsupported • Safe fallback active ($envNote)")
                     }
                 }
             }

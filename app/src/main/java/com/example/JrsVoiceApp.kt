@@ -12,6 +12,7 @@ import com.example.data.prefs.AppPreferences
 import com.example.data.prefs.SecureKeyStore
 import com.example.data.repository.SoundboardRepository
 import com.example.system.ActivePrivilegeBackend
+import com.example.system.DiagnosticLogger
 import com.example.system.PrivilegeManager
 import com.example.system.RootChecker
 import com.example.tts.TtsController
@@ -76,6 +77,7 @@ class JrsVoiceApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        DiagnosticLogger.init(this)
         container = AppContainer(this)
     }
 

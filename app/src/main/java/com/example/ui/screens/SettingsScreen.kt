@@ -32,6 +32,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Download
@@ -86,6 +87,8 @@ import com.example.backup.DuplicateImportMode
 import com.example.backup.ParsedVoicePack
 import com.example.security.NativeGateStatus
 import com.example.system.ActivePrivilegeBackend
+import com.example.system.DiagnosticDeviceSnapshot
+import com.example.system.DiagnosticLogEntry
 import com.example.system.PrivilegeModePreference
 import com.example.system.RootAccessState
 import com.example.system.RootAudioCapabilities
@@ -95,6 +98,7 @@ import com.example.tts.TtsKeyTestState
 import com.example.tts.TtsVoiceProfile
 import com.example.ui.components.AiVoiceSettingsCard
 import com.example.ui.components.CollapsibleSettingsCard
+import com.example.ui.components.DiagnosticLogsCard
 import com.example.ui.components.pressScale
 import com.example.ui.theme.AmberHighlight
 import com.example.ui.theme.CyanVoice
@@ -114,6 +118,9 @@ fun SettingsScreen(
     activeBackend: ActivePrivilegeBackend,
     privilegeModePreference: PrivilegeModePreference,
     shizukuStatus: ShizukuServiceStatus,
+    shizukuRebindState: String = "Idle",
+    isRebindingShizuku: Boolean = false,
+    isProbing: Boolean = false,
     focusShizukuSection: Boolean,
     focusAiSection: Boolean = false,
     audioCapabilities: RootAudioCapabilities,
@@ -121,6 +128,12 @@ fun SettingsScreen(
     myVoiceEnabled: Boolean = false,
     hasOverlayPermission: Boolean,
     isOverlayRunning: Boolean,
+    keepAliveEnabled: Boolean = true,
+    isKeepAliveRunning: Boolean = false,
+    keepAliveHeartbeatCount: Long = 0L,
+    lastHeartbeatText: String = "Never",
+    deviceSnapshot: DiagnosticDeviceSnapshot = DiagnosticDeviceSnapshot(),
+    diagnosticEntries: List<DiagnosticLogEntry> = emptyList(),
     rootHalGuard: Boolean,
     normalizeVolume: Boolean,
     totalCardCount: Int,
@@ -139,11 +152,18 @@ fun SettingsScreen(
     onPrivilegeModeChange: (PrivilegeModePreference) -> Unit,
     onRequestShizukuPermission: () -> Unit,
     onRefreshShizukuStatus: () -> Unit,
+    onRetryShizukuBind: () -> Unit = {},
     onReProbeAudioRoute: () -> Unit,
     onToggleInjection: () -> Unit,
     onMyVoiceChange: (Boolean) -> Unit = {},
     onRequestOverlayPermission: () -> Unit,
     onToggleOverlay: () -> Unit,
+    onKeepAliveChange: (Boolean) -> Unit = {},
+    onRequestBatteryExemption: () -> Unit = {},
+    onCopyDiagnosticLogs: () -> Unit = {},
+    onSaveDiagnosticLogsTxt: () -> Unit = {},
+    onShareDiagnosticLogsTxt: () -> Unit = {},
+    onClearDiagnosticLogs: () -> Unit = {},
     onRootHalGuardChange: (Boolean) -> Unit,
     onNormalizeVolumeChange: (Boolean) -> Unit,
     onExportVoicePackClick: () -> Unit,
@@ -165,9 +185,11 @@ fun SettingsScreen(
     var executionModeExpanded by rememberSaveable { mutableStateOf(false) }
     var rootExpanded by rememberSaveable { mutableStateOf(false) }
     var overlayExpanded by rememberSaveable { mutableStateOf(false) }
+    var keepAliveExpanded by rememberSaveable { mutableStateOf(false) }
     var voicePackExpanded by rememberSaveable { mutableStateOf(false) }
     var volumeExpanded by rememberSaveable { mutableStateOf(false) }
     var sessionExpanded by rememberSaveable { mutableStateOf(false) }
+    var diagExpanded by rememberSaveable { mutableStateOf(true) }
 
     var showShizukuGuide by remember(focusShizukuSection, shizukuStatus.isRunning) {
         mutableStateOf(focusShizukuSection || !shizukuStatus.isRunning || !shizukuStatus.isPermissionGranted)
@@ -302,13 +324,21 @@ fun SettingsScreen(
                 activeBackend = activeBackend,
                 privilegeModePreference = privilegeModePreference,
                 shizukuStatus = shizukuStatus,
+                shizukuRebindState = shizukuRebindState,
+                isRebindingShizuku = isRebindingShizuku,
+                isProbing = isProbing,
+                injectionStatus = injectionStatus,
+                isAggressiveOemRom = deviceSnapshot.isAggressiveOemRom,
                 highlighted = focusShizukuSection,
                 expanded = shizukuExpanded,
                 onToggleExpanded = { shizukuExpanded = !shizukuExpanded },
                 showGuide = showShizukuGuide,
                 onToggleGuide = { showShizukuGuide = !showShizukuGuide },
                 onRequestShizukuPermission = onRequestShizukuPermission,
-                onRefreshShizukuStatus = onRefreshShizukuStatus
+                onRefreshShizukuStatus = onRefreshShizukuStatus,
+                onRetryShizukuBind = onRetryShizukuBind,
+                onReProbeAudioRoute = onReProbeAudioRoute,
+                onToggleInjection = onToggleInjection
             )
 
             // 2. Execution Mode Section
@@ -488,32 +518,70 @@ fun SettingsScreen(
                             color = if (injectionStatus.mode == InjectionMode.FAILED) SoftRedStop else CyanVoice
                         )
                         Text(
+                            text = "SELinux: ${audioCapabilities.selinuxMode} • Binder: ${if (audioCapabilities.binderReady) "OK" else "Check"} • AudioService: ${if (audioCapabilities.audioServiceReady) "OK" else "Check"}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (audioCapabilities.binderReady && audioCapabilities.audioServiceReady) EmeraldActive else AmberHighlight
+                        )
+                        Text(
                             text = audioCapabilities.diagnosticDetail,
                             style = MaterialTheme.typography.bodySmall,
                             color = MutedText
                         )
+                        val canTestInjection = isRootGranted ||
+                            activeBackend == ActivePrivilegeBackend.SHIZUKU ||
+                            privilegeModePreference == PrivilegeModePreference.SHIZUKU
+                        val testBtnLabel = when {
+                            injectionStatus.mode == InjectionMode.STARTING -> "Starting..."
+                            injectionStatus.mode == InjectionMode.ACTIVE_AUDIOPOLICY ||
+                                injectionStatus.mode == InjectionMode.ACTIVE_ALSA_LOOPBACK -> "Stop Injection"
+                            injectionStatus.mode == InjectionMode.FAILED ||
+                                injectionStatus.mode == InjectionMode.SPEAKER_FALLBACK -> "Retry Injection"
+                            else -> "Test Injection"
+                        }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             OutlinedButton(
                                 onClick = onReProbeAudioRoute,
-                                enabled = isRootGranted || activeBackend == ActivePrivilegeBackend.SHIZUKU,
+                                enabled = !isProbing && (
+                                    isRootGranted ||
+                                        activeBackend == ActivePrivilegeBackend.SHIZUKU ||
+                                        privilegeModePreference == PrivilegeModePreference.SHIZUKU
+                                    ),
                                 shape = RoundedCornerShape(10.dp),
                                 modifier = Modifier
                                     .weight(1f)
                                     .heightIn(min = 48.dp)
                                     .testTag("reprobe_audio_route_button")
                             ) {
-                                Icon(Icons.Filled.Refresh, contentDescription = "Re-probe")
+                                if (isProbing) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = CyanVoice
+                                    )
+                                } else {
+                                    Icon(Icons.Filled.Refresh, contentDescription = "Re-probe")
+                                }
                                 Spacer(modifier = Modifier.width(4.dp))
-                                Text("Re-probe")
+                                Text(
+                                    text = if (isProbing) "Probing..." else "Re-probe",
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
                             Button(
                                 onClick = onToggleInjection,
-                                enabled = isRootGranted && injectionStatus.mode != InjectionMode.STARTING,
+                                enabled = canTestInjection && injectionStatus.mode != InjectionMode.STARTING,
                                 colors = ButtonDefaults.buttonColors(
-                                    containerColor = if (injectionStatus.isToggleOn) EmeraldActive else CyanVoice,
+                                    containerColor = when {
+                                        injectionStatus.mode == InjectionMode.ACTIVE_AUDIOPOLICY ||
+                                            injectionStatus.mode == InjectionMode.ACTIVE_ALSA_LOOPBACK -> EmeraldActive
+                                        injectionStatus.mode == InjectionMode.FAILED ||
+                                            injectionStatus.mode == InjectionMode.SPEAKER_FALLBACK -> AmberHighlight
+                                        else -> CyanVoice
+                                    },
                                     contentColor = Color(0xFF061318)
                                 ),
                                 shape = RoundedCornerShape(10.dp),
@@ -523,8 +591,10 @@ fun SettingsScreen(
                                     .testTag("settings_toggle_injection_button")
                             ) {
                                 Text(
-                                    text = if (injectionStatus.isToggleOn) "Stop Injection" else "Test Injection",
-                                    fontWeight = FontWeight.Bold
+                                    text = testBtnLabel,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }
@@ -638,6 +708,147 @@ fun SettingsScreen(
                             fontWeight = FontWeight.Bold
                         )
                     }
+                }
+            }
+
+            // 4b. Background Keep-Alive & Battery Optimization (Anti-Kill)
+            val keepAliveBadge = when {
+                isKeepAliveRunning && deviceSnapshot.batteryUnrestricted -> "PROTECTED"
+                isKeepAliveRunning -> "ACTIVE"
+                else -> "STOPPED"
+            }
+            val keepAliveColor = when {
+                isKeepAliveRunning && deviceSnapshot.batteryUnrestricted -> EmeraldActive
+                isKeepAliveRunning -> CyanVoice
+                else -> AmberHighlight
+            }
+            CollapsibleSettingsCard(
+                title = "Background Keep-Alive",
+                subtitle = "Heartbeat #$keepAliveHeartbeatCount • Last: $lastHeartbeatText",
+                icon = Icons.Filled.BatteryChargingFull,
+                iconTint = keepAliveColor,
+                badgeText = keepAliveBadge,
+                badgeColor = keepAliveColor,
+                expanded = keepAliveExpanded,
+                onToggleExpanded = { keepAliveExpanded = !keepAliveExpanded },
+                headerTestTag = "settings_header_keepalive",
+                badgeTestTag = "settings_badge_keepalive"
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MutedCard,
+                    border = BorderStroke(1.dp, MutedBorder),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Keep-Alive Foreground Service",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "Runs periodic 15s heartbeat pings & restores session/Shizuku after screen unlock.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MutedText
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Switch(
+                            checked = keepAliveEnabled,
+                            onCheckedChange = onKeepAliveChange,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color(0xFF051A12),
+                                checkedTrackColor = EmeraldActive
+                            ),
+                            modifier = Modifier.testTag("settings_keepalive_switch")
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = keepAliveColor.copy(alpha = 0.12f),
+                        border = BorderStroke(1.dp, keepAliveColor.copy(alpha = 0.5f)),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Column(modifier = Modifier.padding(10.dp)) {
+                            Text("Heartbeat", style = MaterialTheme.typography.labelSmall, color = MutedText)
+                            Text(
+                                text = if (isKeepAliveRunning) "Ping #$keepAliveHeartbeatCount" else "Stopped",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = keepAliveColor
+                            )
+                            Text(
+                                text = "Last: $lastHeartbeatText",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MutedText
+                            )
+                        }
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = (if (deviceSnapshot.batteryUnrestricted) EmeraldActive else AmberHighlight).copy(alpha = 0.12f),
+                        border = BorderStroke(
+                            1.dp,
+                            (if (deviceSnapshot.batteryUnrestricted) EmeraldActive else AmberHighlight).copy(alpha = 0.5f)
+                        ),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Column(modifier = Modifier.padding(10.dp)) {
+                            Text("Battery Policy", style = MaterialTheme.typography.labelSmall, color = MutedText)
+                            Text(
+                                text = if (deviceSnapshot.batteryUnrestricted) "Unrestricted" else "Optimized",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = if (deviceSnapshot.batteryUnrestricted) EmeraldActive else AmberHighlight
+                            )
+                            Text(
+                                text = if (deviceSnapshot.isAggressiveOemRom) "OEM ROM detected" else "Standard Android",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MutedText
+                            )
+                        }
+                    }
+                }
+
+                if (!deviceSnapshot.batteryUnrestricted) {
+                    Button(
+                        onClick = onRequestBatteryExemption,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = AmberHighlight,
+                            contentColor = Color(0xFF1A1200)
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("settings_battery_exemption_button")
+                    ) {
+                        Text(
+                            text = "Allow Unrestricted Battery (Anti-Kill)",
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+
+                if (deviceSnapshot.isAggressiveOemRom) {
+                    Text(
+                        text = "iQOO / Vivo (Funtouch OS) & similar ROMs: enable Autostart + High Background Power Usage for JRS FF Voice & Shizuku so voice routing stays alive.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MutedText
+                    )
                 }
             }
 
@@ -855,6 +1066,24 @@ fun SettingsScreen(
                     )
                 }
             }
+
+            // VERY BOTTOM: Real-Time Diagnostic Logs Section
+            DiagnosticLogsCard(
+                deviceSnapshot = deviceSnapshot,
+                rootState = rootState,
+                activeBackend = activeBackend,
+                audioCapabilities = audioCapabilities,
+                shizukuStatus = shizukuStatus,
+                shizukuRebindState = shizukuRebindState,
+                isKeepAliveRunning = isKeepAliveRunning,
+                entries = diagnosticEntries,
+                expanded = diagExpanded,
+                onToggleExpanded = { diagExpanded = !diagExpanded },
+                onCopyLogs = onCopyDiagnosticLogs,
+                onSaveLogsTxt = onSaveDiagnosticLogsTxt,
+                onShareLogsTxt = onShareDiagnosticLogsTxt,
+                onClearLogs = onClearDiagnosticLogs
+            )
         }
     }
 
@@ -1026,13 +1255,21 @@ private fun ShizukuAndPrivilegeCard(
     activeBackend: ActivePrivilegeBackend,
     privilegeModePreference: PrivilegeModePreference,
     shizukuStatus: ShizukuServiceStatus,
+    shizukuRebindState: String,
+    isRebindingShizuku: Boolean,
+    isProbing: Boolean,
+    injectionStatus: InjectionStatus,
+    isAggressiveOemRom: Boolean,
     highlighted: Boolean,
     expanded: Boolean,
     onToggleExpanded: () -> Unit,
     showGuide: Boolean,
     onToggleGuide: () -> Unit,
     onRequestShizukuPermission: () -> Unit,
-    onRefreshShizukuStatus: () -> Unit
+    onRefreshShizukuStatus: () -> Unit,
+    onRetryShizukuBind: () -> Unit,
+    onReProbeAudioRoute: () -> Unit,
+    onToggleInjection: () -> Unit
 ) {
     val requestInteraction = remember { MutableInteractionSource() }
     val serviceColor = if (shizukuStatus.isRunning) EmeraldActive else AmberHighlight
@@ -1074,7 +1311,7 @@ private fun ShizukuAndPrivilegeCard(
 
     CollapsibleSettingsCard(
         title = "Root & Shizuku Mode",
-        subtitle = "$activeModeLabel • ${shizukuStatus.serviceStatusLabel}",
+        subtitle = "$activeModeLabel • $shizukuRebindState",
         icon = Icons.Filled.Build,
         iconTint = VioletPlaying,
         badgeText = backendBadgeText,
@@ -1091,12 +1328,23 @@ private fun ShizukuAndPrivilegeCard(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                text = "Active: $activeModeLabel",
-                style = MaterialTheme.typography.labelLarge,
-                color = CyanVoice,
-                modifier = Modifier.weight(1f)
-            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Active: $activeModeLabel",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = CyanVoice
+                )
+                Text(
+                    text = "Binding: $shizukuRebindState",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = when {
+                        isRebindingShizuku -> AmberHighlight
+                        shizukuRebindState.startsWith("Connected") -> EmeraldActive
+                        else -> MutedText
+                    },
+                    modifier = Modifier.testTag("shizuku_rebind_state_text")
+                )
+            }
             IconButton(
                 onClick = onRefreshShizukuStatus,
                 modifier = Modifier.testTag("refresh_shizuku_button")
@@ -1150,27 +1398,137 @@ private fun ShizukuAndPrivilegeCard(
             }
         }
 
-        Button(
-            onClick = onRequestShizukuPermission,
-            interactionSource = requestInteraction,
-            colors = ButtonDefaults.buttonColors(
-                containerColor = if (shizukuStatus.isPermissionGranted) EmeraldActive else VioletPlaying,
-                contentColor = if (shizukuStatus.isPermissionGranted) Color(0xFF051A12) else Color.White
-            ),
-            shape = RoundedCornerShape(12.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 48.dp)
-                .pressScale(requestInteraction)
-                .testTag("request_shizuku_permission_button")
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text(
-                text = if (shizukuStatus.isPermissionGranted) {
-                    "Shizuku Permission Granted"
+            Button(
+                onClick = onRequestShizukuPermission,
+                interactionSource = requestInteraction,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (shizukuStatus.isPermissionGranted) EmeraldActive else VioletPlaying,
+                    contentColor = if (shizukuStatus.isPermissionGranted) Color(0xFF051A12) else Color.White
+                ),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+                    .pressScale(requestInteraction)
+                    .testTag("request_shizuku_permission_button")
+            ) {
+                Text(
+                    text = if (shizukuStatus.isPermissionGranted) "Granted" else "Grant Shizuku",
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            OutlinedButton(
+                onClick = onRetryShizukuBind,
+                enabled = !isRebindingShizuku,
+                border = BorderStroke(1.dp, AmberHighlight.copy(alpha = 0.7f)),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+                    .testTag("shizuku_tap_to_retry_button")
+            ) {
+                if (isRebindingShizuku) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = AmberHighlight
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Retrying...", color = AmberHighlight, maxLines = 1)
                 } else {
-                    "Request Shizuku Permission"
-                },
-                fontWeight = FontWeight.Bold
+                    Icon(
+                        imageVector = Icons.Filled.Refresh,
+                        contentDescription = "Tap to Retry Shizuku",
+                        tint = AmberHighlight,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "Tap to Retry",
+                        color = AmberHighlight,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+
+        // Re-probe & Test Injection controls for Shizuku mode
+        val shizukuTestLabel = when {
+            injectionStatus.mode == InjectionMode.STARTING -> "Starting..."
+            injectionStatus.mode == InjectionMode.ACTIVE_AUDIOPOLICY ||
+                injectionStatus.mode == InjectionMode.ACTIVE_ALSA_LOOPBACK -> "Stop Injection"
+            injectionStatus.mode == InjectionMode.FAILED ||
+                injectionStatus.mode == InjectionMode.SPEAKER_FALLBACK -> "Retry Injection"
+            else -> "Test Injection"
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            OutlinedButton(
+                onClick = onReProbeAudioRoute,
+                enabled = !isProbing,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+                    .testTag("shizuku_reprobe_button")
+            ) {
+                if (isProbing) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = CyanVoice
+                    )
+                } else {
+                    Icon(Icons.Filled.Refresh, contentDescription = "Re-probe Shizuku", modifier = Modifier.size(18.dp))
+                }
+                Spacer(modifier = Modifier.width(4.dp))
+                Text(if (isProbing) "Probing..." else "Re-probe", maxLines = 1)
+            }
+
+            Button(
+                onClick = onToggleInjection,
+                enabled = injectionStatus.mode != InjectionMode.STARTING,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = when {
+                        injectionStatus.mode == InjectionMode.ACTIVE_AUDIOPOLICY ||
+                            injectionStatus.mode == InjectionMode.ACTIVE_ALSA_LOOPBACK -> EmeraldActive
+                        injectionStatus.mode == InjectionMode.FAILED ||
+                            injectionStatus.mode == InjectionMode.SPEAKER_FALLBACK -> AmberHighlight
+                        else -> CyanVoice
+                    },
+                    contentColor = Color(0xFF061318)
+                ),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+                    .testTag("shizuku_test_injection_button")
+            ) {
+                Text(
+                    text = shizukuTestLabel,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        if (isAggressiveOemRom) {
+            Text(
+                text = "iQOO / Funtouch OS Tip: Enable Background Autostart & Unrestricted Battery for Shizuku to prevent auto-disconnect.",
+                style = MaterialTheme.typography.bodySmall,
+                color = AmberHighlight
             )
         }
 
@@ -1219,7 +1577,7 @@ private fun ShizukuAndPrivilegeCard(
                             text = "• Shizuku অ্যাপ ইনস্টল করে খুলুন।\n" +
                                 "• ফোনের Developer Options থেকে Wireless Debugging চালু করুন।\n" +
                                 "• Shizuku-তে 'Start via Wireless debugging' এ গিয়ে Pair করে Start চাপুন।\n" +
-                                "• এরপর এখানে এসে 'Request Shizuku Permission' দিন।",
+                                "• এরপর এখানে এসে 'Grant Shizuku' বা 'Tap to Retry' চাপুন।",
                             style = MaterialTheme.typography.bodySmall,
                             color = MutedText
                         )

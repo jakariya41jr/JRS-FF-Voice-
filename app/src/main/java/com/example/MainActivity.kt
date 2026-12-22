@@ -1,6 +1,9 @@
 package com.example
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -37,6 +40,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -44,6 +48,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.auth.DynamicLinkParser
 import com.example.data.db.SoundCardEntity
 import com.example.overlay.FloatingOverlayService
+import com.example.system.DiagnosticLogger
+import com.example.system.KeepAliveService
 import com.example.ui.MainViewModel
 import com.example.ui.screens.DashboardScreen
 import com.example.ui.screens.ForceUpdateScreen
@@ -89,9 +95,17 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
 
     val rootState by viewModel.rootState.collectAsStateWithLifecycle()
     val audioCapabilities by viewModel.audioCapabilities.collectAsStateWithLifecycle()
+    val isProbing by viewModel.isProbing.collectAsStateWithLifecycle()
     val activeBackend by viewModel.activeBackend.collectAsStateWithLifecycle()
     val privilegeModePreference by viewModel.privilegeModePreference.collectAsStateWithLifecycle()
     val shizukuStatus by viewModel.shizukuStatus.collectAsStateWithLifecycle()
+    val shizukuRebindState by viewModel.shizukuRebindState.collectAsStateWithLifecycle()
+    val isRebindingShizuku by viewModel.isRebindingShizuku.collectAsStateWithLifecycle()
+    val keepAliveEnabled by viewModel.keepAliveEnabled.collectAsStateWithLifecycle()
+    val isKeepAliveRunning by viewModel.isKeepAliveRunning.collectAsStateWithLifecycle()
+    val keepAliveHeartbeatCount by viewModel.keepAliveHeartbeatCount.collectAsStateWithLifecycle()
+    val lastHeartbeatText by viewModel.lastHeartbeatText.collectAsStateWithLifecycle()
+    val diagnosticEntries by viewModel.diagnosticEntries.collectAsStateWithLifecycle()
     val injectionStatus by viewModel.injectionStatus.collectAsStateWithLifecycle()
     val isOverlayRunning by viewModel.isOverlayRunning.collectAsStateWithLifecycle()
     val myVoiceEnabled by viewModel.myVoiceEnabled.collectAsStateWithLifecycle()
@@ -133,18 +147,20 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
     var focusAiSection by remember { mutableStateOf(false) }
     var thumbnailTargetCard by remember { mutableStateOf<SoundCardEntity?>(null) }
 
+    var deviceSnapshot by remember {
+        mutableStateOf(DiagnosticLogger.captureDeviceSnapshot(context))
+    }
     var hasOverlayPermission by remember {
-        mutableStateOf(
-            Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)
-        )
+        mutableStateOf(deviceSnapshot.overlayGranted)
     }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                hasOverlayPermission =
-                    Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)
-                viewModel.refreshShizukuStatus()
+                val snap = DiagnosticLogger.captureDeviceSnapshot(context)
+                deviceSnapshot = snap
+                hasOverlayPermission = snap.overlayGranted
+                viewModel.onAppResumedRecovery()
                 viewModel.checkVersionPolicyOnLaunch()
                 viewModel.revalidateSessionIfActive()
             }
@@ -157,6 +173,7 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
         if (!isAuthenticated || forceUpdateInfo != null) {
             showSettings = false
             context.stopService(Intent(context, FloatingOverlayService::class.java))
+            KeepAliveService.stop(context)
         }
     }
 
@@ -257,6 +274,92 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
         ContextCompat.startForegroundService(context, serviceIntent)
     }
 
+    val exportDiagLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri: Uri? ->
+        if (uri != null) {
+            val report = viewModel.buildDiagnosticReport(DiagnosticLogger.captureDeviceSnapshot(context))
+            runCatching {
+                context.contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(report.toByteArray(Charsets.UTF_8))
+                } ?: error("OutputStream null")
+            }.onSuccess {
+                DiagnosticLogger.ok("DIAG", "Diagnostic report exported as .txt via SAF")
+                viewModel.emitUiMessage("Diagnostic report saved as .txt.")
+            }.onFailure { err ->
+                DiagnosticLogger.error("DIAG", "Failed saving .txt: ${err.message ?: err.javaClass.simpleName}")
+                viewModel.emitUiMessage("Failed to save diagnostic report.")
+            }
+        }
+    }
+
+    val batteryOptLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) {
+        val snap = DiagnosticLogger.captureDeviceSnapshot(context)
+        deviceSnapshot = snap
+        DiagnosticLogger.info(
+            "KEEPALIVE",
+            "Battery optimization status: ${if (snap.batteryUnrestricted) "Unrestricted" else "Optimized"}"
+        )
+    }
+
+    fun requestBatteryOptimizationExemption() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val directIntent = Intent(
+                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                Uri.parse("package:${context.packageName}")
+            )
+            runCatching {
+                batteryOptLauncher.launch(directIntent)
+            }.onFailure {
+                runCatching {
+                    batteryOptLauncher.launch(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                }.onFailure {
+                    viewModel.emitUiMessage("Open App Settings → Battery → Unrestricted.")
+                }
+            }
+        }
+    }
+
+    fun copyDiagnosticLogs() {
+        val report = viewModel.buildDiagnosticReport(DiagnosticLogger.captureDeviceSnapshot(context))
+        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        if (clipboard != null) {
+            clipboard.setPrimaryClip(ClipData.newPlainText("JRS FF Voice Diagnostic Logs", report))
+            viewModel.emitUiMessage("Diagnostic logs copied to clipboard.")
+        } else {
+            viewModel.emitUiMessage("Clipboard unavailable.")
+        }
+    }
+
+    fun shareDiagnosticReport() {
+        val report = viewModel.buildDiagnosticReport(DiagnosticLogger.captureDeviceSnapshot(context))
+        val file = DiagnosticLogger.writeExportTxtFile(context, report)
+        if (file == null) {
+            viewModel.emitUiMessage("Unable to prepare diagnostic .txt file.")
+            return
+        }
+        runCatching {
+            val contentUri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                file
+            )
+            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_SUBJECT, "JRS FF Voice Diagnostic Report")
+                putExtra(Intent.EXTRA_STREAM, contentUri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(Intent.createChooser(shareIntent, "Share Diagnostic Report (.txt)"))
+            DiagnosticLogger.ok("DIAG", "Diagnostic report shared as ${file.name}")
+        }.onFailure { err ->
+            DiagnosticLogger.error("DIAG", "Share failed: ${err.message ?: err.javaClass.simpleName}")
+            viewModel.emitUiMessage("Failed to share diagnostic report.")
+        }
+    }
+
     fun openExternalHttpsUrl(rawUrl: String) {
         val safeUrl = DynamicLinkParser.sanitizeHttpsUrl(rawUrl) ?: return
         runCatching {
@@ -328,6 +431,9 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
                             activeBackend = activeBackend,
                             privilegeModePreference = privilegeModePreference,
                             shizukuStatus = shizukuStatus,
+                            shizukuRebindState = shizukuRebindState,
+                            isRebindingShizuku = isRebindingShizuku,
+                            isProbing = isProbing,
                             focusShizukuSection = focusShizukuSection,
                             focusAiSection = focusAiSection,
                             audioCapabilities = audioCapabilities,
@@ -335,6 +441,12 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
                             myVoiceEnabled = myVoiceEnabled,
                             hasOverlayPermission = hasOverlayPermission,
                             isOverlayRunning = isOverlayRunning,
+                            keepAliveEnabled = keepAliveEnabled,
+                            isKeepAliveRunning = isKeepAliveRunning,
+                            keepAliveHeartbeatCount = keepAliveHeartbeatCount,
+                            lastHeartbeatText = lastHeartbeatText,
+                            deviceSnapshot = deviceSnapshot,
+                            diagnosticEntries = diagnosticEntries,
                             rootHalGuard = rootHalGuard,
                             normalizeVolume = normalizeVolume,
                             totalCardCount = allCards.size,
@@ -357,11 +469,20 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
                             onPrivilegeModeChange = viewModel::setPrivilegeMode,
                             onRequestShizukuPermission = viewModel::requestShizukuPermission,
                             onRefreshShizukuStatus = viewModel::refreshShizukuStatus,
+                            onRetryShizukuBind = viewModel::retryShizukuBind,
                             onReProbeAudioRoute = viewModel::reProbeAudioRoute,
                             onToggleInjection = viewModel::toggleInjection,
                             onMyVoiceChange = viewModel::setMyVoiceEnabled,
                             onRequestOverlayPermission = ::requestOverlayPermission,
                             onToggleOverlay = ::toggleFloatingPanel,
+                            onKeepAliveChange = viewModel::setKeepAliveEnabled,
+                            onRequestBatteryExemption = ::requestBatteryOptimizationExemption,
+                            onCopyDiagnosticLogs = ::copyDiagnosticLogs,
+                            onSaveDiagnosticLogsTxt = {
+                                exportDiagLauncher.launch(DiagnosticLogger.buildExportFileName())
+                            },
+                            onShareDiagnosticLogsTxt = ::shareDiagnosticReport,
+                            onClearDiagnosticLogs = viewModel::clearDiagnosticLogs,
                             onRootHalGuardChange = viewModel::setRootHalGuard,
                             onNormalizeVolumeChange = viewModel::setNormalizeVolume,
                             onExportVoicePackClick = {
@@ -378,6 +499,7 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
                             onTtsAndroidFallbackChange = viewModel::setTtsAndroidFallbackEnabled,
                             onLogout = {
                                 context.stopService(Intent(context, FloatingOverlayService::class.java))
+                                KeepAliveService.stop(context)
                                 showSettings = false
                                 viewModel.logout()
                             }

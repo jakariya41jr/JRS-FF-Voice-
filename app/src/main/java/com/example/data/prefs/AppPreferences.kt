@@ -41,6 +41,9 @@ class AppPreferences(context: Context) {
     private val _rootHalGuard = MutableStateFlow(prefs.getBoolean(KEY_ROOT_HAL_GUARD, true))
     val rootHalGuard: StateFlow<Boolean> = _rootHalGuard.asStateFlow()
 
+    private val _keepAliveEnabled = MutableStateFlow(prefs.getBoolean(KEY_KEEP_ALIVE_ENABLED, true))
+    val keepAliveEnabled: StateFlow<Boolean> = _keepAliveEnabled.asStateFlow()
+
     private val _privilegeMode = MutableStateFlow(
         PrivilegeModePreference.fromKey(prefs.getString(KEY_PRIVILEGE_MODE, null))
     )
@@ -104,6 +107,11 @@ class AppPreferences(context: Context) {
     fun setRootHalGuard(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_ROOT_HAL_GUARD, enabled).apply()
         _rootHalGuard.value = enabled
+    }
+
+    fun setKeepAliveEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_KEEP_ALIVE_ENABLED, enabled).apply()
+        _keepAliveEnabled.value = enabled
     }
 
     fun setPrivilegeMode(mode: PrivilegeModePreference) {
@@ -199,6 +207,7 @@ class AppPreferences(context: Context) {
         private const val KEY_VOLUME = "soundboard_volume"
         private const val KEY_NORMALIZE_VOLUME = "normalize_volume_enabled"
         private const val KEY_ROOT_HAL_GUARD = "root_hal_guard_enabled"
+        private const val KEY_KEEP_ALIVE_ENABLED = "keep_alive_service_enabled_v1"
         private const val KEY_PRIVILEGE_MODE = "privilege_execution_mode"
         private const val KEY_FILTER_TAB_ORDER = "library_filter_tab_order_v1"
         private const val KEY_HAS_SAVED_ROOT_MODE = "has_saved_root_mode"

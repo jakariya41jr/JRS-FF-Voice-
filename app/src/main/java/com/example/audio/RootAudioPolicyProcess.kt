@@ -31,6 +31,7 @@ object RootAudioPolicyProcess {
     const val CMD_PCM: Byte = 2
     const val CMD_STOP_CLIP: Byte = 3
     const val CMD_SHUTDOWN: Byte = 4
+    const val CMD_PING: Byte = 5
 
     private class ShortRingBuffer(private val capacity: Int) {
         private val buffer = ShortArray(capacity)
@@ -309,6 +310,10 @@ object RootAudioPolicyProcess {
                         CMD_SHUTDOWN -> {
                             running.set(false)
                             break
+                        }
+                        CMD_PING -> {
+                            if (len > 0 && len <= 1024) dis.skipBytes(len)
+                            emitLine("PONG")
                         }
                         else -> {
                             if (len > 0 && len <= 262144) dis.skipBytes(len)

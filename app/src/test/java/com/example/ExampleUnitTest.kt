@@ -1249,4 +1249,41 @@ class ExampleUnitTest {
             assertEquals("bn-bd-x-bnm-local", pickedBoy?.name)
         }
     }
+
+    @Test
+    fun `root audio parser handles selinux modes and audio service check output`() {
+        assertEquals("Enforcing", com.example.system.RootAudioParser.parseSelinuxMode("Enforcing\n"))
+        assertEquals("Permissive", com.example.system.RootAudioParser.parseSelinuxMode("permissive"))
+        assertEquals("Disabled", com.example.system.RootAudioParser.parseSelinuxMode("Disabled"))
+        assertEquals("Unknown", com.example.system.RootAudioParser.parseSelinuxMode(""))
+
+        assertTrue(com.example.system.RootAudioParser.parseAudioServiceFound("Service audio: found"))
+        assertFalse(com.example.system.RootAudioParser.parseAudioServiceFound("Service audio: not found"))
+        assertFalse(com.example.system.RootAudioParser.parseAudioServiceFound(""))
+    }
+
+    @Test
+    fun `shizuku rebind backoff policy increases delays deterministically and clamps attempts`() {
+        assertEquals(2_000L, com.example.system.ShizukuRebindBackoffPolicy.delayMsForAttempt(0))
+        assertEquals(2_000L, com.example.system.ShizukuRebindBackoffPolicy.delayMsForAttempt(1))
+        assertEquals(4_500L, com.example.system.ShizukuRebindBackoffPolicy.delayMsForAttempt(2))
+        assertEquals(9_000L, com.example.system.ShizukuRebindBackoffPolicy.delayMsForAttempt(3))
+        assertEquals(18_000L, com.example.system.ShizukuRebindBackoffPolicy.delayMsForAttempt(4))
+        assertEquals(18_000L, com.example.system.ShizukuRebindBackoffPolicy.delayMsForAttempt(99))
+    }
+
+    @Test
+    fun `diagnostic logger redacts secrets and detects aggressive oem roms accurately`() {
+        val raw = "Failed AIzaSySecretKey1234567890 with Bearer tok_abcdefghijklmnop and x-auth-token: supersecret"
+        val clean = com.example.system.DiagnosticLogger.sanitize(raw)
+        assertFalse(clean.contains("AIzaSySecretKey1234567890"))
+        assertFalse(clean.contains("tok_abcdefghijklmnop"))
+        assertFalse(clean.contains("supersecret"))
+        assertTrue(clean.contains("[REDACTED_KEY]"))
+        assertTrue(clean.contains("[REDACTED]"))
+
+        assertTrue(com.example.system.DiagnosticLogger.isAggressiveOemRom("vivo", "iQOO", "PD2324F_Funtouch"))
+        assertTrue(com.example.system.DiagnosticLogger.isAggressiveOemRom("Xiaomi", "Redmi", "HyperOS"))
+        assertFalse(com.example.system.DiagnosticLogger.isAggressiveOemRom("Google", "google", "AP4A.250105.002"))
+    }
 }

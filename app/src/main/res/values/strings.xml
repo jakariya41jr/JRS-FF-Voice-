@@ -4,4 +4,8 @@
     <string name="overlay_notification_title">JRS FF Voice Active</string>
     <string name="overlay_notification_text">Floating soundboard panel is active</string>
     <string name="action_stop_all">Stop All</string>
+    <string name="keepalive_notification_channel">Background Keep-Alive</string>
+    <string name="keepalive_notification_title">JRS FF Voice Keep-Alive Active</string>
+    <string name="keepalive_notification_text">Protecting voice routing and Shizuku connection in background</string>
+    <string name="action_stop_keepalive">Stop</string>
 </resources>

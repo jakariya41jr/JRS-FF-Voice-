@@ -78,6 +78,7 @@ sealed class InjectorStartResult {
 class RootAudioInjectorClient {
     private val writeLock = Any()
     private val running = AtomicBoolean(false)
+    private val intentionalStop = AtomicBoolean(false)
 
     @Volatile
     private var process: Process? = null
@@ -89,6 +90,12 @@ class RootAudioInjectorClient {
     private var readerThread: Thread? = null
 
     @Volatile
+    private var lastPongAtMs: Long = 0L
+
+    @Volatile
+    var onUnexpectedDrop: ((String) -> Unit)? = null
+
+    @Volatile
     var activeSampleRate: Int = 48000
         private set
 
@@ -97,7 +104,10 @@ class RootAudioInjectorClient {
         private set
 
     val isRunning: Boolean
-        get() = running.get() && process != null
+        get() = running.get() && process?.isAlive == true
+
+    val lastHeartbeatPongMs: Long
+        get() = lastPongAtMs
 
     fun start(
         suBinary: String,
@@ -108,6 +118,7 @@ class RootAudioInjectorClient {
         modeTag: String = "permanent"
     ): InjectorStartResult {
         stop()
+        intentionalStop.set(false)
 
         if (apkPath.isBlank()) {
             return InjectorStartResult.Failed("App APK path unavailable for root app_process")
@@ -156,6 +167,8 @@ class RootAudioInjectorClient {
                             if (collectedLogs.size < 10) {
                                 collectedLogs.add(trimmed.removePrefix("LOG:").trim())
                             }
+                        } else if (trimmed == "PONG") {
+                            lastPongAtMs = System.currentTimeMillis()
                         } else if (trimmed == "STOPPED") {
                             running.set(false)
                         } else if (collectedLogs.size < 10) {
@@ -165,7 +178,7 @@ class RootAudioInjectorClient {
                 }
             } catch (_: Throwable) {
             } finally {
-                running.set(false)
+                val wasRunning = running.getAndSet(false)
                 if (startResult == null) {
                     val detail = if (collectedLogs.isNotEmpty()) {
                         collectedLogs.joinToString(" | ").take(200)
@@ -174,6 +187,13 @@ class RootAudioInjectorClient {
                     }
                     startResult = InjectorStartResult.Failed(detail)
                     readyLatch.countDown()
+                } else if (wasRunning && !intentionalStop.get()) {
+                    val dropDetail = if (collectedLogs.isNotEmpty()) {
+                        collectedLogs.last().take(180)
+                    } else {
+                        "Root AudioPolicy process terminated unexpectedly"
+                    }
+                    onUnexpectedDrop?.invoke(dropDetail)
                 }
             }
         }.apply {
@@ -216,6 +236,11 @@ class RootAudioInjectorClient {
     fun stopClip(myVoiceEnabled: Boolean) {
         if (!isRunning) return
         sendControlPacket(RootAudioPolicyProcess.CMD_STOP_CLIP, myVoiceEnabled)
+    }
+
+    fun sendPing(myVoiceEnabled: Boolean): Boolean {
+        if (!isRunning) return false
+        return sendControlPacket(RootAudioPolicyProcess.CMD_PING, myVoiceEnabled)
     }
 
     fun sendPcm(
@@ -270,22 +295,25 @@ class RootAudioInjectorClient {
         }
     }
 
-    private fun sendControlPacket(cmd: Byte, myVoiceEnabled: Boolean) {
+    private fun sendControlPacket(cmd: Byte, myVoiceEnabled: Boolean): Boolean {
         synchronized(writeLock) {
-            val out = outputStream ?: return
-            if (!running.get()) return
-            try {
+            val out = outputStream ?: return false
+            if (!running.get()) return false
+            return try {
                 out.writeByte(cmd.toInt())
                 out.writeByte(if (myVoiceEnabled) 1 else 0)
                 out.writeInt(0)
                 out.flush()
+                true
             } catch (_: Throwable) {
                 running.set(false)
+                false
             }
         }
     }
 
     fun stop() {
+        intentionalStop.set(true)
         val procToClose: Process?
         val outToClose: DataOutputStream?
         synchronized(writeLock) {

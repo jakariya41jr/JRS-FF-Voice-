@@ -36,11 +36,15 @@ data class RootAudioCapabilities(
     val routeMode: VoiceChatRouteMode = VoiceChatRouteMode.BLOCKED_NO_ROOT,
     val suBinaryPath: String? = null,
     val appProcessAvailable: Boolean = false,
+    val selinuxMode: String = "Unknown",
+    val binderReady: Boolean = false,
+    val audioServiceReady: Boolean = false,
     val loopbackCardIndex: Int? = null,
     val tinyplayPath: String? = null,
     val tinymixPath: String? = null,
     val halUplinkControlName: String? = null,
     val physicalMicControls: List<TinymixControlInfo> = emptyList(),
+    val lastProbeTimestampMs: Long = 0L,
     val summaryLabel: String = "Root Required",
     val diagnosticDetail: String = "Grant root access to enable Root AudioPolicy injection."
 )
@@ -127,6 +131,21 @@ object RootAudioParser {
         }
         return result.take(8)
     }
+
+    fun parseSelinuxMode(rawOutput: String): String {
+        val clean = rawOutput.trim().lowercase()
+        return when {
+            clean.contains("enforcing") -> "Enforcing"
+            clean.contains("permissive") -> "Permissive"
+            clean.contains("disabled") -> "Disabled"
+            else -> "Unknown"
+        }
+    }
+
+    fun parseAudioServiceFound(serviceCheckOutput: String): Boolean {
+        val lower = serviceCheckOutput.lowercase()
+        return lower.contains(": found") && !lower.contains("not found")
+    }
 }
 
 class RootChecker(
@@ -138,6 +157,9 @@ class RootChecker(
 
     private val _audioCapabilities = MutableStateFlow(RootAudioCapabilities())
     val audioCapabilities: StateFlow<RootAudioCapabilities> = _audioCapabilities.asStateFlow()
+
+    private val _isProbing = MutableStateFlow(false)
+    val isProbing: StateFlow<Boolean> = _isProbing.asStateFlow()
 
     private val savedMicValues = ConcurrentHashMap<String, String>()
 
@@ -159,10 +181,13 @@ class RootChecker(
         val state = if (granted) RootAccessState.GRANTED else RootAccessState.DENIED
         _rootState.value = state
         if (granted) {
+            DiagnosticLogger.ok("ROOT", "Superuser (su) granted via $suBinary")
             probeAudioRoutingCapabilitiesInternal()
         } else {
+            DiagnosticLogger.warn("ROOT", "Superuser (su) unavailable or denied across known paths")
             _audioCapabilities.value = RootAudioCapabilities(
                 routeMode = VoiceChatRouteMode.BLOCKED_NO_ROOT,
+                lastProbeTimestampMs = System.currentTimeMillis(),
                 summaryLabel = "Root Required",
                 diagnosticDetail = "Superuser (su) permission denied or unavailable across Magisk/KernelSU/APatch."
             )
@@ -208,16 +233,30 @@ class RootChecker(
     }
 
     suspend fun probeAudioRoutingCapabilities(): RootAudioCapabilities = withContext(Dispatchers.IO) {
-        if (!isRootGranted) {
-            val blocked = RootAudioCapabilities(
-                routeMode = VoiceChatRouteMode.BLOCKED_NO_ROOT,
-                summaryLabel = "Root Required",
-                diagnosticDetail = "Grant root access first."
-            )
-            _audioCapabilities.value = blocked
-            return@withContext blocked
+        _isProbing.value = true
+        try {
+            if (!isRootGranted) {
+                val recheckSu = resolveSuBinary()
+                if (recheckSu != null) {
+                    resolvedSuPath = recheckSu
+                    _rootState.value = RootAccessState.GRANTED
+                    DiagnosticLogger.ok("ROOT", "Re-probe recovered su binary at $recheckSu")
+                } else {
+                    val blocked = RootAudioCapabilities(
+                        routeMode = VoiceChatRouteMode.BLOCKED_NO_ROOT,
+                        lastProbeTimestampMs = System.currentTimeMillis(),
+                        summaryLabel = "Root Required",
+                        diagnosticDetail = "Grant root access first."
+                    )
+                    _audioCapabilities.value = blocked
+                    DiagnosticLogger.warn("ROOT", "Re-probe skipped: su not granted")
+                    return@withContext blocked
+                }
+            }
+            probeAudioRoutingCapabilitiesInternal()
+        } finally {
+            _isProbing.value = false
         }
-        probeAudioRoutingCapabilitiesInternal()
     }
 
     private fun probeAudioRoutingCapabilitiesInternal(): RootAudioCapabilities {
@@ -225,8 +264,21 @@ class RootChecker(
         val pkg = context?.packageName ?: "com.jrs.ffvoice"
         executeSuCommand("appops set $pkg MODIFY_AUDIO_SETTINGS allow 2>/dev/null; true")
 
+        // Environment health checks: SELinux, /dev/binder, and AudioService registration
+        val selinuxRaw = executeSuCommand("getenforce 2>/dev/null || cat /sys/fs/selinux/enforce 2>/dev/null").second
+        val selinuxMode = when (selinuxRaw.trim()) {
+            "1" -> "Enforcing"
+            "0" -> "Permissive"
+            else -> RootAudioParser.parseSelinuxMode(selinuxRaw)
+        }
+        val binderReady = executeSuCommand("test -c /dev/binder || test -c /dev/vndbinder || test -e /dev/binderfs/binder").first == 0
+        val audioServiceOut = executeSuCommand("service check audio 2>/dev/null").second
+        val audioServiceReady = RootAudioParser.parseAudioServiceFound(audioServiceOut) ||
+            executeSuCommand("pidof audioserver 2>/dev/null").first == 0
+
         val appProcessCheck = executeSuCommand("test -x /system/bin/app_process || test -x /system/bin/app_process64 || command -v app_process")
-        val appProcessAvailable = appProcessCheck.first == 0 && getAppApkPath().isNotBlank()
+        val apkPath = getAppApkPath()
+        val appProcessAvailable = appProcessCheck.first == 0 && apkPath.isNotBlank() && binderReady && audioServiceReady
 
         val isTempRootShizuku = prefs?.privilegeMode?.value == PrivilegeModePreference.SHIZUKU
         var cardsOutput = executeSuCommand("cat /proc/asound/cards 2>/dev/null").second
@@ -275,30 +327,52 @@ class RootChecker(
             VoiceChatRouteMode.BLOCKED_NO_ROOT -> "Root Required"
         }
 
+        val envWarnings = buildList {
+            if (!binderReady) add("binder node missing")
+            if (!audioServiceReady) add("audioserver/service check failed")
+            if (selinuxMode == "Enforcing") add("SELinux Enforcing (AudioPolicy may be restricted)")
+            if (apkPath.isBlank()) add("APK sourceDir unavailable")
+        }
+
         val detail = buildString {
             append("su: ").append(suBin)
             append(" • app_process: ").append(if (appProcessAvailable) "Ready" else "Unavailable")
+            append("\nSELinux: ").append(selinuxMode)
+            append(" • Binder: ").append(if (binderReady) "OK" else "Missing")
+            append(" • AudioService: ").append(if (audioServiceReady) "OK" else "Unavailable")
             append("\nLoopback Card: ").append(loopbackIdx?.let { "Card $it" } ?: "Not detected")
             append(" • tinyplay: ").append(tinyplayPath ?: "Missing")
             append(" • tinymix: ").append(tinymixPath ?: "Missing")
             append("\nHW Mic Controls: ").append(
                 if (micControls.isNotEmpty()) "${micControls.size} detected" else "Managed via AudioPolicy"
             )
+            if (envWarnings.isNotEmpty()) {
+                append("\nEnv Notes: ").append(envWarnings.joinToString(", "))
+            }
         }
 
+        val now = System.currentTimeMillis()
         val caps = RootAudioCapabilities(
             routeMode = mode,
             suBinaryPath = suBin,
             appProcessAvailable = appProcessAvailable,
+            selinuxMode = selinuxMode,
+            binderReady = binderReady,
+            audioServiceReady = audioServiceReady,
             loopbackCardIndex = loopbackIdx,
             tinyplayPath = tinyplayPath,
             tinymixPath = tinymixPath,
             halUplinkControlName = halUplinkControl,
             physicalMicControls = micControls,
+            lastProbeTimestampMs = now,
             summaryLabel = summary,
             diagnosticDetail = detail
         )
         _audioCapabilities.value = caps
+        DiagnosticLogger.info(
+            "ROOT",
+            "Probe complete: mode=${mode.name} su=$suBin selinux=$selinuxMode binder=$binderReady audio=$audioServiceReady loopback=${loopbackIdx ?: "none"} tinyplay=${tinyplayPath != null} tinymix=${tinymixPath != null}"
+        )
         return caps
     }
 

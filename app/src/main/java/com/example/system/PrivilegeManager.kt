@@ -10,7 +10,9 @@ import com.example.data.prefs.AppPreferences
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -19,6 +21,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import rikka.shizuku.Shizuku
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 enum class PrivilegeModePreference(val storageKey: String, val displayLabel: String) {
     AUTO("auto", "Auto-Detect"),
@@ -58,6 +61,17 @@ data class ShizukuServiceStatus(
             isPermissionExplicitlyDenied -> "Permission Denied"
             else -> "Permission Required"
         }
+}
+
+object ShizukuRebindBackoffPolicy {
+    const val MAX_AUTO_REBIND_ATTEMPTS = 4
+    private val delaysMs = longArrayOf(2_000L, 4_500L, 9_000L, 18_000L)
+
+    fun delayMsForAttempt(attemptOneBased: Int): Long {
+        if (attemptOneBased <= 0) return delaysMs.first()
+        val idx = (attemptOneBased - 1).coerceIn(0, delaysMs.lastIndex)
+        return delaysMs[idx]
+    }
 }
 
 object PrivilegeResolutionPolicy {
@@ -143,6 +157,15 @@ class PrivilegeManager(
     private val _isCheckingStartup = MutableStateFlow(true)
     val isCheckingStartup: StateFlow<Boolean> = _isCheckingStartup.asStateFlow()
 
+    private val _shizukuRebindState = MutableStateFlow("Idle")
+    val shizukuRebindState: StateFlow<String> = _shizukuRebindState.asStateFlow()
+
+    private val _isRebindingShizuku = MutableStateFlow(false)
+    val isRebindingShizuku: StateFlow<Boolean> = _isRebindingShizuku.asStateFlow()
+
+    private val rebindAttempts = AtomicInteger(0)
+    private var rebindJob: Job? = null
+
     @Volatile
     private var shellService: IShizukuShellService? = null
 
@@ -166,6 +189,10 @@ class PrivilegeManager(
             pendingServiceBind?.complete(stub)
             pendingServiceBind = null
             if (stub != null) {
+                rebindJob?.cancel()
+                rebindJob = null
+                rebindAttempts.set(0)
+                _isRebindingShizuku.value = false
                 val uid = runCatching { stub.probeUid() }.getOrNull()
                 _shizukuStatus.value = _shizukuStatus.value.copy(
                     isRunning = true,
@@ -173,6 +200,8 @@ class PrivilegeManager(
                     isPermissionExplicitlyDenied = false,
                     shizukuUid = uid
                 )
+                _shizukuRebindState.value = "Connected (UID ${uid ?: 2000})"
+                DiagnosticLogger.ok("SHIZUKU", "UserService connected (uid=${uid ?: 2000})")
                 recomputeActiveBackend()
             }
         }
@@ -181,13 +210,31 @@ class PrivilegeManager(
             shellService = null
             pendingServiceBind?.complete(null)
             pendingServiceBind = null
+            DiagnosticLogger.warn("SHIZUKU", "UserService disconnected — scheduling auto-rebind")
             refreshShizukuStatusPassively()
+            scheduleAutoRebind("Service disconnected")
         }
     }
 
     private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
         if (disposed.get()) return@OnBinderReceivedListener
-        refreshShizukuStatusPassively()
+        DiagnosticLogger.info("SHIZUKU", "Binder received from Shizuku daemon")
+        scope.launch(Dispatchers.IO) {
+            refreshShizukuStatusPassivelyInternal()
+            val status = _shizukuStatus.value
+            if (status.isRunning && status.isPermissionGranted) {
+                rebindAttempts.set(0)
+                val bound = bindShizukuShellServiceIfReady()
+                if (bound != null) {
+                    _shizukuRebindState.value = "Connected (UID ${status.shizukuUid ?: 2000})"
+                } else {
+                    scheduleAutoRebind("Binder received, awaiting shell service")
+                }
+            } else if (status.isRunning) {
+                _shizukuRebindState.value = "Permission Required"
+            }
+            recomputeActiveBackend()
+        }
     }
 
     private val binderDeadListener = Shizuku.OnBinderDeadListener {
@@ -201,7 +248,9 @@ class PrivilegeManager(
             isPermissionExplicitlyDenied = false,
             shizukuUid = null
         )
+        DiagnosticLogger.warn("SHIZUKU", "Shizuku binder died (possible OEM background kill)")
         recomputeActiveBackend()
+        scheduleAutoRebind("Binder dead")
     }
 
     private val permissionResultListener = Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
@@ -214,9 +263,19 @@ class PrivilegeManager(
             shizukuUid = if (granted) runCatching { Shizuku.getUid() }.getOrNull() else null
         )
         if (granted) {
+            DiagnosticLogger.ok("SHIZUKU", "Shizuku permission granted")
+            rebindAttempts.set(0)
             scope.launch(Dispatchers.IO) {
-                bindShizukuShellServiceIfReady()
+                val svc = bindShizukuShellServiceIfReady()
+                _shizukuRebindState.value = if (svc != null) {
+                    "Connected (UID ${_shizukuStatus.value.shizukuUid ?: 2000})"
+                } else {
+                    "Permission Granted (Binding...)"
+                }
             }
+        } else {
+            DiagnosticLogger.warn("SHIZUKU", "Shizuku permission denied by user")
+            _shizukuRebindState.value = "Permission Denied"
         }
         recomputeActiveBackend()
     }
@@ -414,11 +473,179 @@ class PrivilegeManager(
                 val output = raw.substring(newlineIdx + 1)
                 Pair(exitCode, output)
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            shellService = null
+            DiagnosticLogger.warn("SHIZUKU", "Execution lost connection: ${t.message ?: t.javaClass.simpleName}")
+            refreshShizukuStatusPassivelyInternal()
+            recomputeActiveBackend()
+            scheduleAutoRebind("Command connection lost")
+            Pair(-1, "Shizuku connection lost during execution")
+        }
+    }
+
+    fun isShizukuUserServiceBound(): Boolean {
+        val svc = shellService ?: return false
+        return runCatching { svc.asBinder().pingBinder() }.getOrDefault(false)
+    }
+
+    suspend fun pingShizukuHeartbeat(): Boolean = withContext(Dispatchers.IO) {
+        val statusBefore = _shizukuStatus.value
+        val running = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+        if (!running) {
             shellService = null
             refreshShizukuStatusPassivelyInternal()
             recomputeActiveBackend()
-            Pair(-1, "Shizuku connection lost during execution")
+            if (shouldAttemptAutoRebind()) {
+                DiagnosticLogger.warn("KEEPALIVE", "Heartbeat detected Shizuku offline — auto-rebind triggered")
+                scheduleAutoRebind("Heartbeat ping failed")
+            }
+            return@withContext false
+        }
+
+        val granted = runCatching {
+            !Shizuku.isPreV11() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+        }.getOrDefault(false)
+
+        if (!granted) {
+            refreshShizukuStatusPassivelyInternal()
+            recomputeActiveBackend()
+            _shizukuRebindState.value = if (_shizukuStatus.value.isPermissionExplicitlyDenied) {
+                "Permission Denied"
+            } else {
+                "Permission Required"
+            }
+            return@withContext false
+        }
+
+        if (!isShizukuUserServiceBound()) {
+            val rebound = bindShizukuShellServiceIfReady()
+            if (rebound == null) {
+                _shizukuRebindState.value = "Disconnected — Tap to Retry"
+                return@withContext false
+            }
+            DiagnosticLogger.ok("KEEPALIVE", "Heartbeat rebound Shizuku UserService")
+        }
+
+        if (!statusBefore.isRunning || !statusBefore.isPermissionGranted) {
+            refreshShizukuStatusPassivelyInternal()
+            recomputeActiveBackend()
+        }
+        val uid = _shizukuStatus.value.shizukuUid ?: runCatching { Shizuku.getUid() }.getOrNull()
+        _shizukuRebindState.value = "Connected (UID ${uid ?: 2000})"
+        true
+    }
+
+    suspend fun retryShizukuBindNow(): Boolean = withContext(Dispatchers.IO) {
+        rebindJob?.cancel()
+        rebindJob = null
+        rebindAttempts.set(0)
+        _isRebindingShizuku.value = true
+        _shizukuRebindState.value = "Retrying Shizuku..."
+        DiagnosticLogger.info("SHIZUKU", "Manual Tap-to-Retry recovery started")
+        try {
+            refreshShizukuStatusPassivelyInternal()
+            val status = _shizukuStatus.value
+            if (!status.isRunning) {
+                _shizukuRebindState.value = "Service Stopped — Tap to Retry"
+                DiagnosticLogger.warn("SHIZUKU", "Manual retry: Shizuku daemon is not running")
+                recomputeActiveBackend()
+                return@withContext false
+            }
+            if (!status.isPermissionGranted) {
+                _shizukuRebindState.value = if (status.isPermissionExplicitlyDenied) {
+                    "Permission Denied"
+                } else {
+                    "Permission Required"
+                }
+                DiagnosticLogger.warn("SHIZUKU", "Manual retry: Shizuku permission not granted")
+                recomputeActiveBackend()
+                return@withContext false
+            }
+            val service = bindShizukuShellServiceIfReady()
+            recomputeActiveBackend()
+            if (service != null) {
+                val uid = runCatching { service.probeUid() }.getOrNull() ?: status.shizukuUid ?: 2000
+                _shizukuRebindState.value = "Connected (UID $uid)"
+                DiagnosticLogger.ok("SHIZUKU", "Manual retry succeeded (UID $uid)")
+                true
+            } else {
+                _shizukuRebindState.value = "Disconnected — Tap to Retry"
+                DiagnosticLogger.warn("SHIZUKU", "Manual retry failed to bind UserService")
+                false
+            }
+        } finally {
+            _isRebindingShizuku.value = false
+        }
+    }
+
+    suspend fun probeShizukuShell(): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        DiagnosticLogger.info("SHIZUKU", "Re-probing Shizuku shell backend...")
+        val bound = retryShizukuBindNow()
+        if (!bound) {
+            return@withContext false to _shizukuRebindState.value
+        }
+        val (code, out) = executeViaShizuku("id -u && getenforce 2>/dev/null || echo Unknown")
+        if (code == 0) {
+            val lines = out.lines().map { it.trim() }.filter { it.isNotEmpty() }
+            val uid = lines.firstOrNull() ?: "2000"
+            val selinux = lines.getOrNull(1)?.let { RootAudioParser.parseSelinuxMode(it) } ?: "Unknown"
+            val msg = "Shizuku Shell Active (uid=$uid, SELinux=$selinux)"
+            DiagnosticLogger.ok("SHIZUKU", "Re-probe OK: $msg")
+            true to msg
+        } else {
+            val msg = "Shizuku Shell probe failed: ${out.trim().ifEmpty { "code=$code" }}"
+            DiagnosticLogger.warn("SHIZUKU", msg)
+            false to msg
+        }
+    }
+
+    private fun shouldAttemptAutoRebind(): Boolean {
+        val pref = _modePreference.value
+        return pref == PrivilegeModePreference.SHIZUKU ||
+            (pref == PrivilegeModePreference.AUTO && !rootChecker.isRootGranted)
+    }
+
+    private fun scheduleAutoRebind(reason: String) {
+        if (disposed.get() || !shouldAttemptAutoRebind()) return
+        if (rebindJob?.isActive == true) return
+        val attempt = rebindAttempts.incrementAndGet()
+        if (attempt > ShizukuRebindBackoffPolicy.MAX_AUTO_REBIND_ATTEMPTS) {
+            _isRebindingShizuku.value = false
+            _shizukuRebindState.value = "Disconnected — Tap to Retry"
+            DiagnosticLogger.warn("SHIZUKU", "Auto-rebind paused after $attempt attempts ($reason)")
+            return
+        }
+
+        val delayMs = ShizukuRebindBackoffPolicy.delayMsForAttempt(attempt)
+        _isRebindingShizuku.value = true
+        _shizukuRebindState.value = "Rebinding ($attempt/${ShizukuRebindBackoffPolicy.MAX_AUTO_REBIND_ATTEMPTS})..."
+        DiagnosticLogger.info("SHIZUKU", "Auto-rebind attempt $attempt/${ShizukuRebindBackoffPolicy.MAX_AUTO_REBIND_ATTEMPTS} in ${delayMs}ms ($reason)")
+
+        rebindJob = scope.launch(Dispatchers.IO) {
+            delay(delayMs)
+            if (disposed.get()) return@launch
+            refreshShizukuStatusPassivelyInternal()
+            val status = _shizukuStatus.value
+            if (status.isRunning && status.isPermissionGranted) {
+                val svc = bindShizukuShellServiceIfReady()
+                recomputeActiveBackend()
+                if (svc != null) {
+                    rebindAttempts.set(0)
+                    _isRebindingShizuku.value = false
+                    _shizukuRebindState.value = "Connected (UID ${status.shizukuUid ?: 2000})"
+                    DiagnosticLogger.ok("SHIZUKU", "Auto-rebind succeeded on attempt $attempt")
+                    return@launch
+                }
+            }
+            _isRebindingShizuku.value = false
+            recomputeActiveBackend()
+            if (attempt < ShizukuRebindBackoffPolicy.MAX_AUTO_REBIND_ATTEMPTS) {
+                rebindJob = null
+                scheduleAutoRebind("Retry after $reason")
+            } else {
+                _shizukuRebindState.value = "Disconnected — Tap to Retry"
+                DiagnosticLogger.warn("SHIZUKU", "Auto-rebind exhausted — awaiting manual Tap to Retry")
+            }
         }
     }
 
@@ -479,6 +706,8 @@ class PrivilegeManager(
 
     fun dispose() {
         if (!disposed.compareAndSet(false, true)) return
+        rebindJob?.cancel()
+        rebindJob = null
         if (listenersRegistered.compareAndSet(true, false)) {
             runCatching { Shizuku.removeBinderReceivedListener(binderReceivedListener) }
             runCatching { Shizuku.removeBinderDeadListener(binderDeadListener) }
