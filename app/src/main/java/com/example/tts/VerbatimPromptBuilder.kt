@@ -57,7 +57,6 @@ object VerbatimPromptBuilder {
             clean.contains("as an ai") ||
             clean.contains("unable to") ||
             clean.contains("policy") ||
-            clean.contains("refuse") ||
-            clean.length > 0
+            clean.contains("refuse")
     }
 }

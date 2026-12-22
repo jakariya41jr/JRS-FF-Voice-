@@ -2,24 +2,41 @@ package com.example.tts
 
 import android.util.Base64
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.IOException
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
 import java.net.URL
+import java.net.UnknownHostException
 
 /**
  * Pure-Kotlin HTTPS client for Google Gemini BYOK Text-to-Speech.
- * - Connects directly to https://generativelanguage.googleapis.com (zero JRS server proxy).
- * - Sends user API key strictly via the `x-goog-api-key` header (never in URL query params).
- * - Auto-detects the best audio-capable Gemini TTS model for the user's key.
+ *
+ * Key design fixes:
+ * - Connects directly to https://generativelanguage.googleapis.com/v1beta (zero proxy).
+ * - Sends the user's API key strictly in the `x-goog-api-key` header (never in URL query params).
+ * - "Test Key" performs ONE single lightweight `GET /v1beta/models` call (NO burst synthesis probes)
+ *   so key validation is fast, consumes zero audio tokens, and is completely separated from TTS synthesis.
+ * - Maps HTTP status codes strictly (400 / 401 / 403 / 404 / 429 / 5xx) using structured JSON `error.status`
+ *   and `error.message` — never falsely reporting "429 Quota Exceeded" on 400/403/404/500 responses.
+ * - Retries ONLY transient network/5xx errors with exponential backoff (never burst-retries 4xx/429).
+ * - Supports current Gemini TTS models (`gemini-3.8-flash-tts`, `gemini-3.8-flash-lite-tts`,
+ *   `gemini-3.1-flash-tts*`, `gemini-2.5-flash-preview-tts`, etc.) and excludes text-only models.
+ * - Uses clean official TTS `generateContent` payloads without incompatible `systemInstruction` or
+ *   forced `temperature: 0.0` parameters that trigger HTTP 400/500 or 0-token outputs on TTS endpoints.
  */
 class GeminiTtsClient {
 
+    /**
+     * Validates the user's API key and auto-detects the best available Gemini TTS model
+     * from a SINGLE lightweight `GET /v1beta/models` call (zero burst `generateContent` probes).
+     */
     suspend fun detectAndTestBestModel(apiKey: String): TtsKeyTestState = withContext(Dispatchers.IO) {
         val cleanKey = apiKey.trim()
         if (cleanKey.isEmpty()) {
@@ -29,66 +46,50 @@ class GeminiTtsClient {
             )
         }
 
-        val listResult = fetchModelCandidates(cleanKey)
-        if (listResult is ModelListResult.Error) {
-            return@withContext TtsKeyTestState.Invalid(
-                errorKind = listResult.errorKind,
-                message = listResult.message
-            )
-        }
+        val startMs = System.currentTimeMillis()
+        val listResult = fetchModelCandidatesWithRetry(cleanKey)
+        val latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
 
-        val discovered = (listResult as ModelListResult.Success).candidates
-        val orderedPool = buildCandidatePool(discovered)
-        if (orderedPool.isEmpty()) {
-            return@withContext TtsKeyTestState.Invalid(
-                errorKind = GeminiErrorKind.MODEL_UNAVAILABLE,
-                message = "এই Key দিয়ে অডিও-সক্ষম কোনো Gemini মডেল পাওয়া যায়নি।"
-            )
-        }
-
-        var lastFailure: GeminiSynthesisResult.Failure? = null
-        val probeModels = orderedPool.take(MAX_PROBE_CANDIDATES)
-        for (modelId in probeModels) {
-            val probeResult = callGenerateAudio(
-                apiKey = cleanKey,
-                modelId = modelId,
-                sanitizedText = VerbatimPromptBuilder.buildProbeText(),
-                profile = TtsVoiceProfile.GIRL_JANNAT,
-                includeSystemInstruction = true
-            )
-            when (probeResult) {
-                is GeminiSynthesisResult.AudioReady -> {
-                    val remaining = orderedPool.filter { it != modelId }.take(4)
-                    return@withContext TtsKeyTestState.Valid(
-                        modelId = modelId,
-                        engineLabel = formatEngineLabel(modelId),
-                        latencyMs = probeResult.latencyMs,
-                        fallbackCandidates = remaining
+        when (listResult) {
+            is ModelListResult.Error -> {
+                TtsKeyTestState.Invalid(
+                    errorKind = listResult.errorKind,
+                    message = listResult.message,
+                    httpCode = listResult.httpCode
+                )
+            }
+            is ModelListResult.Success -> {
+                val sorted = listResult.candidates.sortedByDescending { it.score }
+                val primary = sorted.firstOrNull()
+                if (primary != null) {
+                    val fallbacks = sorted.drop(1).map { it.modelId }.take(4)
+                    TtsKeyTestState.Valid(
+                        modelId = primary.modelId,
+                        engineLabel = formatEngineLabel(primary.modelId),
+                        latencyMs = latencyMs,
+                        fallbackCandidates = fallbacks,
+                        modelWarning = null
                     )
-                }
-                is GeminiSynthesisResult.Failure -> {
-                    lastFailure = probeResult
-                    // Fail fast on auth or quota exhaustion across the project
-                    if (probeResult.errorKind == GeminiErrorKind.INVALID_KEY ||
-                        probeResult.errorKind == GeminiErrorKind.QUOTA_EXCEEDED
-                    ) {
-                        return@withContext TtsKeyTestState.Invalid(
-                            errorKind = probeResult.errorKind,
-                            message = probeResult.message
-                        )
-                    }
+                } else {
+                    // API Key IS valid (HTTP 200), just no dedicated TTS model listed in /models.
+                    // Never mask a valid key as invalid or 429!
+                    TtsKeyTestState.Valid(
+                        modelId = null,
+                        engineLabel = "Key Valid (No Dedicated TTS Model Listed)",
+                        latencyMs = latencyMs,
+                        fallbackCandidates = emptyList(),
+                        modelWarning = "আপনার API Key টি সঠিক (HTTP 200), তবে এই অ্যাকাউন্টের মডেল লিস্টে কোনো ডেডিকেটেড TTS মডেল পাওয়া যায়নি। Offline Android TTS Fallback চালু রাখতে পারেন।"
+                    )
                 }
             }
         }
-
-        val finalError = lastFailure
-        TtsKeyTestState.Invalid(
-            errorKind = finalError?.errorKind ?: GeminiErrorKind.MODEL_UNAVAILABLE,
-            message = finalError?.message
-                ?: "অডিও আউটপুট দিতে সক্ষম কোনো Gemini মডেল পাওয়া যায়নি।"
-        )
     }
 
+    /**
+     * Generates verbatim speech audio from a single selected Gemini TTS model.
+     * Falls back to at most ONE alternative TTS model only on 404 (not found) or 400 (schema mismatch).
+     * Never loops across multiple models on 401/403/429.
+     */
     suspend fun synthesizeVerbatim(
         apiKey: String,
         preferredModel: String?,
@@ -112,57 +113,36 @@ class GeminiTtsClient {
             )
         }
 
-        val candidates = buildList {
-            if (!preferredModel.isNullOrBlank()) add(preferredModel.trim())
-            fallbackModels.forEach { if (it.isNotBlank()) add(it.trim()) }
-            DEFAULT_TTS_PRIORITY.forEach { add(it) }
-        }.distinct().take(4)
+        val candidates = buildSynthesisModelOrder(preferredModel, fallbackModels)
+        if (candidates.isEmpty()) {
+            return@withContext GeminiSynthesisResult.Failure(
+                errorKind = GeminiErrorKind.MODEL_UNAVAILABLE,
+                message = "কোনো Gemini TTS মডেল সেট করা নেই। Settings-এ গিয়ে 'Test Key' দিন।"
+            )
+        }
 
         var lastFailure: GeminiSynthesisResult.Failure? = null
-        for (modelId in candidates) {
-            // Attempt 1: strict systemInstruction + user verbatim text
-            val first = callGenerateAudio(
+        // Strict cap: try primary model, and at most ONE fallback only on 404/400 incompatibility.
+        for ((index, modelId) in candidates.take(MAX_SYNTH_MODEL_ATTEMPTS).withIndex()) {
+            val result = callGenerateAudioWithRetry(
                 apiKey = cleanKey,
                 modelId = modelId,
                 sanitizedText = sanitizedText,
-                profile = profile,
-                includeSystemInstruction = true
+                profile = profile
             )
-            if (first is GeminiSynthesisResult.AudioReady) {
-                return@withContext first
+            if (result is GeminiSynthesisResult.AudioReady) {
+                return@withContext result
             }
 
-            val failure1 = first as GeminiSynthesisResult.Failure
-            if (failure1.errorKind == GeminiErrorKind.INVALID_KEY ||
-                failure1.errorKind == GeminiErrorKind.QUOTA_EXCEEDED
-            ) {
-                return@withContext failure1
-            }
+            val failure = result as GeminiSynthesisResult.Failure
+            lastFailure = failure
 
-            // Attempt 2 (safe retry): combined verbatim prompt for TTS models rejecting systemInstruction
-            // or transient text-only output
-            if (failure1.httpCode == 400 ||
-                failure1.errorKind == GeminiErrorKind.TEXT_ONLY_OR_REFUSAL
-            ) {
-                val retry = callGenerateAudio(
-                    apiKey = cleanKey,
-                    modelId = modelId,
-                    sanitizedText = sanitizedText,
-                    profile = profile,
-                    includeSystemInstruction = false
+            val canTryNextModel = index == 0 && (
+                failure.errorKind == GeminiErrorKind.MODEL_UNAVAILABLE ||
+                    failure.errorKind == GeminiErrorKind.BAD_REQUEST
                 )
-                if (retry is GeminiSynthesisResult.AudioReady) {
-                    return@withContext retry
-                }
-                val failure2 = retry as GeminiSynthesisResult.Failure
-                if (failure2.errorKind == GeminiErrorKind.INVALID_KEY ||
-                    failure2.errorKind == GeminiErrorKind.QUOTA_EXCEEDED
-                ) {
-                    return@withContext failure2
-                }
-                lastFailure = failure2
-            } else {
-                lastFailure = failure1
+            if (!canTryNextModel) {
+                return@withContext failure
             }
         }
 
@@ -174,10 +154,35 @@ class GeminiTtsClient {
 
     private sealed class ModelListResult {
         data class Success(val candidates: List<GeminiModelCandidate>) : ModelListResult()
-        data class Error(val errorKind: GeminiErrorKind, val message: String) : ModelListResult()
+        data class Error(
+            val errorKind: GeminiErrorKind,
+            val message: String,
+            val httpCode: Int = 0
+        ) : ModelListResult()
     }
 
-    private fun fetchModelCandidates(apiKey: String): ModelListResult {
+    private suspend fun fetchModelCandidatesWithRetry(apiKey: String): ModelListResult {
+        var lastError: ModelListResult.Error? = null
+        for (attempt in 0..MAX_TRANSIENT_RETRIES) {
+            val outcome = fetchModelCandidatesOnce(apiKey)
+            if (outcome is ModelListResult.Success) return outcome
+
+            val err = outcome as ModelListResult.Error
+            lastError = err
+
+            val shouldRetry = isTransientError(err.errorKind, err.httpCode) &&
+                attempt < MAX_TRANSIENT_RETRIES
+            if (!shouldRetry) return err
+
+            delay(backoffDelayMs(attempt))
+        }
+        return lastError ?: ModelListResult.Error(
+            GeminiErrorKind.UNKNOWN,
+            "Gemini সার্ভারে কানেক্ট করা যায়নি।"
+        )
+    }
+
+    private fun fetchModelCandidatesOnce(apiKey: String): ModelListResult {
         val conn = runCatching {
             (URL("$BASE_API_URL/models").openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
@@ -186,10 +191,10 @@ class GeminiTtsClient {
                 setRequestProperty("x-goog-api-key", apiKey)
                 setRequestProperty("Accept", "application/json")
             }
-        }.getOrElse {
+        }.getOrElse { t ->
             return ModelListResult.Error(
-                GeminiErrorKind.NETWORK_TIMEOUT,
-                "Gemini সার্ভারে কানেক্ট করা যায়নি।"
+                errorKind = GeminiErrorKind.NETWORK_TIMEOUT,
+                message = "Gemini সার্ভারে কানেক্ট করা যায়নি (${t.javaClass.simpleName})।"
             )
         }
 
@@ -197,8 +202,8 @@ class GeminiTtsClient {
             val code = conn.responseCode
             val body = readResponseBody(conn, code)
             if (code !in 200..299) {
-                val mapped = mapHttpError(code, body)
-                return ModelListResult.Error(mapped.first, mapped.second)
+                val (kind, msg) = mapHttpError(code, body)
+                return ModelListResult.Error(kind, msg, httpCode = code)
             }
             val parsed = parseModelListJson(body)
             ModelListResult.Success(parsed)
@@ -206,6 +211,16 @@ class GeminiTtsClient {
             ModelListResult.Error(
                 GeminiErrorKind.NETWORK_TIMEOUT,
                 "নেটওয়ার্ক টাইমআউট হয়েছে। ইন্টারনেট সংযোগ চেক করুন।"
+            )
+        } catch (_: UnknownHostException) {
+            ModelListResult.Error(
+                GeminiErrorKind.NETWORK_TIMEOUT,
+                "ইন্টারনেট সংযোগ বা DNS পাওয়া যায়নি।"
+            )
+        } catch (t: IOException) {
+            ModelListResult.Error(
+                GeminiErrorKind.NETWORK_TIMEOUT,
+                "নেটওয়ার্ক সমস্যা: ${t.javaClass.simpleName}"
             )
         } catch (t: Throwable) {
             ModelListResult.Error(
@@ -217,24 +232,58 @@ class GeminiTtsClient {
         }
     }
 
-    private fun callGenerateAudio(
+    private suspend fun callGenerateAudioWithRetry(
         apiKey: String,
         modelId: String,
         sanitizedText: String,
-        profile: TtsVoiceProfile,
-        includeSystemInstruction: Boolean
+        profile: TtsVoiceProfile
+    ): GeminiSynthesisResult {
+        var lastFailure: GeminiSynthesisResult.Failure? = null
+        for (attempt in 0..MAX_TRANSIENT_RETRIES) {
+            val outcome = callGenerateAudioOnce(
+                apiKey = apiKey,
+                modelId = modelId,
+                sanitizedText = sanitizedText,
+                profile = profile
+            )
+            if (outcome is GeminiSynthesisResult.AudioReady) return outcome
+
+            val fail = outcome as GeminiSynthesisResult.Failure
+            lastFailure = fail
+
+            val shouldRetry = isTransientError(fail.errorKind, fail.httpCode) &&
+                attempt < MAX_TRANSIENT_RETRIES
+            if (!shouldRetry) return fail
+
+            delay(backoffDelayMs(attempt))
+        }
+        return lastFailure ?: GeminiSynthesisResult.Failure(
+            errorKind = GeminiErrorKind.SERVER_ERROR,
+            message = "Gemini TTS সার্ভার থেকে রেসপন্স পাওয়া যায়নি।"
+        )
+    }
+
+    private fun callGenerateAudioOnce(
+        apiKey: String,
+        modelId: String,
+        sanitizedText: String,
+        profile: TtsVoiceProfile
     ): GeminiSynthesisResult {
         val cleanModel = modelId.removePrefix("models/").trim()
         if (cleanModel.isEmpty() || !MODEL_ID_REGEX.matches(cleanModel)) {
             return GeminiSynthesisResult.Failure(
                 errorKind = GeminiErrorKind.MODEL_UNAVAILABLE,
-                message = "অবৈধ মডেল নাম।"
+                message = "অবৈধ মডেল নাম: $cleanModel"
             )
         }
 
         val startMs = System.currentTimeMillis()
         val endpoint = "$BASE_API_URL/models/$cleanModel:generateContent"
-        val payload = buildGeneratePayload(sanitizedText, profile, includeSystemInstruction)
+        val payloadJson = buildGeneratePayloadJson(
+            modelId = cleanModel,
+            sanitizedText = sanitizedText,
+            profile = profile
+        )
 
         val conn = runCatching {
             (URL(endpoint).openConnection() as HttpURLConnection).apply {
@@ -246,16 +295,16 @@ class GeminiTtsClient {
                 setRequestProperty("Content-Type", "application/json; charset=UTF-8")
                 setRequestProperty("Accept", "application/json")
             }
-        }.getOrElse {
+        }.getOrElse { t ->
             return GeminiSynthesisResult.Failure(
                 errorKind = GeminiErrorKind.NETWORK_TIMEOUT,
-                message = "Gemini API কানেকশন ব্যর্থ হয়েছে।"
+                message = "Gemini API কানেকশন ব্যর্থ (${t.javaClass.simpleName})।"
             )
         }
 
         return try {
             OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
-                writer.write(payload.toString())
+                writer.write(payloadJson)
                 writer.flush()
             }
             val code = conn.responseCode
@@ -263,7 +312,7 @@ class GeminiTtsClient {
             val latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
 
             if (code !in 200..299) {
-                val (kind, msg) = mapHttpError(code, body)
+                val (kind, msg) = mapHttpError(code, body, modelId = cleanModel)
                 return GeminiSynthesisResult.Failure(
                     errorKind = kind,
                     message = msg,
@@ -275,68 +324,25 @@ class GeminiTtsClient {
         } catch (_: SocketTimeoutException) {
             GeminiSynthesisResult.Failure(
                 errorKind = GeminiErrorKind.NETWORK_TIMEOUT,
-                message = "Gemini রেসপন্স টাইমআউট হয়েছে।"
+                message = "Gemini রেসপন্স টাইমআউট হয়েছে। আবার চেষ্টা করুন।"
+            )
+        } catch (_: UnknownHostException) {
+            GeminiSynthesisResult.Failure(
+                errorKind = GeminiErrorKind.NETWORK_TIMEOUT,
+                message = "ইন্টারনেট সংযোগ বা DNS পাওয়া যায়নি।"
+            )
+        } catch (t: IOException) {
+            GeminiSynthesisResult.Failure(
+                errorKind = GeminiErrorKind.NETWORK_TIMEOUT,
+                message = "নেটওয়ার্ক এরর: ${t.javaClass.simpleName}"
             )
         } catch (t: Throwable) {
             GeminiSynthesisResult.Failure(
                 errorKind = GeminiErrorKind.UNKNOWN,
-                message = "নেটওয়ার্ক এরর: ${t.javaClass.simpleName}"
+                message = "অডিও জেনারেশন এরর: ${t.javaClass.simpleName}"
             )
         } finally {
             runCatching { conn.disconnect() }
-        }
-    }
-
-    private fun buildGeneratePayload(
-        sanitizedText: String,
-        profile: TtsVoiceProfile,
-        includeSystemInstruction: Boolean
-    ): JSONObject {
-        val userText = if (includeSystemInstruction) {
-            VerbatimPromptBuilder.buildVerbatimUserPrompt(sanitizedText)
-        } else {
-            VerbatimPromptBuilder.buildCombinedVerbatimPrompt(profile, sanitizedText)
-        }
-
-        val contents = JSONArray().put(
-            JSONObject().apply {
-                put("role", "user")
-                put(
-                    "parts",
-                    JSONArray().put(JSONObject().put("text", userText))
-                )
-            }
-        )
-
-        val generationConfig = JSONObject().apply {
-            put("responseModalities", JSONArray().put("AUDIO"))
-            put("temperature", 0.0)
-            put(
-                "speechConfig",
-                JSONObject().put(
-                    "voiceConfig",
-                    JSONObject().put(
-                        "prebuiltVoiceConfig",
-                        JSONObject().put("voiceName", profile.geminiVoiceName)
-                    )
-                )
-            )
-        }
-
-        return JSONObject().apply {
-            if (includeSystemInstruction) {
-                put(
-                    "systemInstruction",
-                    JSONObject().put(
-                        "parts",
-                        JSONArray().put(
-                            JSONObject().put("text", VerbatimPromptBuilder.buildSystemInstruction(profile))
-                        )
-                    )
-                )
-            }
-            put("contents", contents)
-            put("generationConfig", generationConfig)
         }
     }
 
@@ -363,7 +369,7 @@ class GeminiTtsClient {
             } else {
                 GeminiSynthesisResult.Failure(
                     errorKind = GeminiErrorKind.EMPTY_AUDIO,
-                    message = "Gemini কোনো অডিও রেসপন্স পাঠায়নি।"
+                    message = "Gemini ($modelId) কোনো অডিও আউটপুট পাঠায়নি (0 tokens)।"
                 )
             }
         }
@@ -413,15 +419,15 @@ class GeminiTtsClient {
             }
         }
 
-        return if (VerbatimPromptBuilder.looksLikeRefusalOrChatter(textOnlyCollector.toString())) {
+        return if (textOnlyCollector.isNotBlank()) {
             GeminiSynthesisResult.Failure(
                 errorKind = GeminiErrorKind.TEXT_ONLY_OR_REFUSAL,
-                message = "Gemini অডিওর বদলে শুধু টেক্সট রেসপন্স দিয়েছে।"
+                message = "মডেল ($modelId) অডিওর বদলে শুধু টেক্সট দিয়েছে। Settings-এ 'Test Key' দিয়ে TTS মডেল সিলেক্ট করুন।"
             )
         } else {
             GeminiSynthesisResult.Failure(
                 errorKind = GeminiErrorKind.EMPTY_AUDIO,
-                message = "Gemini থেকে খালি বা অকার্যকর অডিও এসেছে।"
+                message = "Gemini ($modelId) থেকে খালি অডিও রেসপন্স এসেছে (0 audio bytes)।"
             )
         }
     }
@@ -439,17 +445,100 @@ class GeminiTtsClient {
         private const val CONNECT_TIMEOUT_MS = 10_000
         private const val READ_TIMEOUT_MS = 12_000
         private const val SYNTH_READ_TIMEOUT_MS = 22_000
-        private const val MAX_PROBE_CANDIDATES = 5
+        private const val MAX_TRANSIENT_RETRIES = 2
+        private const val MAX_SYNTH_MODEL_ATTEMPTS = 2
         private const val MIN_VALID_AUDIO_BYTES = 128
 
         private val MODEL_ID_REGEX = Regex("^[a-zA-Z0-9._-]+$")
 
         val DEFAULT_TTS_PRIORITY: List<String> = listOf(
+            "gemini-3.8-flash-tts",
+            "gemini-3.8-flash-lite-tts",
+            "gemini-3.1-flash-tts-preview",
             "gemini-2.5-flash-preview-tts",
-            "gemini-2.5-pro-preview-tts",
-            "gemini-2.5-flash",
-            "gemini-2.5-pro"
+            "gemini-2.5-pro-preview-tts"
         )
+
+        fun isTransientError(kind: GeminiErrorKind, httpCode: Int): Boolean {
+            if (httpCode in setOf(500, 502, 503, 504)) return true
+            return kind == GeminiErrorKind.SERVER_ERROR || kind == GeminiErrorKind.NETWORK_TIMEOUT
+        }
+
+        fun backoffDelayMs(attempt: Int): Long {
+            return when (attempt) {
+                0 -> 600L
+                1 -> 1400L
+                else -> 2200L
+            }
+        }
+
+        /**
+         * Builds the official Gemini REST `generateContent` JSON payload for TTS.
+         * - For dedicated `*-tts` models: sends exact sanitized transcript WITHOUT `systemInstruction`
+         *   or forced `temperature: 0.0` (those fields trigger HTTP 400/500 or 0-token outputs on TTS endpoints,
+         *   and Gemini TTS treats text input natively as a verbatim transcript).
+         * - For non-dedicated `native-audio` models: uses the strict verbatim wrapper prompt without `temperature`.
+         */
+        fun buildGeneratePayloadJson(
+            modelId: String,
+            sanitizedText: String,
+            profile: TtsVoiceProfile
+        ): String {
+            val isDedicatedTtsModel = modelId.contains("tts", ignoreCase = true)
+            val promptText = if (isDedicatedTtsModel) {
+                sanitizedText
+            } else {
+                VerbatimPromptBuilder.buildCombinedVerbatimPrompt(profile, sanitizedText)
+            }
+
+            val contents = JSONArray().put(
+                JSONObject().apply {
+                    put("role", "user")
+                    put(
+                        "parts",
+                        JSONArray().put(JSONObject().put("text", promptText))
+                    )
+                }
+            )
+
+            val generationConfig = JSONObject().apply {
+                put("responseModalities", JSONArray().put("AUDIO"))
+                put(
+                    "speechConfig",
+                    JSONObject().put(
+                        "voiceConfig",
+                        JSONObject().put(
+                            "prebuiltVoiceConfig",
+                            JSONObject().put("voiceName", profile.geminiVoiceName)
+                        )
+                    )
+                )
+            }
+
+            return JSONObject().apply {
+                put("contents", contents)
+                put("generationConfig", generationConfig)
+            }.toString()
+        }
+
+        fun buildSynthesisModelOrder(
+            preferredModel: String?,
+            fallbackModels: List<String>
+        ): List<String> {
+            return buildList {
+                val cleanPref = preferredModel?.removePrefix("models/")?.trim().orEmpty()
+                if (cleanPref.isNotEmpty() && scoreTtsModel(cleanPref) > 0) {
+                    add(cleanPref)
+                }
+                fallbackModels.forEach { raw ->
+                    val clean = raw.removePrefix("models/").trim()
+                    if (clean.isNotEmpty() && scoreTtsModel(clean) > 0) {
+                        add(clean)
+                    }
+                }
+                DEFAULT_TTS_PRIORITY.forEach { add(it) }
+            }.distinct()
+        }
 
         fun formatEngineLabel(modelId: String): String {
             val clean = modelId.removePrefix("models/").trim()
@@ -460,32 +549,82 @@ class GeminiTtsClient {
             }
         }
 
-        fun mapHttpError(httpCode: Int, responseBody: String): Pair<GeminiErrorKind, String> {
-            val lowerBody = responseBody.lowercase()
-            return when {
-                httpCode == 401 || httpCode == 403 ||
-                    lowerBody.contains("api_key_invalid") ||
-                    lowerBody.contains("api key not valid") ||
-                    lowerBody.contains("permission_denied") ->
-                    GeminiErrorKind.INVALID_KEY to "ভুল বা অননুমোদিত Gemini API Key (HTTP $httpCode)।"
+        /**
+         * Pure-Kotlin structured error parser that reads Gemini's standard
+         * `{"error":{"status":"...","message":"..."}}` payload without stub Android `org.json`
+         * dependencies, so it runs identically on Android and JVM unit tests.
+         */
+        fun extractStructuredError(responseBody: String): GeminiApiErrorDetails {
+            val trimmed = responseBody.trim()
+            if (!trimmed.startsWith("{")) return GeminiApiErrorDetails()
 
-                httpCode == 429 || lowerBody.contains("resource_exhausted") || lowerBody.contains("quota") ->
-                    GeminiErrorKind.QUOTA_EXCEEDED to "Gemini কোটা / লিমিট শেষ (429)। পরে আবার চেষ্টা করুন বা Fallback চালু রাখুন।"
+            val statusRegex = Regex(""""status"\s*:\s*"((?:\\.|[^"\\])*)"""")
+            val messageRegex = Regex(""""message"\s*:\s*"((?:\\.|[^"\\])*)"""")
 
-                httpCode == 404 || lowerBody.contains("not found") ->
-                    GeminiErrorKind.MODEL_UNAVAILABLE to "এই মডেলটি এই Key-তে উপলব্ধ নয় (404)।"
+            val status = statusRegex.find(trimmed)?.groupValues?.getOrNull(1).orEmpty()
+                .replace("\\\"", "\"")
+                .trim()
+            val message = messageRegex.find(trimmed)?.groupValues?.getOrNull(1).orEmpty()
+                .replace("\\\"", "\"")
+                .replace("\\n", " ")
+                .trim()
+                .take(180)
+            return GeminiApiErrorDetails(status = status, message = message)
+        }
 
-                httpCode == 400 && lowerBody.contains("api key") ->
-                    GeminiErrorKind.INVALID_KEY to "অবৈধ Gemini API Key ফরম্যাট।"
+        /**
+         * Strict HTTP-code-first error mapper.
+         * Never falsely reports "429 Quota Exceeded" when HTTP status is 400, 403, 404, or 500!
+         */
+        fun mapHttpError(
+            httpCode: Int,
+            responseBody: String,
+            modelId: String? = null
+        ): Pair<GeminiErrorKind, String> {
+            val details = extractStructuredError(responseBody)
+            val statusUpper = details.status.uppercase()
+            val msgLower = details.message.lowercase()
+            val shortDetail = if (details.message.isNotBlank()) " — ${details.message}" else ""
+            val modelTag = if (!modelId.isNullOrBlank()) " ($modelId)" else ""
 
-                httpCode == 400 ->
-                    GeminiErrorKind.MODEL_UNAVAILABLE to "মডেলটি এই অডিও রিকোয়েস্ট সাপোর্ট করে না (400)।"
+            return when (httpCode) {
+                401 -> GeminiErrorKind.INVALID_KEY to
+                    "HTTP 401: ভুল বা অবৈধ Gemini API Key।$shortDetail"
 
-                httpCode in 500..599 ->
-                    GeminiErrorKind.NETWORK_TIMEOUT to "Gemini সার্ভারে সাময়িক সমস্যা (HTTP $httpCode)।"
+                403 -> {
+                    if (msgLower.contains("api key not valid") || statusUpper == "UNAUTHENTICATED") {
+                        GeminiErrorKind.INVALID_KEY to
+                            "HTTP 403: ভুল বা অবৈধ Gemini API Key।$shortDetail"
+                    } else {
+                        GeminiErrorKind.PERMISSION_DENIED to
+                            "HTTP 403: এই API Key-র অনুমতি নেই অথবা Generative Language API চালু নেই।$shortDetail"
+                    }
+                }
 
-                else ->
-                    GeminiErrorKind.UNKNOWN to "Gemini রিকোয়েস্ট ব্যর্থ (HTTP $httpCode)।"
+                400 -> {
+                    if (msgLower.contains("api key not valid") ||
+                        msgLower.contains("api_key_invalid") ||
+                        statusUpper == "UNAUTHENTICATED"
+                    ) {
+                        GeminiErrorKind.INVALID_KEY to
+                            "HTTP 400: অবৈধ Gemini API Key ফরম্যাট বা ভ্যালু।$shortDetail"
+                    } else {
+                        GeminiErrorKind.BAD_REQUEST to
+                            "HTTP 400: অনুরোধ বা অডিও প্যারামিটার গ্রহণ করা হয়নি$modelTag।$shortDetail"
+                    }
+                }
+
+                404 -> GeminiErrorKind.MODEL_UNAVAILABLE to
+                    "HTTP 404: মডেল$modelTag এই API ভার্সনে বা আপনার Key-তে পাওয়া যায়নি।$shortDetail"
+
+                429 -> GeminiErrorKind.QUOTA_EXCEEDED to
+                    "HTTP 429: Gemini রেট লিমিট বা কোটা শেষ। কিছুক্ষণ অপেক্ষা করে আবার চেষ্টা করুন।$shortDetail"
+
+                in 500..599 -> GeminiErrorKind.SERVER_ERROR to
+                    "HTTP $httpCode: Google Gemini সার্ভারে সাময়িক সমস্যা$modelTag। কিছুক্ষণ পর চেষ্টা করুন।"
+
+                else -> GeminiErrorKind.UNKNOWN to
+                    "Gemini রিকোয়েস্ট ব্যর্থ (HTTP $httpCode)$modelTag।$shortDetail"
             }
         }
 
@@ -527,6 +666,11 @@ class GeminiTtsClient {
             return result.sortedByDescending { it.score }
         }
 
+        /**
+         * Scores ONLY genuine audio-output / TTS-capable models.
+         * Explicitly excludes standard text-only models (e.g., `gemini-2.5-flash`, `gemini-2.5-pro`)
+         * because calling them with `responseModalities: ["AUDIO"]` triggers HTTP 400 / 0 output tokens.
+         */
         fun scoreTtsModel(modelId: String): Int {
             val lower = modelId.lowercase()
             if (lower.contains("embedding") ||
@@ -534,33 +678,27 @@ class GeminiTtsClient {
                 lower.contains("veo") ||
                 lower.contains("aqa") ||
                 lower.contains("bison") ||
-                lower.contains("robotics")
+                lower.contains("robotics") ||
+                lower.contains("computer-use") ||
+                lower.contains("thinking") ||
+                lower.contains("transcribe")
             ) {
                 return -1
             }
 
             return when {
-                lower == "gemini-2.5-flash-preview-tts" -> 100
-                lower.contains("flash") && lower.contains("tts") -> 95
-                lower == "gemini-2.5-pro-preview-tts" -> 90
-                lower.contains("tts") -> 88
-                lower.contains("native-audio") -> 70
-                lower == "gemini-2.5-flash" -> 50
-                lower == "gemini-2.5-pro" -> 40
-                lower.startsWith("gemini-2.") && lower.contains("flash") -> 30
+                lower == "gemini-3.8-flash-tts" -> 120
+                lower == "gemini-3.8-flash-lite-tts" -> 115
+                lower.startsWith("gemini-3") && lower.contains("flash") && lower.contains("tts") -> 110
+                lower.startsWith("gemini-3") && lower.contains("tts") -> 105
+                lower == "gemini-2.5-flash-tts" -> 95
+                lower == "gemini-2.5-flash-preview-tts" -> 90
+                lower == "gemini-2.5-pro-tts" -> 85
+                lower == "gemini-2.5-pro-preview-tts" -> 80
+                lower.contains("tts") -> 75
+                lower.contains("native-audio") -> 50
                 else -> -1
             }
-        }
-
-        fun buildCandidatePool(discovered: List<GeminiModelCandidate>): List<String> {
-            val list = LinkedHashSet<String>()
-            discovered.sortedByDescending { it.score }.forEach { list.add(it.modelId) }
-            // Keep official TTS candidates as secondary safety net only if list API omits preview tags
-            if (list.none { it.contains("tts", ignoreCase = true) }) {
-                list.add("gemini-2.5-flash-preview-tts")
-                list.add("gemini-2.5-pro-preview-tts")
-            }
-            return list.toList()
         }
     }
 }

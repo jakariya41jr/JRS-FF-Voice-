@@ -100,13 +100,23 @@ class TtsController(
             _keyTestState.value = result
             when (result) {
                 is TtsKeyTestState.Valid -> {
-                    prefs.saveTtsDetectedModelInfo(
-                        modelId = result.modelId,
-                        engineLabel = result.engineLabel,
-                        fallbackModels = result.fallbackCandidates,
-                        verifiedAtMs = System.currentTimeMillis()
-                    )
-                    _lastUsedEngineBadge.value = result.engineLabel
+                    val detectedId = result.modelId
+                    if (!detectedId.isNullOrBlank()) {
+                        prefs.saveTtsDetectedModelInfo(
+                            modelId = detectedId,
+                            engineLabel = result.engineLabel,
+                            fallbackModels = result.fallbackCandidates,
+                            verifiedAtMs = System.currentTimeMillis()
+                        )
+                        _lastUsedEngineBadge.value = result.engineLabel
+                    } else {
+                        prefs.clearTtsDetectedModelInfo()
+                        _lastUsedEngineBadge.value = if (prefs.ttsAndroidFallbackEnabled.value) {
+                            "Key Valid • Offline TTS Ready"
+                        } else {
+                            "Key Valid • No TTS Model"
+                        }
+                    }
                 }
                 is TtsKeyTestState.Invalid -> {
                     if (result.errorKind == GeminiErrorKind.INVALID_KEY) {

@@ -1092,29 +1092,68 @@ class ExampleUnitTest {
 
     @Test
     fun `gemini tts client scores parses and maps errors cleanly`() {
+        // Current TTS models outrank deprecated/preview models; text-only models are strictly rejected
         assertTrue(
-            com.example.tts.GeminiTtsClient.scoreTtsModel("gemini-2.5-flash-preview-tts") >
-                com.example.tts.GeminiTtsClient.scoreTtsModel("gemini-2.5-flash")
+            com.example.tts.GeminiTtsClient.scoreTtsModel("gemini-3.8-flash-tts") >
+                com.example.tts.GeminiTtsClient.scoreTtsModel("gemini-2.5-flash-preview-tts")
         )
+        assertTrue(com.example.tts.GeminiTtsClient.scoreTtsModel("gemini-3.8-flash-lite-tts") > 0)
+        assertTrue(com.example.tts.GeminiTtsClient.scoreTtsModel("gemini-2.5-flash") < 0)
+        assertTrue(com.example.tts.GeminiTtsClient.scoreTtsModel("gemini-2.5-pro") < 0)
         assertTrue(com.example.tts.GeminiTtsClient.scoreTtsModel("text-embedding-004") < 0)
 
+        // Strict HTTP status mapping: never falsely return QUOTA_EXCEEDED on 400/403/404/500 even if body says "quota"
+        assertEquals(
+            com.example.tts.GeminiErrorKind.BAD_REQUEST,
+            com.example.tts.GeminiTtsClient.mapHttpError(
+                400,
+                """{"error":{"status":"INVALID_ARGUMENT","message":"Field unsupported; see quota docs"}}""",
+                modelId = "gemini-3.8-flash-tts"
+            ).first
+        )
         assertEquals(
             com.example.tts.GeminiErrorKind.INVALID_KEY,
-            com.example.tts.GeminiTtsClient.mapHttpError(401, "API_KEY_INVALID").first
+            com.example.tts.GeminiTtsClient.mapHttpError(
+                400,
+                """{"error":{"status":"INVALID_ARGUMENT","message":"API key not valid. Please pass a valid API key."}}"""
+            ).first
+        )
+        assertEquals(
+            com.example.tts.GeminiErrorKind.INVALID_KEY,
+            com.example.tts.GeminiTtsClient.mapHttpError(401, """{"error":{"status":"UNAUTHENTICATED","message":"Invalid key"}}""").first
+        )
+        assertEquals(
+            com.example.tts.GeminiErrorKind.PERMISSION_DENIED,
+            com.example.tts.GeminiTtsClient.mapHttpError(403, """{"error":{"status":"PERMISSION_DENIED","message":"API disabled; quota unavailable"}}""").first
         )
         assertEquals(
             com.example.tts.GeminiErrorKind.QUOTA_EXCEEDED,
-            com.example.tts.GeminiTtsClient.mapHttpError(429, "RESOURCE_EXHAUSTED").first
+            com.example.tts.GeminiTtsClient.mapHttpError(429, """{"error":{"status":"RESOURCE_EXHAUSTED","message":"Rate limit exceeded"}}""").first
         )
         assertEquals(
             com.example.tts.GeminiErrorKind.MODEL_UNAVAILABLE,
-            com.example.tts.GeminiTtsClient.mapHttpError(404, "not found").first
+            com.example.tts.GeminiTtsClient.mapHttpError(404, """{"error":{"status":"NOT_FOUND","message":"not found"}}""").first
         )
         assertEquals(
-            com.example.tts.GeminiErrorKind.NETWORK_TIMEOUT,
-            com.example.tts.GeminiTtsClient.mapHttpError(503, "unavailable").first
+            com.example.tts.GeminiErrorKind.SERVER_ERROR,
+            com.example.tts.GeminiTtsClient.mapHttpError(500, """{"error":{"status":"INTERNAL","message":"Internal error; check quota"}}""").first
         )
-        assertEquals("Gemini TTS (gemini-2.5-flash-preview-tts)", com.example.tts.GeminiTtsClient.formatEngineLabel("models/gemini-2.5-flash-preview-tts"))
+        assertEquals(
+            com.example.tts.GeminiErrorKind.SERVER_ERROR,
+            com.example.tts.GeminiTtsClient.mapHttpError(503, """{"error":{"status":"UNAVAILABLE","message":"unavailable"}}""").first
+        )
+
+        // Retry policy: transient 5xx/network only — never retry 400/401/403/404/429
+        assertTrue(com.example.tts.GeminiTtsClient.isTransientError(com.example.tts.GeminiErrorKind.SERVER_ERROR, 500))
+        assertTrue(com.example.tts.GeminiTtsClient.isTransientError(com.example.tts.GeminiErrorKind.SERVER_ERROR, 503))
+        assertTrue(com.example.tts.GeminiTtsClient.isTransientError(com.example.tts.GeminiErrorKind.NETWORK_TIMEOUT, 0))
+        assertFalse(com.example.tts.GeminiTtsClient.isTransientError(com.example.tts.GeminiErrorKind.BAD_REQUEST, 400))
+        assertFalse(com.example.tts.GeminiTtsClient.isTransientError(com.example.tts.GeminiErrorKind.INVALID_KEY, 401))
+        assertFalse(com.example.tts.GeminiTtsClient.isTransientError(com.example.tts.GeminiErrorKind.PERMISSION_DENIED, 403))
+        assertFalse(com.example.tts.GeminiTtsClient.isTransientError(com.example.tts.GeminiErrorKind.MODEL_UNAVAILABLE, 404))
+        assertFalse(com.example.tts.GeminiTtsClient.isTransientError(com.example.tts.GeminiErrorKind.QUOTA_EXCEEDED, 429))
+
+        assertEquals("Gemini TTS (gemini-3.8-flash-tts)", com.example.tts.GeminiTtsClient.formatEngineLabel("models/gemini-3.8-flash-tts"))
         assertEquals("Kore", com.example.tts.TtsVoiceProfile.GIRL_JANNAT.geminiVoiceName)
         assertEquals("Orus", com.example.tts.TtsVoiceProfile.BOY_JAKARIYA.geminiVoiceName)
     }

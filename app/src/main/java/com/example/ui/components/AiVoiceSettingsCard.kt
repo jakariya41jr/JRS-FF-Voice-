@@ -381,12 +381,22 @@ fun AiVoiceSettingsCard(
                     AnimatedVisibility(visible = keyTestState is TtsKeyTestState.Valid || keyTestState is TtsKeyTestState.Invalid) {
                         when (keyTestState) {
                             is TtsKeyTestState.Valid -> {
-                                Text(
-                                    text = "Verified (${keyTestState.latencyMs} ms) — Ready for Instant Voice & Overlay.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = EmeraldActive,
-                                    modifier = Modifier.testTag("ai_key_test_message")
-                                )
+                                if (keyTestState.modelId != null) {
+                                    Text(
+                                        text = "API Key Valid (${keyTestState.latencyMs} ms) — Auto-detected ${keyTestState.modelId}.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = EmeraldActive,
+                                        modifier = Modifier.testTag("ai_key_test_message")
+                                    )
+                                } else {
+                                    Text(
+                                        text = keyTestState.modelWarning
+                                            ?: "API Key Valid (${keyTestState.latencyMs} ms), no dedicated TTS model listed.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = AmberHighlight,
+                                        modifier = Modifier.testTag("ai_key_test_message")
+                                    )
+                                }
                             }
                             is TtsKeyTestState.Invalid -> {
                                 Text(

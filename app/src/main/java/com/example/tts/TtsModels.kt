@@ -48,8 +48,11 @@ enum class TtsEngineType(val displayLabel: String) {
 enum class GeminiErrorKind {
     MISSING_KEY,
     INVALID_KEY,
+    PERMISSION_DENIED,
+    BAD_REQUEST,
     QUOTA_EXCEEDED,
     NETWORK_TIMEOUT,
+    SERVER_ERROR,
     TEXT_ONLY_OR_REFUSAL,
     MODEL_UNAVAILABLE,
     EMPTY_AUDIO,
@@ -59,16 +62,24 @@ enum class GeminiErrorKind {
 sealed class TtsKeyTestState {
     data object Idle : TtsKeyTestState()
     data object Testing : TtsKeyTestState()
+
+    /**
+     * API key itself was validated via a single lightweight GET /v1beta/models call.
+     * Kept strictly separate from audio synthesis so unsupported TTS params or model
+     * unavailability never falsely mark a valid API key as invalid or 429.
+     */
     data class Valid(
-        val modelId: String,
+        val modelId: String?,
         val engineLabel: String,
         val latencyMs: Long,
-        val fallbackCandidates: List<String>
+        val fallbackCandidates: List<String>,
+        val modelWarning: String? = null
     ) : TtsKeyTestState()
 
     data class Invalid(
         val errorKind: GeminiErrorKind,
-        val message: String
+        val message: String,
+        val httpCode: Int = 0
     ) : TtsKeyTestState()
 }
 
@@ -111,4 +122,9 @@ data class GeminiModelCandidate(
     val modelId: String,
     val displayName: String,
     val score: Int
+)
+
+data class GeminiApiErrorDetails(
+    val status: String = "",
+    val message: String = ""
 )
