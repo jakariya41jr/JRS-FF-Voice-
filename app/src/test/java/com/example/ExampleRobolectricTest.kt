@@ -273,4 +273,71 @@ class ExampleRobolectricTest {
             )
         }
     }
+
+    @Test
+    fun `jrsff export import preserves thumbnail covers and keeps coverless clips compatible`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefs = AppPreferences(context)
+        val rootChecker = RootChecker()
+        val soundEngine = SoundEngine(context, prefs, rootChecker)
+        val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        val repo = SoundboardRepository(context, db, prefs, soundEngine)
+        val packFile = File(context.cacheDir, "cover_roundtrip_test.jrsff")
+        val soundWithCover = File(context.filesDir, "cover_audio.wav")
+        val soundWithoutCover = File(context.filesDir, "nocover_audio.wav")
+        val coverFile = File(context.filesDir, "test_cover.jpg")
+
+        try {
+            val dur1 = WavSynth.writeChimePad(soundWithCover)
+            val dur2 = WavSynth.writeBassHitPad(soundWithoutCover)
+            val bmp = android.graphics.Bitmap.createBitmap(64, 64, android.graphics.Bitmap.Config.ARGB_8888)
+            java.io.FileOutputStream(coverFile).use { fos ->
+                bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 85, fos)
+            }
+            bmp.recycle()
+
+            db.soundDao().insertCard(
+                SoundCardEntity(
+                    title = "With Cover",
+                    filePath = soundWithCover.absolutePath,
+                    format = "WAV",
+                    durationMs = dur1,
+                    thumbnailPath = coverFile.absolutePath
+                )
+            )
+            db.soundDao().insertCard(
+                SoundCardEntity(
+                    title = "No Cover",
+                    filePath = soundWithoutCover.absolutePath,
+                    format = "WAV",
+                    durationMs = dur2,
+                    thumbnailPath = null
+                )
+            )
+
+            val packUri = Uri.fromFile(packFile)
+            assertEquals(2, repo.exportVoicePack(packUri))
+
+            db.clearAllTables()
+            val inspect = repo.inspectVoicePack(packUri) as PackInspectResult.Success
+            assertEquals(2, inspect.pack.items.size)
+            val summary = repo.mergeVoicePack(inspect.pack, DuplicateImportMode.SKIP_DUPLICATES)
+            assertEquals(2, summary.addedCount)
+
+            val restored = db.soundDao().getAllCardsOnce().associateBy { it.title }
+            val restoredWithCover = restored.getValue("With Cover")
+            val restoredWithoutCover = restored.getValue("No Cover")
+            assertTrue(!restoredWithCover.thumbnailPath.isNullOrBlank())
+            assertTrue(File(restoredWithCover.thumbnailPath!!).exists())
+            assertEquals(null, restoredWithoutCover.thumbnailPath)
+        } finally {
+            db.close()
+            packFile.delete()
+            soundWithCover.delete()
+            soundWithoutCover.delete()
+            coverFile.delete()
+        }
+    }
 }

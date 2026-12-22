@@ -88,6 +88,9 @@ private object SoundThumbCache {
     fun put(path: String, bmp: ImageBitmap) {
         cache.put(path, bmp)
     }
+    fun remove(path: String) {
+        cache.remove(path)
+    }
 }
 
 @Composable
@@ -124,14 +127,13 @@ fun SoundGridCard(
             value = null
             return@produceState
         }
-        SoundThumbCache.get(path)?.let {
-            value = it
-            return@produceState
-        }
         value = withContext(Dispatchers.IO) {
-            if (File(path).exists()) {
-                decodeSampledThumb(path, 180)?.also { SoundThumbCache.put(path, it) }
+            val file = File(path)
+            if (file.exists() && file.length() > 0L) {
+                SoundThumbCache.get(path)
+                    ?: decodeSampledThumb(path, 220)?.also { SoundThumbCache.put(path, it) }
             } else {
+                SoundThumbCache.remove(path)
                 null
             }
         }

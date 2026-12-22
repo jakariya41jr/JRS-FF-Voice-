@@ -138,7 +138,7 @@ class VoicePackManager(
                 if (!thumbPath.isNullOrBlank()) {
                     val thumbFile = File(thumbPath)
                     if (thumbFile.exists() && thumbFile.length() > 0L) {
-                        val tExt = thumbFile.extension.ifBlank { "jpg" }
+                        val tExt = safeThumbExtension(thumbFile.extension)
                         thumbEntry = "thumbs/${index}_cover.$tExt"
                         thumbsToWrite.add(thumbEntry to thumbFile)
                     }
@@ -786,21 +786,27 @@ class VoicePackManager(
     ): Boolean {
         return try {
             var counter = 0
+            val soundsCanonical = soundsDir.canonicalPath + File.separator
+            val thumbsCanonical = thumbsDir.canonicalPath + File.separator
             ZipInputStream(BufferedInputStream(input)).use { zip ->
                 var entry: ZipEntry? = zip.nextEntry
                 while (entry != null) {
                     val name = entry.name
-                    if (!entry.isDirectory && !name.contains("..")) {
+                    if (!entry.isDirectory && isSafeArchiveEntryName(name)) {
                         if (name in expectedAudio) {
-                            val cleanExt = VoicePackPathHelper.extensionOf(name).ifBlank { "wav" }
+                            val cleanExt = safeAudioExtension(VoicePackPathHelper.extensionOf(name))
                             val dest = File(soundsDir, "pack_${stamp}_${counter++}.$cleanExt")
-                            FileOutputStream(dest).use { fos -> zip.copyTo(fos) }
-                            extractedAudio[name] = dest.absolutePath
+                            if (dest.canonicalPath.startsWith(soundsCanonical)) {
+                                FileOutputStream(dest).use { fos -> zip.copyTo(fos) }
+                                extractedAudio[name] = dest.absolutePath
+                            }
                         } else if (name in expectedThumbs) {
-                            val cleanExt = VoicePackPathHelper.extensionOf(name).ifBlank { "jpg" }
+                            val cleanExt = safeThumbExtension(VoicePackPathHelper.extensionOf(name))
                             val dest = File(thumbsDir, "pack_thumb_${stamp}_${counter++}.$cleanExt")
-                            FileOutputStream(dest).use { fos -> zip.copyTo(fos) }
-                            extractedThumbs[name] = dest.absolutePath
+                            if (dest.canonicalPath.startsWith(thumbsCanonical)) {
+                                FileOutputStream(dest).use { fos -> zip.copyTo(fos) }
+                                extractedThumbs[name] = dest.absolutePath
+                            }
                         }
                     }
                     zip.closeEntry()
@@ -822,27 +828,33 @@ class VoicePackManager(
         extractedThumbs: MutableMap<String, String>
     ): Boolean {
         return try {
+            val soundsCanonical = soundsDir.canonicalPath + File.separator
+            val thumbsCanonical = thumbsDir.canonicalPath + File.separator
             ZipFile(zipFile).use { zip ->
                 var counter = 0
                 val enumeration = zip.entries()
                 while (enumeration.hasMoreElements()) {
                     val entry = enumeration.nextElement()
                     val name = entry.name
-                    if (!entry.isDirectory && !name.contains("..")) {
+                    if (!entry.isDirectory && isSafeArchiveEntryName(name)) {
                         if (name in expectedAudio) {
-                            val cleanExt = VoicePackPathHelper.extensionOf(name).ifBlank { "wav" }
+                            val cleanExt = safeAudioExtension(VoicePackPathHelper.extensionOf(name))
                             val dest = File(soundsDir, "pack_${stamp}_${counter++}.$cleanExt")
-                            zip.getInputStream(entry).use { entryIn ->
-                                FileOutputStream(dest).use { fos -> entryIn.copyTo(fos) }
+                            if (dest.canonicalPath.startsWith(soundsCanonical)) {
+                                zip.getInputStream(entry).use { entryIn ->
+                                    FileOutputStream(dest).use { fos -> entryIn.copyTo(fos) }
+                                }
+                                extractedAudio[name] = dest.absolutePath
                             }
-                            extractedAudio[name] = dest.absolutePath
                         } else if (name in expectedThumbs) {
-                            val cleanExt = VoicePackPathHelper.extensionOf(name).ifBlank { "jpg" }
+                            val cleanExt = safeThumbExtension(VoicePackPathHelper.extensionOf(name))
                             val dest = File(thumbsDir, "pack_thumb_${stamp}_${counter++}.$cleanExt")
-                            zip.getInputStream(entry).use { entryIn ->
-                                FileOutputStream(dest).use { fos -> entryIn.copyTo(fos) }
+                            if (dest.canonicalPath.startsWith(thumbsCanonical)) {
+                                zip.getInputStream(entry).use { entryIn ->
+                                    FileOutputStream(dest).use { fos -> entryIn.copyTo(fos) }
+                                }
+                                extractedThumbs[name] = dest.absolutePath
                             }
-                            extractedThumbs[name] = dest.absolutePath
                         }
                     }
                 }
@@ -851,6 +863,21 @@ class VoicePackManager(
         } catch (_: Throwable) {
             false
         }
+    }
+
+    private fun isSafeArchiveEntryName(name: String): Boolean {
+        if (name.isBlank() || name.startsWith("/") || name.startsWith("\\")) return false
+        return !name.contains("..") && !name.contains('\u0000')
+    }
+
+    private fun safeAudioExtension(rawExt: String): String {
+        val clean = rawExt.trim().lowercase()
+        return if (clean in ALLOWED_AUDIO_EXTENSIONS) clean else "wav"
+    }
+
+    private fun safeThumbExtension(rawExt: String): String {
+        val clean = rawExt.trim().lowercase()
+        return if (clean in ALLOWED_THUMB_EXTENSIONS) clean else "jpg"
     }
 
     private fun resolveDirectFile(uri: Uri): File? {
@@ -894,6 +921,8 @@ class VoicePackManager(
 
     companion object {
         const val VOICE_PACK_EXTENSION = "jrsff"
+        private val ALLOWED_AUDIO_EXTENSIONS = setOf("wav", "mp3", "ogg", "m4a", "aac", "mp4")
+        private val ALLOWED_THUMB_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp")
 
         fun isSupportedJrsffName(rawName: String?): Boolean {
             if (rawName.isNullOrBlank()) return false

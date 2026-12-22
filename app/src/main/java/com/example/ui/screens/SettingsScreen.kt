@@ -42,6 +42,7 @@ import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.AlertDialog
@@ -65,6 +66,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -92,6 +94,7 @@ import com.example.system.VoiceChatRouteMode
 import com.example.tts.TtsKeyTestState
 import com.example.tts.TtsVoiceProfile
 import com.example.ui.components.AiVoiceSettingsCard
+import com.example.ui.components.CollapsibleSettingsCard
 import com.example.ui.components.pressScale
 import com.example.ui.theme.AmberHighlight
 import com.example.ui.theme.CyanVoice
@@ -157,15 +160,26 @@ fun SettingsScreen(
     BackHandler(onBack = onBack)
 
     val scrollState = rememberScrollState()
+    var aiExpanded by rememberSaveable { mutableStateOf(focusAiSection) }
+    var shizukuExpanded by rememberSaveable { mutableStateOf(focusShizukuSection) }
+    var executionModeExpanded by rememberSaveable { mutableStateOf(false) }
+    var rootExpanded by rememberSaveable { mutableStateOf(false) }
+    var overlayExpanded by rememberSaveable { mutableStateOf(false) }
+    var voicePackExpanded by rememberSaveable { mutableStateOf(false) }
+    var volumeExpanded by rememberSaveable { mutableStateOf(false) }
+    var sessionExpanded by rememberSaveable { mutableStateOf(false) }
+
     var showShizukuGuide by remember(focusShizukuSection, shizukuStatus.isRunning) {
         mutableStateOf(focusShizukuSection || !shizukuStatus.isRunning || !shizukuStatus.isPermissionGranted)
     }
     LaunchedEffect(focusShizukuSection, focusAiSection) {
         onRefreshShizukuStatus()
         if (focusAiSection) {
+            aiExpanded = true
             scrollState.animateScrollTo(0)
         } else if (focusShizukuSection) {
-            scrollState.animateScrollTo(520)
+            shizukuExpanded = true
+            scrollState.animateScrollTo(140)
         }
     }
 
@@ -260,7 +274,7 @@ fun SettingsScreen(
                 .verticalScroll(scrollState)
                 .navigationBarsPadding()
                 .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             // 0. JRS AI Voice Settings (ONLY location for BYOK Gemini API Key)
             AiVoiceSettingsCard(
@@ -274,6 +288,8 @@ fun SettingsScreen(
                 androidFallbackEnabled = ttsAndroidFallbackEnabled,
                 myVoiceEnabled = myVoiceEnabled,
                 injectionStatus = injectionStatus,
+                expanded = aiExpanded,
+                onToggleExpanded = { aiExpanded = !aiExpanded },
                 onTestAndSaveKey = onTestAndSaveGeminiKey,
                 onClearKey = onClearGeminiKey,
                 onSelectProfile = onSelectTtsProfile,
@@ -281,397 +297,454 @@ fun SettingsScreen(
                 onMyVoiceChange = onMyVoiceChange
             )
 
-            // 1. Shizuku & Execution Mode Section (Root + Non-Root Shizuku)
+            // 1. Root & Shizuku Mode Section
             ShizukuAndPrivilegeCard(
                 activeBackend = activeBackend,
                 privilegeModePreference = privilegeModePreference,
                 shizukuStatus = shizukuStatus,
                 highlighted = focusShizukuSection,
+                expanded = shizukuExpanded,
+                onToggleExpanded = { shizukuExpanded = !shizukuExpanded },
                 showGuide = showShizukuGuide,
                 onToggleGuide = { showShizukuGuide = !showShizukuGuide },
-                onPrivilegeModeChange = onPrivilegeModeChange,
                 onRequestShizukuPermission = onRequestShizukuPermission,
                 onRefreshShizukuStatus = onRefreshShizukuStatus
             )
 
-            // 2. Dedicated Root Permission Section
-            Surface(
-                shape = RoundedCornerShape(18.dp),
-                color = MutedSurface,
-                border = BorderStroke(1.dp, MutedBorder),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .animateContentSize(tween(180))
+            // 2. Execution Mode Section
+            val execBadge = when (privilegeModePreference) {
+                PrivilegeModePreference.AUTO -> "AUTO"
+                PrivilegeModePreference.ROOT -> "ROOT"
+                PrivilegeModePreference.SHIZUKU -> "SHIZUKU"
+            }
+            val execBadgeColor = when (privilegeModePreference) {
+                PrivilegeModePreference.AUTO -> CyanVoice
+                PrivilegeModePreference.ROOT -> EmeraldActive
+                PrivilegeModePreference.SHIZUKU -> VioletPlaying
+            }
+            val execSubtitle = when (privilegeModePreference) {
+                PrivilegeModePreference.AUTO -> "Auto-Detect (Root first, Shizuku fallback)"
+                PrivilegeModePreference.ROOT -> "Permanent Root (su) default"
+                PrivilegeModePreference.SHIZUKU -> "Temp Root / Shizuku safe mode"
+            }
+            CollapsibleSettingsCard(
+                title = "Execution Mode",
+                subtitle = execSubtitle,
+                icon = Icons.Filled.Tune,
+                iconTint = CyanVoice,
+                badgeText = execBadge,
+                badgeColor = execBadgeColor,
+                expanded = executionModeExpanded,
+                onToggleExpanded = { executionModeExpanded = !executionModeExpanded },
+                headerTestTag = "settings_header_execution_mode",
+                badgeTestTag = "settings_badge_execution_mode"
             ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                val tempShizukuEnabled = privilegeModePreference == PrivilegeModePreference.SHIZUKU
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = if (tempShizukuEnabled) VioletPlaying.copy(alpha = 0.14f) else MutedCard,
+                    border = BorderStroke(1.dp, if (tempShizukuEnabled) VioletPlaying else MutedBorder),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = Icons.Filled.Security,
-                                contentDescription = "Root Permission",
-                                tint = statusColor
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("Root Permission (su)", style = MaterialTheme.typography.titleMedium)
-                        }
-
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = statusColor.copy(alpha = 0.16f),
-                            border = BorderStroke(1.dp, statusColor)
-                        ) {
-                            Text(
-                                text = statusLabel,
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.Bold,
-                                color = statusColor,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                            )
-                        }
-                    }
-
-                    Text(
-                        text = if (isRootGranted) {
-                            "Superuser (su) access is active. Overlay panel and Free Fire audio routing are unlocked."
-                        } else {
-                            "Root (su) is inactive. Grant superuser permission for Kernel AudioPolicy Injection, or use Shizuku / Non-Root Mode above."
-                        },
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MutedText
-                    )
-
-                    Button(
-                        onClick = onCheckRoot,
-                        interactionSource = checkRootInteraction,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = if (isRootGranted) MutedCard else SoftRedStop,
-                            contentColor = if (isRootGranted) CyanVoice else Color.White
-                        ),
-                        border = BorderStroke(1.dp, if (isRootGranted) MutedBorder else SoftRedStop),
-                        shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = 48.dp)
-                            .pressScale(checkRootInteraction)
-                            .testTag("settings_recheck_root_button")
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Icon(Icons.Filled.Refresh, contentDescription = "Re-check Root")
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Check / Request Root Access")
-                    }
-
-                    // Live Voice Chat Audio Routing Probe & AudioPolicy Diagnostics
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = MutedCard,
-                        border = BorderStroke(
-                            1.dp,
-                            when (audioCapabilities.routeMode) {
-                                VoiceChatRouteMode.ROOT_AUDIOPOLICY, VoiceChatRouteMode.ALSA_LOOPBACK -> EmeraldActive.copy(alpha = 0.55f)
-                                VoiceChatRouteMode.SPEAKER_FALLBACK -> AmberHighlight.copy(alpha = 0.6f)
-                                VoiceChatRouteMode.BLOCKED_NO_ROOT -> MutedBorder
-                            }
-                        ),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Voice Chat Route: ${audioCapabilities.summaryLabel}",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = when (audioCapabilities.routeMode) {
-                                    VoiceChatRouteMode.ROOT_AUDIOPOLICY, VoiceChatRouteMode.ALSA_LOOPBACK -> EmeraldActive
-                                    VoiceChatRouteMode.SPEAKER_FALLBACK -> AmberHighlight
-                                    VoiceChatRouteMode.BLOCKED_NO_ROOT -> SoftRedStop
-                                }
+                                text = "Temp Root / Shizuku Mode",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = if (tempShizukuEnabled) VioletPlaying else MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = "Status: ${injectionStatus.label}" +
-                                    (injectionStatus.diagnosticReason?.let { "\nDetail: $it" } ?: ""),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (injectionStatus.mode == InjectionMode.FAILED) SoftRedStop else CyanVoice
-                            )
-                            Text(
-                                text = audioCapabilities.diagnosticDetail,
+                                text = "No /system mount or permissive SELinux assumed. Direct Free Fire VC injection needs Root (uid=0); non-root Shizuku (uid=2000) runs safely in Soundboard Fallback.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MutedText
                             )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                OutlinedButton(
-                                    onClick = onReProbeAudioRoute,
-                                    enabled = isRootGranted || activeBackend == ActivePrivilegeBackend.SHIZUKU,
-                                    shape = RoundedCornerShape(10.dp),
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .heightIn(min = 48.dp)
-                                        .testTag("reprobe_audio_route_button")
-                                ) {
-                                    Icon(Icons.Filled.Refresh, contentDescription = "Re-probe")
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text("Re-probe")
-                                }
-                                Button(
-                                    onClick = onToggleInjection,
-                                    enabled = isRootGranted && injectionStatus.mode != InjectionMode.STARTING,
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = if (injectionStatus.isToggleOn) EmeraldActive else CyanVoice,
-                                        contentColor = Color(0xFF061318)
-                                    ),
-                                    shape = RoundedCornerShape(10.dp),
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .heightIn(min = 48.dp)
-                                        .testTag("settings_toggle_injection_button")
-                                ) {
-                                    Text(
-                                        text = if (injectionStatus.isToggleOn) "Stop Injection" else "Test Injection",
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
-                            }
                         }
-                    }
-
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = MutedCard,
-                        border = BorderStroke(1.dp, MutedBorder),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "Root HAL Mic Guard",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = if (isRootGranted) MaterialTheme.colorScheme.onSurface else MutedText
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Switch(
+                            checked = tempShizukuEnabled,
+                            onCheckedChange = { enabled ->
+                                onPrivilegeModeChange(
+                                    if (enabled) PrivilegeModePreference.SHIZUKU else PrivilegeModePreference.AUTO
                                 )
-                                Text(
-                                    text = "Enforce su vendor mic-mute guard when My Voice is OFF",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MutedText
-                                )
-                            }
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Switch(
-                                checked = rootHalGuard,
-                                onCheckedChange = onRootHalGuardChange,
-                                enabled = isRootGranted,
-                                colors = SwitchDefaults.colors(
-                                    checkedThumbColor = Color(0xFF061318),
-                                    checkedTrackColor = CyanVoice
-                                ),
-                                modifier = Modifier.testTag("settings_root_hal_switch")
-                            )
-                        }
-                    }
-
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = MutedCard,
-                        border = BorderStroke(1.dp, MutedBorder),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(
-                                    imageVector = Icons.Filled.Layers,
-                                    contentDescription = "Floating Overlay",
-                                    tint = if (isRootGranted) CyanVoice else MutedText
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = "Floating Overlay Panel",
-                                    style = MaterialTheme.typography.titleMedium
-                                )
-                            }
-                            if (!hasOverlayPermission) {
-                                OutlinedButton(
-                                    onClick = onRequestOverlayPermission,
-                                    interactionSource = overlayInteraction,
-                                    enabled = true,
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(min = 48.dp)
-                                        .pressScale(overlayInteraction)
-                                ) {
-                                    Text("Grant Overlay Permission")
-                                }
-                            } else {
-                                Button(
-                                    onClick = onToggleOverlay,
-                                    interactionSource = overlayInteraction,
-                                    enabled = true,
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = overlayBtnColor,
-                                        contentColor = Color(0xFF061318)
-                                    ),
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(min = 48.dp)
-                                        .pressScale(overlayInteraction)
-                                        .testTag("settings_overlay_toggle_button")
-                                ) {
-                                    Text(
-                                        text = if (isOverlayRunning) "Stop Overlay" else "Start Floating Panel",
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 2. Voice Pack Import & Export Section (.jrsff only)
-            Surface(
-                shape = RoundedCornerShape(18.dp),
-                color = MutedSurface,
-                border = BorderStroke(1.dp, MutedBorder),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .animateContentSize(tween(180))
-            ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            imageVector = Icons.Filled.FolderZip,
-                            contentDescription = "Voice Pack",
-                            tint = VioletPlaying
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Voice Pack (.jrsff)", style = MaterialTheme.typography.titleMedium)
-                    }
-
-                    Text(
-                        text = "Export all $totalCardCount soundboard clip(s) as a .jrsff pack, or import a .jrsff pack to merge new voices without deleting existing ones.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MutedText
-                    )
-
-                    AnimatedVisibility(
-                        visible = isPackBusy,
-                        enter = fadeIn(tween(150)) + expandVertically(tween(160)),
-                        exit = fadeOut(tween(120)) + shrinkVertically(tween(140))
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(18.dp),
-                                strokeWidth = 2.dp,
-                                color = CyanVoice
-                            )
-                            Text("Processing voice pack...", style = MaterialTheme.typography.bodyMedium)
-                        }
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Button(
-                            onClick = onExportVoicePackClick,
-                            interactionSource = exportInteraction,
-                            enabled = !isPackBusy && totalCardCount > 0,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = VioletPlaying,
-                                contentColor = Color.White
+                            },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.White,
+                                checkedTrackColor = VioletPlaying,
+                                uncheckedThumbColor = MutedText,
+                                uncheckedTrackColor = MutedSurface,
+                                uncheckedBorderColor = MutedBorder
                             ),
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 48.dp)
-                                .pressScale(exportInteraction)
-                                .testTag("export_voice_pack_button")
-                        ) {
-                            Icon(Icons.Filled.Upload, contentDescription = "Export Pack", modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Export Pack")
-                        }
-
-                        OutlinedButton(
-                            onClick = onImportVoicePackClick,
-                            interactionSource = importInteraction,
-                            enabled = !isPackBusy,
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 48.dp)
-                                .pressScale(importInteraction)
-                                .testTag("import_voice_pack_button")
-                        ) {
-                            Icon(Icons.Filled.Download, contentDescription = "Import Pack", modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Import Pack")
-                        }
+                            modifier = Modifier.testTag("temp_root_shizuku_switch")
+                        )
                     }
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    PrivilegeModeOptionRow(
+                        title = "Auto-Detect (আগে Permanent Root, না পেলে Shizuku)",
+                        subtitle = "রুট থাকলে Permanent Root ডিফল্ট, নইলে নিরাপদ Shizuku/Fallback ব্যবহার করবে",
+                        selected = privilegeModePreference == PrivilegeModePreference.AUTO,
+                        onClick = { onPrivilegeModeChange(PrivilegeModePreference.AUTO) },
+                        testTag = "mode_option_auto"
+                    )
+                    PrivilegeModeOptionRow(
+                        title = "Permanent Root (Default)",
+                        subtitle = "Magisk / KernelSU / APatch এর স্থায়ী Superuser (su) ইনজেকশন ফ্লো",
+                        selected = privilegeModePreference == PrivilegeModePreference.ROOT,
+                        onClick = { onPrivilegeModeChange(PrivilegeModePreference.ROOT) },
+                        testTag = "mode_option_root"
+                    )
+                    PrivilegeModeOptionRow(
+                        title = "Temp Root / Shizuku Mode",
+                        subtitle = "Temp Root বা Shizuku ইউজারদের জন্য সেফ ফলব্যাকসহ মোড (/system মাউন্ট ছাড়া)",
+                        selected = privilegeModePreference == PrivilegeModePreference.SHIZUKU,
+                        onClick = { onPrivilegeModeChange(PrivilegeModePreference.SHIZUKU) },
+                        testTag = "mode_option_shizuku"
+                    )
                 }
             }
 
-            // 3. Steady Volume Normalization & Peak Limiter Section
-            Surface(
-                shape = RoundedCornerShape(18.dp),
-                color = MutedSurface,
-                border = BorderStroke(1.dp, MutedBorder),
-                modifier = Modifier.fillMaxWidth()
+            // 3. Dedicated Root Permission (su) Section
+            CollapsibleSettingsCard(
+                title = "Root Permission (su)",
+                subtitle = "Route: ${audioCapabilities.summaryLabel}",
+                icon = Icons.Filled.Security,
+                iconTint = statusColor,
+                badgeText = statusLabel,
+                badgeColor = statusColor,
+                expanded = rootExpanded,
+                onToggleExpanded = { rootExpanded = !rootExpanded },
+                headerTestTag = "settings_header_root_permission",
+                badgeTestTag = "settings_badge_root_permission"
             ) {
-                Row(
+                Text(
+                    text = if (isRootGranted) {
+                        "Superuser (su) access is active. Overlay panel and Free Fire audio routing are unlocked."
+                    } else {
+                        "Root (su) is inactive. Grant superuser permission for Kernel AudioPolicy Injection, or use Shizuku / Non-Root Mode above."
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MutedText
+                )
+
+                Button(
+                    onClick = onCheckRoot,
+                    interactionSource = checkRootInteraction,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (isRootGranted) MutedCard else SoftRedStop,
+                        contentColor = if (isRootGranted) CyanVoice else Color.White
+                    ),
+                    border = BorderStroke(1.dp, if (isRootGranted) MutedBorder else SoftRedStop),
+                    shape = RoundedCornerShape(12.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(16.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                        .heightIn(min = 48.dp)
+                        .pressScale(checkRootInteraction)
+                        .testTag("settings_recheck_root_button")
+                ) {
+                    Icon(Icons.Filled.Refresh, contentDescription = "Re-check Root")
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Check / Request Root Access")
+                }
+
+                // Live Voice Chat Audio Routing Probe & AudioPolicy Diagnostics
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MutedCard,
+                    border = BorderStroke(
+                        1.dp,
+                        when (audioCapabilities.routeMode) {
+                            VoiceChatRouteMode.ROOT_AUDIOPOLICY, VoiceChatRouteMode.ALSA_LOOPBACK -> EmeraldActive.copy(alpha = 0.55f)
+                            VoiceChatRouteMode.SPEAKER_FALLBACK -> AmberHighlight.copy(alpha = 0.6f)
+                            VoiceChatRouteMode.BLOCKED_NO_ROOT -> MutedBorder
+                        }
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Voice Chat Route: ${audioCapabilities.summaryLabel}",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = when (audioCapabilities.routeMode) {
+                                VoiceChatRouteMode.ROOT_AUDIOPOLICY, VoiceChatRouteMode.ALSA_LOOPBACK -> EmeraldActive
+                                VoiceChatRouteMode.SPEAKER_FALLBACK -> AmberHighlight
+                                VoiceChatRouteMode.BLOCKED_NO_ROOT -> SoftRedStop
+                            }
+                        )
+                        Text(
+                            text = "Status: ${injectionStatus.label}" +
+                                (injectionStatus.diagnosticReason?.let { "\nDetail: $it" } ?: ""),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (injectionStatus.mode == InjectionMode.FAILED) SoftRedStop else CyanVoice
+                        )
+                        Text(
+                            text = audioCapabilities.diagnosticDetail,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MutedText
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = onReProbeAudioRoute,
+                                enabled = isRootGranted || activeBackend == ActivePrivilegeBackend.SHIZUKU,
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("reprobe_audio_route_button")
+                            ) {
+                                Icon(Icons.Filled.Refresh, contentDescription = "Re-probe")
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Re-probe")
+                            }
+                            Button(
+                                onClick = onToggleInjection,
+                                enabled = isRootGranted && injectionStatus.mode != InjectionMode.STARTING,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (injectionStatus.isToggleOn) EmeraldActive else CyanVoice,
+                                    contentColor = Color(0xFF061318)
+                                ),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("settings_toggle_injection_button")
+                            ) {
+                                Text(
+                                    text = if (injectionStatus.isToggleOn) "Stop Injection" else "Test Injection",
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MutedCard,
+                    border = BorderStroke(1.dp, MutedBorder),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
                     Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.weight(1f)
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Icon(
-                            imageVector = Icons.Filled.Equalizer,
-                            contentDescription = "Steady Volume Limiter",
-                            tint = EmeraldActive
-                        )
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Column {
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Steady Volume & Limiter",
-                                style = MaterialTheme.typography.titleMedium
+                                text = "Root HAL Mic Guard",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = if (isRootGranted) MaterialTheme.colorScheme.onSurface else MutedText
                             )
                             Text(
-                                text = "Normalizes clip loudness and caps peaks to prevent sudden volume spikes",
+                                text = "Enforce su vendor mic-mute guard when My Voice is OFF",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MutedText
                             )
                         }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Switch(
+                            checked = rootHalGuard,
+                            onCheckedChange = onRootHalGuardChange,
+                            enabled = isRootGranted,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color(0xFF061318),
+                                checkedTrackColor = CyanVoice
+                            ),
+                            modifier = Modifier.testTag("settings_root_hal_switch")
+                        )
                     }
-                    Spacer(modifier = Modifier.width(8.dp))
+                }
+            }
+
+            // 4. Floating Overlay Panel Section
+            val overlayBadgeText = when {
+                !hasOverlayPermission -> "NO PERM"
+                isOverlayRunning -> "RUNNING"
+                else -> "STOPPED"
+            }
+            val overlayBadgeColor = when {
+                !hasOverlayPermission -> AmberHighlight
+                isOverlayRunning -> EmeraldActive
+                else -> CyanVoice
+            }
+            val overlaySubtitle = when {
+                !hasOverlayPermission -> "Overlay permission required"
+                isOverlayRunning -> "Floating voice panel is active"
+                else -> "Ready to launch over Free Fire"
+            }
+            CollapsibleSettingsCard(
+                title = "Floating Overlay Panel",
+                subtitle = overlaySubtitle,
+                icon = Icons.Filled.Layers,
+                iconTint = if (isOverlayRunning) EmeraldActive else CyanVoice,
+                badgeText = overlayBadgeText,
+                badgeColor = overlayBadgeColor,
+                expanded = overlayExpanded,
+                onToggleExpanded = { overlayExpanded = !overlayExpanded },
+                headerTestTag = "settings_header_floating_overlay",
+                badgeTestTag = "settings_badge_floating_overlay"
+            ) {
+                Text(
+                    text = "Launch a compact floating bubble and voice bar over Free Fire for instant clip playback and AI TTS injection.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MutedText
+                )
+                if (!hasOverlayPermission) {
+                    OutlinedButton(
+                        onClick = onRequestOverlayPermission,
+                        interactionSource = overlayInteraction,
+                        enabled = true,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .pressScale(overlayInteraction)
+                    ) {
+                        Text("Grant Overlay Permission")
+                    }
+                } else {
+                    Button(
+                        onClick = onToggleOverlay,
+                        interactionSource = overlayInteraction,
+                        enabled = true,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = overlayBtnColor,
+                            contentColor = Color(0xFF061318)
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .pressScale(overlayInteraction)
+                            .testTag("settings_overlay_toggle_button")
+                    ) {
+                        Text(
+                            text = if (isOverlayRunning) "Stop Overlay" else "Start Floating Panel",
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
+
+            // 5. Voice Pack Import & Export Section (.jrsff only)
+            CollapsibleSettingsCard(
+                title = "Voice Pack (.jrsff)",
+                subtitle = "Backup or merge sound clips, folders & cover art",
+                icon = Icons.Filled.FolderZip,
+                iconTint = VioletPlaying,
+                badgeText = "$totalCardCount clips",
+                badgeColor = VioletPlaying,
+                expanded = voicePackExpanded,
+                onToggleExpanded = { voicePackExpanded = !voicePackExpanded },
+                headerTestTag = "settings_header_voice_pack",
+                badgeTestTag = "settings_badge_voice_pack"
+            ) {
+                Text(
+                    text = "Export all $totalCardCount soundboard clip(s) as a .jrsff pack, or import a .jrsff pack to merge new voices without deleting existing ones.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MutedText
+                )
+
+                AnimatedVisibility(
+                    visible = isPackBusy,
+                    enter = fadeIn(tween(150)) + expandVertically(tween(160)),
+                    exit = fadeOut(tween(120)) + shrinkVertically(tween(140))
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = CyanVoice
+                        )
+                        Text("Processing voice pack...", style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Button(
+                        onClick = onExportVoicePackClick,
+                        interactionSource = exportInteraction,
+                        enabled = !isPackBusy && totalCardCount > 0,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = VioletPlaying,
+                            contentColor = Color.White
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .pressScale(exportInteraction)
+                            .testTag("export_voice_pack_button")
+                    ) {
+                        Icon(Icons.Filled.Upload, contentDescription = "Export Pack", modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Export Pack")
+                    }
+
+                    OutlinedButton(
+                        onClick = onImportVoicePackClick,
+                        interactionSource = importInteraction,
+                        enabled = !isPackBusy,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .pressScale(importInteraction)
+                            .testTag("import_voice_pack_button")
+                    ) {
+                        Icon(Icons.Filled.Download, contentDescription = "Import Pack", modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Import Pack")
+                    }
+                }
+            }
+
+            // 6. Steady Volume Normalization & Peak Limiter Section
+            CollapsibleSettingsCard(
+                title = "Steady Volume & Limiter",
+                subtitle = "Loudness normalization & peak clipping guard",
+                icon = Icons.Filled.Equalizer,
+                iconTint = EmeraldActive,
+                badgeText = if (normalizeVolume) "ON" else "OFF",
+                badgeColor = if (normalizeVolume) EmeraldActive else MutedText,
+                expanded = volumeExpanded,
+                onToggleExpanded = { volumeExpanded = !volumeExpanded },
+                headerTestTag = "settings_header_volume_limiter",
+                badgeTestTag = "settings_badge_volume_limiter"
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "Normalizes clip loudness and caps peaks to prevent sudden volume spikes",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MutedText,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(modifier = Modifier.width(12.dp))
                     Switch(
                         checked = normalizeVolume,
                         onCheckedChange = onNormalizeVolumeChange,
@@ -684,99 +757,66 @@ fun SettingsScreen(
                 }
             }
 
-            // 4. Session & Access Card (Active Key Expiry + Logout)
-            Surface(
-                shape = RoundedCornerShape(18.dp),
-                color = MutedSurface,
-                border = BorderStroke(1.dp, MutedBorder),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("settings_session_card")
+            // 7. Session & Access Card (Active Key Expiry + Logout)
+            val expiryColor = when (sessionExpiryDisplay.state) {
+                SessionExpiryState.ACTIVE -> EmeraldActive
+                SessionExpiryState.EXPIRING_SOON -> AmberHighlight
+                SessionExpiryState.EXPIRED -> SoftRedStop
+                SessionExpiryState.FALLBACK -> CyanVoice
+            }
+            CollapsibleSettingsCard(
+                title = "Session & Access",
+                subtitle = sessionExpiryDisplay.detail ?: "Validated Access Key session active",
+                icon = Icons.Filled.VerifiedUser,
+                iconTint = expiryColor,
+                badgeText = sessionExpiryDisplay.headline,
+                badgeColor = expiryColor,
+                expanded = sessionExpanded,
+                onToggleExpanded = { sessionExpanded = !sessionExpanded },
+                headerTestTag = "settings_header_session",
+                badgeTestTag = "settings_session_expiry_badge",
+                modifier = Modifier.testTag("settings_session_card")
             ) {
-                val expiryColor = when (sessionExpiryDisplay.state) {
-                    SessionExpiryState.ACTIVE -> EmeraldActive
-                    SessionExpiryState.EXPIRING_SOON -> AmberHighlight
-                    SessionExpiryState.EXPIRED -> SoftRedStop
-                    SessionExpiryState.FALLBACK -> CyanVoice
-                }
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = Icons.Filled.VerifiedUser,
-                                contentDescription = "Session Status",
-                                tint = expiryColor
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("Session & Access", style = MaterialTheme.typography.titleMedium)
-                        }
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = expiryColor.copy(alpha = 0.14f),
-                            border = BorderStroke(1.dp, expiryColor.copy(alpha = 0.65f))
-                        ) {
-                            Text(
-                                text = sessionExpiryDisplay.headline,
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.Bold,
-                                color = expiryColor,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier
-                                    .padding(horizontal = 8.dp, vertical = 4.dp)
-                                    .testTag("settings_session_expiry_badge")
-                            )
-                        }
-                    }
+                    Icon(
+                        imageVector = Icons.Filled.Schedule,
+                        contentDescription = "Expiry",
+                        tint = MutedText,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = sessionExpiryDisplay.detail ?: "Validated Access Key session active",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MutedText
+                    )
+                }
 
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Schedule,
-                            contentDescription = "Expiry",
-                            tint = MutedText,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Text(
-                            text = sessionExpiryDisplay.detail ?: "Validated Access Key session active",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MutedText
-                        )
-                    }
-
-                    OutlinedButton(
-                        onClick = onLogout,
-                        interactionSource = logoutInteraction,
-                        border = BorderStroke(1.dp, SoftRedStop.copy(alpha = 0.7f)),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp)
-                            .pressScale(logoutInteraction)
-                            .testTag("settings_logout_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.Logout,
-                            contentDescription = "Logout",
-                            tint = SoftRedStop,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = "Logout",
-                            fontWeight = FontWeight.Bold,
-                            color = SoftRedStop
-                        )
-                    }
+                OutlinedButton(
+                    onClick = onLogout,
+                    interactionSource = logoutInteraction,
+                    border = BorderStroke(1.dp, SoftRedStop.copy(alpha = 0.7f)),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .pressScale(logoutInteraction)
+                        .testTag("settings_logout_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.Logout,
+                        contentDescription = "Logout",
+                        tint = SoftRedStop,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Logout",
+                        fontWeight = FontWeight.Bold,
+                        color = SoftRedStop
+                    )
                 }
             }
 
@@ -987,9 +1027,10 @@ private fun ShizukuAndPrivilegeCard(
     privilegeModePreference: PrivilegeModePreference,
     shizukuStatus: ShizukuServiceStatus,
     highlighted: Boolean,
+    expanded: Boolean,
+    onToggleExpanded: () -> Unit,
     showGuide: Boolean,
     onToggleGuide: () -> Unit,
-    onPrivilegeModeChange: (PrivilegeModePreference) -> Unit,
     onRequestShizukuPermission: () -> Unit,
     onRefreshShizukuStatus: () -> Unit
 ) {
@@ -1002,280 +1043,197 @@ private fun ShizukuAndPrivilegeCard(
         else -> AmberHighlight
     }
 
+    val backendBadgeText = when (activeBackend) {
+        ActivePrivilegeBackend.ROOT -> "ROOT"
+        ActivePrivilegeBackend.SHIZUKU -> "SHIZUKU"
+        ActivePrivilegeBackend.CHECKING -> "CHECKING"
+        ActivePrivilegeBackend.NONE -> "NON-ROOT"
+    }
+    val backendBadgeColor = when (activeBackend) {
+        ActivePrivilegeBackend.ROOT -> EmeraldActive
+        ActivePrivilegeBackend.SHIZUKU -> VioletPlaying
+        ActivePrivilegeBackend.CHECKING -> AmberHighlight
+        ActivePrivilegeBackend.NONE -> MutedText
+    }
     val activeModeLabel = when (activeBackend) {
         ActivePrivilegeBackend.ROOT ->
             if (privilegeModePreference == PrivilegeModePreference.SHIZUKU) {
-                "Active: Temp Root / Shizuku Ready"
+                "Temp Root / Shizuku Ready"
             } else {
-                "Active Backend: Permanent Root (su)"
+                "Permanent Root (su) Active"
             }
-        ActivePrivilegeBackend.SHIZUKU -> "Active Backend: Shizuku (Fallback Ready)"
-        ActivePrivilegeBackend.CHECKING -> "Active Backend: Checking..."
+        ActivePrivilegeBackend.SHIZUKU -> "Shizuku Fallback Ready"
+        ActivePrivilegeBackend.CHECKING -> "Checking backend..."
         ActivePrivilegeBackend.NONE ->
             if (privilegeModePreference == PrivilegeModePreference.SHIZUKU) {
-                "Active: Soundboard Fallback (Shizuku Off)"
+                "Soundboard Fallback (Shizuku Off)"
             } else {
-                "Active Backend: Non-Root Fallback"
+                "Non-Root Fallback"
             }
     }
 
-    Surface(
-        shape = RoundedCornerShape(18.dp),
-        color = MutedSurface,
-        border = BorderStroke(
-            1.dp,
-            if (highlighted) VioletPlaying else MutedBorder
-        ),
-        modifier = Modifier
-            .fillMaxWidth()
-            .animateContentSize(tween(180))
-            .testTag("settings_shizuku_section")
+    CollapsibleSettingsCard(
+        title = "Root & Shizuku Mode",
+        subtitle = "$activeModeLabel • ${shizukuStatus.serviceStatusLabel}",
+        icon = Icons.Filled.Build,
+        iconTint = VioletPlaying,
+        badgeText = backendBadgeText,
+        badgeColor = backendBadgeColor,
+        expanded = expanded,
+        onToggleExpanded = onToggleExpanded,
+        borderColor = if (highlighted) VioletPlaying else MutedBorder,
+        headerTestTag = "settings_header_shizuku",
+        badgeTestTag = "settings_badge_shizuku",
+        modifier = Modifier.testTag("settings_shizuku_section")
     ) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+            Text(
+                text = "Active: $activeModeLabel",
+                style = MaterialTheme.typography.labelLarge,
+                color = CyanVoice,
+                modifier = Modifier.weight(1f)
+            )
+            IconButton(
+                onClick = onRefreshShizukuStatus,
+                modifier = Modifier.testTag("refresh_shizuku_button")
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.Build,
-                        contentDescription = "Shizuku",
-                        tint = VioletPlaying
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Column {
-                        Text("Root & Shizuku Mode", style = MaterialTheme.typography.titleMedium)
-                        Text(
-                            text = activeModeLabel,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = CyanVoice
-                        )
-                    }
-                }
-                IconButton(
-                    onClick = onRefreshShizukuStatus,
-                    modifier = Modifier.testTag("refresh_shizuku_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.Refresh,
-                        contentDescription = "Refresh Shizuku Status",
-                        tint = CyanVoice
-                    )
-                }
-            }
-
-            // Live Shizuku Service & Permission Status Badges
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = serviceColor.copy(alpha = 0.14f),
-                    border = BorderStroke(1.dp, serviceColor.copy(alpha = 0.65f)),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Column(modifier = Modifier.padding(10.dp)) {
-                        Text("Service", style = MaterialTheme.typography.labelSmall, color = MutedText)
-                        Text(
-                            text = shizukuStatus.serviceStatusLabel,
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.Bold,
-                            color = serviceColor,
-                            modifier = Modifier.testTag("shizuku_service_status_text")
-                        )
-                    }
-                }
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = permColor.copy(alpha = 0.14f),
-                    border = BorderStroke(1.dp, permColor.copy(alpha = 0.65f)),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Column(modifier = Modifier.padding(10.dp)) {
-                        Text("Permission", style = MaterialTheme.typography.labelSmall, color = MutedText)
-                        Text(
-                            text = shizukuStatus.permissionStatusLabel,
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.Bold,
-                            color = permColor,
-                            modifier = Modifier.testTag("shizuku_permission_status_text")
-                        )
-                    }
-                }
-            }
-
-            Button(
-                onClick = onRequestShizukuPermission,
-                interactionSource = requestInteraction,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = if (shizukuStatus.isPermissionGranted) EmeraldActive else VioletPlaying,
-                    contentColor = if (shizukuStatus.isPermissionGranted) Color(0xFF051A12) else Color.White
-                ),
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp)
-                    .pressScale(requestInteraction)
-                    .testTag("request_shizuku_permission_button")
-            ) {
-                Text(
-                    text = if (shizukuStatus.isPermissionGranted) {
-                        "Shizuku Permission Granted"
-                    } else {
-                        "Request Shizuku Permission"
-                    },
-                    fontWeight = FontWeight.Bold
+                Icon(
+                    imageVector = Icons.Filled.Refresh,
+                    contentDescription = "Refresh Shizuku Status",
+                    tint = CyanVoice
                 )
             }
+        }
 
-            // Dedicated quick toggle: Temp Root / Shizuku Mode
-            val tempShizukuEnabled = privilegeModePreference == PrivilegeModePreference.SHIZUKU
+        // Live Shizuku Service & Permission Status Badges
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
             Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = if (tempShizukuEnabled) VioletPlaying.copy(alpha = 0.14f) else MutedCard,
-                border = BorderStroke(1.dp, if (tempShizukuEnabled) VioletPlaying else MutedBorder),
-                modifier = Modifier.fillMaxWidth()
+                shape = RoundedCornerShape(10.dp),
+                color = serviceColor.copy(alpha = 0.14f),
+                border = BorderStroke(1.dp, serviceColor.copy(alpha = 0.65f)),
+                modifier = Modifier.weight(1f)
             ) {
+                Column(modifier = Modifier.padding(10.dp)) {
+                    Text("Service", style = MaterialTheme.typography.labelSmall, color = MutedText)
+                    Text(
+                        text = shizukuStatus.serviceStatusLabel,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = serviceColor,
+                        modifier = Modifier.testTag("shizuku_service_status_text")
+                    )
+                }
+            }
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = permColor.copy(alpha = 0.14f),
+                border = BorderStroke(1.dp, permColor.copy(alpha = 0.65f)),
+                modifier = Modifier.weight(1f)
+            ) {
+                Column(modifier = Modifier.padding(10.dp)) {
+                    Text("Permission", style = MaterialTheme.typography.labelSmall, color = MutedText)
+                    Text(
+                        text = shizukuStatus.permissionStatusLabel,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = permColor,
+                        modifier = Modifier.testTag("shizuku_permission_status_text")
+                    )
+                }
+            }
+        }
+
+        Button(
+            onClick = onRequestShizukuPermission,
+            interactionSource = requestInteraction,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = if (shizukuStatus.isPermissionGranted) EmeraldActive else VioletPlaying,
+                contentColor = if (shizukuStatus.isPermissionGranted) Color(0xFF051A12) else Color.White
+            ),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .pressScale(requestInteraction)
+                .testTag("request_shizuku_permission_button")
+        ) {
+            Text(
+                text = if (shizukuStatus.isPermissionGranted) {
+                    "Shizuku Permission Granted"
+                } else {
+                    "Request Shizuku Permission"
+                },
+                fontWeight = FontWeight.Bold
+            )
+        }
+
+        // Non-Root Shizuku Wireless Debugging / ADB Guide
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = MutedCard,
+            border = BorderStroke(1.dp, MutedBorder),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(12.dp)) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                        .heightIn(min = 48.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(onClick = onToggleGuide),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Shizuku চালু করার সহজ গাইড (Non-Root)",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = CyanVoice,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        text = if (showGuide) "লুকান" else "দেখুন",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = VioletPlaying
+                    )
+                }
+
+                AnimatedVisibility(visible = showGuide) {
+                    Column(
+                        modifier = Modifier.padding(top = 6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
                         Text(
-                            text = "Temp Root / Shizuku Mode",
-                            style = MaterialTheme.typography.labelLarge,
+                            text = "১. Wireless Debugging (Android 11+, PC ছাড়া):",
+                            style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.Bold,
-                            color = if (tempShizukuEnabled) VioletPlaying else MaterialTheme.colorScheme.onSurface
+                            color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
-                            text = "No /system mount or permissive SELinux assumed. Direct Free Fire VC injection needs Root (uid=0); non-root Shizuku (uid=2000) runs safely in Soundboard Fallback.",
+                            text = "• Shizuku অ্যাপ ইনস্টল করে খুলুন।\n" +
+                                "• ফোনের Developer Options থেকে Wireless Debugging চালু করুন।\n" +
+                                "• Shizuku-তে 'Start via Wireless debugging' এ গিয়ে Pair করে Start চাপুন।\n" +
+                                "• এরপর এখানে এসে 'Request Shizuku Permission' দিন।",
                             style = MaterialTheme.typography.bodySmall,
                             color = MutedText
                         )
-                    }
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Switch(
-                        checked = tempShizukuEnabled,
-                        onCheckedChange = { enabled ->
-                            onPrivilegeModeChange(
-                                if (enabled) PrivilegeModePreference.SHIZUKU else PrivilegeModePreference.AUTO
-                            )
-                        },
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = Color.White,
-                            checkedTrackColor = VioletPlaying,
-                            uncheckedThumbColor = MutedText,
-                            uncheckedTrackColor = MutedSurface,
-                            uncheckedBorderColor = MutedBorder
-                        ),
-                        modifier = Modifier.testTag("temp_root_shizuku_switch")
-                    )
-                }
-            }
-
-            // Mode Selector: Auto-Detect / Permanent Root / Temp Root & Shizuku
-            Text(
-                text = "Execution Mode",
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.onSurface
-            )
-
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                PrivilegeModeOptionRow(
-                    title = "Auto-Detect (আগে Permanent Root, না পেলে Shizuku)",
-                    subtitle = "রুট থাকলে Permanent Root ডিফল্ট, নইলে নিরাপদ Shizuku/Fallback ব্যবহার করবে",
-                    selected = privilegeModePreference == PrivilegeModePreference.AUTO,
-                    onClick = { onPrivilegeModeChange(PrivilegeModePreference.AUTO) },
-                    testTag = "mode_option_auto"
-                )
-                PrivilegeModeOptionRow(
-                    title = "Permanent Root (Default)",
-                    subtitle = "Magisk / KernelSU / APatch এর স্থায়ী Superuser (su) ইনজেকশন ফ্লো",
-                    selected = privilegeModePreference == PrivilegeModePreference.ROOT,
-                    onClick = { onPrivilegeModeChange(PrivilegeModePreference.ROOT) },
-                    testTag = "mode_option_root"
-                )
-                PrivilegeModeOptionRow(
-                    title = "Temp Root / Shizuku Mode",
-                    subtitle = "Temp Root বা Shizuku ইউজারদের জন্য সেফ ফলব্যাকসহ মোড (/system মাউন্ট ছাড়া)",
-                    selected = privilegeModePreference == PrivilegeModePreference.SHIZUKU,
-                    onClick = { onPrivilegeModeChange(PrivilegeModePreference.SHIZUKU) },
-                    testTag = "mode_option_shizuku"
-                )
-            }
-
-            // Non-Root Shizuku Wireless Debugging / ADB Guide
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = MutedCard,
-                border = BorderStroke(1.dp, MutedBorder),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(12.dp)) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable(onClick = onToggleGuide),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
                         Text(
-                            text = "Shizuku চালু করার সহজ গাইড (Non-Root)",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = CyanVoice,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Text(
-                            text = if (showGuide) "লুকান" else "দেখুন",
+                            text = "২. ADB (PC থেকে):",
                             style = MaterialTheme.typography.labelMedium,
-                            color = VioletPlaying
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface
                         )
-                    }
-
-                    AnimatedVisibility(visible = showGuide) {
-                        Column(
-                            modifier = Modifier.padding(top = 6.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Text(
-                                text = "১. Wireless Debugging (Android 11+, PC ছাড়া):",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            Text(
-                                text = "• Shizuku অ্যাপ ইনস্টল করে খুলুন।\n" +
-                                    "• ফোনের Developer Options থেকে Wireless Debugging চালু করুন।\n" +
-                                    "• Shizuku-তে 'Start via Wireless debugging' এ গিয়ে Pair করে Start চাপুন।\n" +
-                                    "• এরপর এখানে এসে 'Request Shizuku Permission' দিন।",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MutedText
-                            )
-                            Text(
-                                text = "২. ADB (PC থেকে):",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            Text(
-                                text = "adb shell sh /sdcard/Android/data/moe.shizuku.privileged.api/start.sh",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = CyanVoice
-                            )
-                        }
+                        Text(
+                            text = "adb shell sh /sdcard/Android/data/moe.shizuku.privileged.api/start.sh",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = CyanVoice
+                        )
                     }
                 }
             }

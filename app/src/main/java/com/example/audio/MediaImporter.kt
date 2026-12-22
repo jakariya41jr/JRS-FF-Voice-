@@ -9,6 +9,7 @@ import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.media.MediaMuxer
 import android.net.Uri
+import android.os.Build
 import android.provider.OpenableColumns
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -26,7 +27,8 @@ data class ImportedSound(
     val filePath: String,
     val format: String,
     val durationMs: Long,
-    val normalizedGainDb: Float
+    val normalizedGainDb: Float,
+    val thumbnailPath: String? = null
 )
 
 class MediaImporter(private val context: Context) {
@@ -58,12 +60,14 @@ class MediaImporter(private val context: Context) {
 
         val durationMs = readDurationMs(outFile)
         val gainDb = measureNormalizedGainDb(outFile)
+        val thumbnailPath = extractEmbeddedArtworkThumbnail(outFile)
         ImportedSound(
             title = cleanTitle,
             filePath = outFile.absolutePath,
             format = ext.uppercase(),
             durationMs = durationMs,
-            normalizedGainDb = gainDb
+            normalizedGainDb = gainDb,
+            thumbnailPath = thumbnailPath
         )
     }
 
@@ -84,12 +88,15 @@ class MediaImporter(private val context: Context) {
 
         val durationMs = readDurationMs(finalFile)
         val gainDb = measureNormalizedGainDb(finalFile)
+        val thumbnailPath = extractVideoFrameThumbnail(uri, durationMs)
+            ?: extractEmbeddedArtworkThumbnail(finalFile)
         ImportedSound(
             title = cleanTitle,
             filePath = finalFile.absolutePath,
             format = finalFile.extension.uppercase().ifBlank { "M4A" },
             durationMs = durationMs,
-            normalizedGainDb = gainDb
+            normalizedGainDb = gainDb,
+            thumbnailPath = thumbnailPath
         )
     }
 
@@ -112,6 +119,95 @@ class MediaImporter(private val context: Context) {
                 BitmapFactory.decodeStream(input, null, decodeOpts)
             } ?: return@withContext null
 
+            saveScaledThumbnail(decoded, maxDim = 256, prefix = "thumb")
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /**
+     * Extracts embedded cover artwork (e.g., ID3 APIC / MP4 covr) from an audio file
+     * and persists a lightweight JPEG thumbnail in app-private storage.
+     */
+    fun extractEmbeddedArtworkThumbnail(audioFile: File): String? {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(audioFile.absolutePath)
+            val artBytes = retriever.embeddedPicture ?: return null
+            if (artBytes.isEmpty()) return null
+
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(artBytes, 0, artBytes.size, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+            val maxDim = 320
+            var sampleSize = 1
+            while (bounds.outWidth / sampleSize > maxDim * 2 || bounds.outHeight / sampleSize > maxDim * 2) {
+                sampleSize *= 2
+            }
+            val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+            val decoded = BitmapFactory.decodeByteArray(artBytes, 0, artBytes.size, decodeOpts) ?: return null
+            saveScaledThumbnail(decoded, maxDim = maxDim, prefix = "athumb")
+        } catch (_: Throwable) {
+            null
+        } finally {
+            try {
+                retriever.release()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    /**
+     * Captures a lightweight preview frame from a video URI and persists it as a JPEG thumbnail
+     * in app-private storage. Samples ~1s into the clip (or mid-point for shorter clips) to avoid
+     * black intro frames.
+     */
+    fun extractVideoFrameThumbnail(videoUri: Uri, durationMs: Long = 0L): String? {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(context, videoUri)
+            val effectiveDurationMs = if (durationMs > 0L) {
+                durationMs
+            } else {
+                retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+            }
+            val targetTimeUs = when {
+                effectiveDurationMs > 2_000L -> 1_000_000L
+                effectiveDurationMs > 200L -> effectiveDurationMs * 500L
+                else -> 0L
+            }
+            val maxDim = 320
+            val frame = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                retriever.getScaledFrameAtTime(
+                    targetTimeUs,
+                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                    maxDim,
+                    maxDim
+                ) ?: retriever.getScaledFrameAtTime(
+                    0L,
+                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                    maxDim,
+                    maxDim
+                )
+            } else {
+                retriever.getFrameAtTime(targetTimeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    ?: retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            } ?: return null
+
+            saveScaledThumbnail(frame, maxDim = maxDim, prefix = "vthumb")
+        } catch (_: Throwable) {
+            null
+        } finally {
+            try {
+                retriever.release()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun saveScaledThumbnail(decoded: Bitmap, maxDim: Int, prefix: String): String? {
+        return try {
             val scale = minOf(
                 maxDim.toFloat() / decoded.width.toFloat(),
                 maxDim.toFloat() / decoded.height.toFloat(),
@@ -127,12 +223,12 @@ class MediaImporter(private val context: Context) {
                 decoded
             }
 
-            val outFile = File(thumbsDir, "thumb_${System.currentTimeMillis()}_${(100..999).random()}.jpg")
+            val outFile = File(thumbsDir, "${prefix}_${System.currentTimeMillis()}_${(100..999).random()}.jpg")
             FileOutputStream(outFile).use { fos ->
-                finalBitmap.compress(Bitmap.CompressFormat.JPEG, 86, fos)
+                finalBitmap.compress(Bitmap.CompressFormat.JPEG, 84, fos)
             }
             finalBitmap.recycle()
-            outFile.absolutePath
+            if (outFile.exists() && outFile.length() > 0L) outFile.absolutePath else null
         } catch (_: Throwable) {
             null
         }

@@ -90,6 +90,7 @@ class SoundboardRepository(
                         filePath = imported.filePath,
                         format = imported.format,
                         durationMs = imported.durationMs,
+                        thumbnailPath = imported.thumbnailPath,
                         normalizedGainDb = imported.normalizedGainDb,
                         isPinned = false
                     )
@@ -108,6 +109,7 @@ class SoundboardRepository(
                 filePath = imported.filePath,
                 format = imported.format,
                 durationMs = imported.durationMs,
+                thumbnailPath = imported.thumbnailPath,
                 normalizedGainDb = imported.normalizedGainDb,
                 isPinned = false
             )

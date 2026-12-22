@@ -1156,6 +1156,18 @@ class FloatingOverlayService : Service() {
                 )
             }
 
+            val placeholderGlyph = TextView(this).apply {
+                text = "♪"
+                gravity = Gravity.CENTER
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+                setTextColor(Color.parseColor("#3300E5FF"))
+                layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+            }
+            artBox.addView(placeholderGlyph)
+
             val thumbView = ImageView(this).apply {
                 scaleType = ImageView.ScaleType.CENTER_CROP
                 layoutParams = FrameLayout.LayoutParams(
@@ -1170,20 +1182,32 @@ class FloatingOverlayService : Service() {
             if (!thumbPath.isNullOrBlank()) {
                 val cached = thumbCache.get(thumbPath)
                 if (cached != null) {
+                    placeholderGlyph.visibility = View.GONE
                     thumbView.setImageBitmap(cached)
                 } else {
+                    thumbView.setImageDrawable(null)
+                    placeholderGlyph.visibility = View.VISIBLE
                     scope.launch(Dispatchers.IO) {
-                        val bmp = decodeSmallThumb(thumbPath, 160)
+                        val f = File(thumbPath)
+                        if (!f.exists() || f.length() == 0L) {
+                            thumbCache.remove(thumbPath)
+                            return@launch
+                        }
+                        val bmp = decodeSmallThumb(thumbPath, 180)
                         if (bmp != null) {
                             thumbCache.put(thumbPath, bmp)
                             withContext(Dispatchers.Main) {
                                 if (thumbView.tag == thumbPath) {
+                                    placeholderGlyph.visibility = View.GONE
                                     thumbView.setImageBitmap(bmp)
                                 }
                             }
                         }
                     }
                 }
+            } else {
+                thumbView.setImageDrawable(null)
+                placeholderGlyph.visibility = View.VISIBLE
             }
 
             val scrim = View(this).apply {
