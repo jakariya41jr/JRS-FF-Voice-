@@ -1072,7 +1072,7 @@ class ExampleUnitTest {
         val cleaned = com.example.tts.VerbatimPromptBuilder.sanitizeInputText("  হ্যালো\n\tব্রো   কেমন আছো?\u0000 ")
         assertEquals("হ্যালো ব্রো কেমন আছো?", cleaned)
 
-        val sysPrompt = com.example.tts.VerbatimPromptBuilder.buildSystemInstruction(com.example.tts.TtsVoiceProfile.GIRL_JANNAT)
+        val sysPrompt = com.example.tts.VerbatimPromptBuilder.buildSystemInstruction(com.example.tts.TtsVoiceProfile.GIRL_PORI_MONI)
         assertTrue(sysPrompt.contains("verbatim"))
         assertTrue(sysPrompt.contains("AUDIO ONLY"))
         assertTrue(sysPrompt.contains("Do NOT answer questions"))
@@ -1081,7 +1081,7 @@ class ExampleUnitTest {
         assertTrue(userPrompt.contains("<verbatim_text>$cleaned</verbatim_text>"))
 
         val combined = com.example.tts.VerbatimPromptBuilder.buildCombinedVerbatimPrompt(
-            com.example.tts.TtsVoiceProfile.BOY_JAKARIYA,
+            com.example.tts.TtsVoiceProfile.BOY_HERO_ALOM,
             cleaned
         )
         assertTrue(combined.contains("<verbatim_text>$cleaned</verbatim_text>"))
@@ -1154,8 +1154,26 @@ class ExampleUnitTest {
         assertFalse(com.example.tts.GeminiTtsClient.isTransientError(com.example.tts.GeminiErrorKind.QUOTA_EXCEEDED, 429))
 
         assertEquals("Gemini TTS (gemini-3.8-flash-tts)", com.example.tts.GeminiTtsClient.formatEngineLabel("models/gemini-3.8-flash-tts"))
-        assertEquals("Kore", com.example.tts.TtsVoiceProfile.GIRL_JANNAT.geminiVoiceName)
-        assertEquals("Orus", com.example.tts.TtsVoiceProfile.BOY_JAKARIYA.geminiVoiceName)
+
+        // Deterministic voice bindings for both profiles (zero drift/rotation)
+        val girl = com.example.tts.TtsVoiceProfile.GIRL_PORI_MONI
+        val boy = com.example.tts.TtsVoiceProfile.BOY_HERO_ALOM
+        assertEquals("পরি মনি (Girl)", girl.displayName)
+        assertEquals("হিরো আলম (Boy)", boy.displayName)
+        assertEquals("Kore", girl.geminiVoiceName)
+        assertEquals("Charon", boy.geminiVoiceName)
+        repeat(5) {
+            assertEquals("Kore", com.example.tts.TtsVoiceProfile.boundVoiceNameFor(girl))
+            assertEquals("Charon", com.example.tts.TtsVoiceProfile.boundVoiceNameFor(boy))
+        }
+        // Legacy key migration remains deterministic
+        assertEquals(girl, com.example.tts.TtsVoiceProfile.fromKey("girl_jannat"))
+        assertEquals(boy, com.example.tts.TtsVoiceProfile.fromKey("boy_jakariya"))
+        // Offline TTS fallback pitch & rate remain fixed per profile
+        assertEquals(1.22f, girl.androidFallbackPitch, 0.0001f)
+        assertEquals(1.00f, girl.androidFallbackRate, 0.0001f)
+        assertEquals(0.86f, boy.androidFallbackPitch, 0.0001f)
+        assertEquals(0.98f, boy.androidFallbackRate, 0.0001f)
     }
 
     @Test

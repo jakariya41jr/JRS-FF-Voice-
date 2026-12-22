@@ -378,6 +378,13 @@ fun AiVoiceSettingsCard(
                             color = EmeraldActive
                         )
                     }
+                    Text(
+                        text = "Bound Voice: ${selectedProfile.displayName} → ${selectedProfile.geminiVoiceName}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = CyanVoice,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.testTag("ai_bound_voice_status_text")
+                    )
                     AnimatedVisibility(visible = keyTestState is TtsKeyTestState.Valid || keyTestState is TtsKeyTestState.Invalid) {
                         when (keyTestState) {
                             is TtsKeyTestState.Valid -> {
@@ -412,9 +419,9 @@ fun AiVoiceSettingsCard(
                 }
             }
 
-            // Voice Profile Selector (Girl Mode / Jannat vs Boy Mode / Jakariya)
+            // Voice Profile Selector (পরি মনি / Kore vs হিরো আলম / Charon)
             Text(
-                text = "Voice Profile",
+                text = "Voice Profile (Locked Binding)",
                 style = MaterialTheme.typography.labelLarge,
                 color = MaterialTheme.colorScheme.onSurface
             )
@@ -423,19 +430,19 @@ fun AiVoiceSettingsCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 VoiceProfileSelectorCard(
-                    profile = TtsVoiceProfile.GIRL_JANNAT,
-                    selected = selectedProfile == TtsVoiceProfile.GIRL_JANNAT,
+                    profile = TtsVoiceProfile.GIRL_PORI_MONI,
+                    selected = selectedProfile == TtsVoiceProfile.GIRL_PORI_MONI,
                     accent = NeonRoseJannat,
-                    onClick = { onSelectProfile(TtsVoiceProfile.GIRL_JANNAT) },
-                    testTag = "settings_voice_profile_jannat",
+                    onClick = { onSelectProfile(TtsVoiceProfile.GIRL_PORI_MONI) },
+                    testTag = "settings_voice_profile_pori_moni",
                     modifier = Modifier.weight(1f)
                 )
                 VoiceProfileSelectorCard(
-                    profile = TtsVoiceProfile.BOY_JAKARIYA,
-                    selected = selectedProfile == TtsVoiceProfile.BOY_JAKARIYA,
+                    profile = TtsVoiceProfile.BOY_HERO_ALOM,
+                    selected = selectedProfile == TtsVoiceProfile.BOY_HERO_ALOM,
                     accent = CyanVoice,
-                    onClick = { onSelectProfile(TtsVoiceProfile.BOY_JAKARIYA) },
-                    testTag = "settings_voice_profile_jakariya",
+                    onClick = { onSelectProfile(TtsVoiceProfile.BOY_HERO_ALOM) },
+                    testTag = "settings_voice_profile_hero_alom",
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -596,7 +603,7 @@ private fun VoiceProfileSelectorCard(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = if (profile == TtsVoiceProfile.GIRL_JANNAT) "Girl Mode" else "Boy Mode",
+                    text = if (profile == TtsVoiceProfile.GIRL_PORI_MONI) "Girl Mode • Kore" else "Boy Mode • Charon",
                     style = MaterialTheme.typography.labelSmall,
                     color = MutedText,
                     maxLines = 1

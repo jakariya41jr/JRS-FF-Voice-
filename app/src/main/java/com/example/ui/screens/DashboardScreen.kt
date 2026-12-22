@@ -162,7 +162,7 @@ fun DashboardScreen(
     folderToCardCount: Map<Long, Int>,
     filterTabOrder: List<String>,
     cards: List<SoundCardEntity>,
-    ttsSelectedProfile: TtsVoiceProfile = TtsVoiceProfile.GIRL_JANNAT,
+    ttsSelectedProfile: TtsVoiceProfile = TtsVoiceProfile.GIRL_PORI_MONI,
     ttsSpeakState: TtsSpeakState = TtsSpeakState.Idle,
     ttsEngineBadge: String = "Set Gemini Key in Settings",
     ttsHasApiKey: Boolean = false,

@@ -108,6 +108,12 @@ class TtsAudioCacheBridge(context: Context) {
                     tts.language = preferredLocale
                     tts.setPitch(profile.androidFallbackPitch)
                     tts.setSpeechRate(profile.androidFallbackRate)
+                    runCatching {
+                        android.util.Log.d(
+                            "JrsGeminiTts",
+                            "Offline TTS fallback profile=${profile.displayName} boundVoice=${TtsVoiceProfile.boundVoiceNameFor(profile)} pitch=${profile.androidFallbackPitch} rate=${profile.androidFallbackRate}"
+                        )
+                    }
                     val params = Bundle().apply {
                         putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, utteranceId)
                     }

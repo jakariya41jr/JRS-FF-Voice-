@@ -230,30 +230,47 @@ class ExampleRobolectricTest {
         assertEquals(2, parsed.size)
         assertEquals("gemini-3.8-flash-tts", parsed.first().modelId)
 
-        val payload = com.example.tts.GeminiTtsClient.buildGeneratePayloadJson(
-            modelId = "gemini-3.8-flash-tts",
-            sanitizedText = "হ্যালো স্কোয়াড",
-            profile = com.example.tts.TtsVoiceProfile.GIRL_JANNAT
-        )
-        val json = org.json.JSONObject(payload)
-        assertTrue(!json.has("systemInstruction"))
-        val genCfg = json.getJSONObject("generationConfig")
-        assertTrue(!genCfg.has("temperature"))
-        assertEquals("AUDIO", genCfg.getJSONArray("responseModalities").getString(0))
-        assertEquals(
-            "Kore",
-            genCfg.getJSONObject("speechConfig")
-                .getJSONObject("voiceConfig")
-                .getJSONObject("prebuiltVoiceConfig")
-                .getString("voiceName")
-        )
-        assertEquals(
-            "হ্যালো স্কোয়াড",
-            json.getJSONArray("contents")
-                .getJSONObject(0)
-                .getJSONArray("parts")
-                .getJSONObject(0)
-                .getString("text")
-        )
+        repeat(3) {
+            val girlPayload = com.example.tts.GeminiTtsClient.buildGeneratePayloadJson(
+                modelId = "gemini-3.8-flash-tts",
+                sanitizedText = "হ্যালো স্কোয়াড",
+                profile = com.example.tts.TtsVoiceProfile.GIRL_PORI_MONI
+            )
+            val girlJson = org.json.JSONObject(girlPayload)
+            assertTrue(!girlJson.has("systemInstruction"))
+            val girlGenCfg = girlJson.getJSONObject("generationConfig")
+            assertTrue(!girlGenCfg.has("temperature"))
+            assertEquals("AUDIO", girlGenCfg.getJSONArray("responseModalities").getString(0))
+            assertEquals(
+                "Kore",
+                girlGenCfg.getJSONObject("speechConfig")
+                    .getJSONObject("voiceConfig")
+                    .getJSONObject("prebuiltVoiceConfig")
+                    .getString("voiceName")
+            )
+            assertEquals(
+                "হ্যালো স্কোয়াড",
+                girlJson.getJSONArray("contents")
+                    .getJSONObject(0)
+                    .getJSONArray("parts")
+                    .getJSONObject(0)
+                    .getString("text")
+            )
+
+            val boyPayload = com.example.tts.GeminiTtsClient.buildGeneratePayloadJson(
+                modelId = "gemini-3.8-flash-tts",
+                sanitizedText = "রেডি থেকো",
+                profile = com.example.tts.TtsVoiceProfile.BOY_HERO_ALOM
+            )
+            val boyJson = org.json.JSONObject(boyPayload)
+            assertEquals(
+                "Charon",
+                boyJson.getJSONObject("generationConfig")
+                    .getJSONObject("speechConfig")
+                    .getJSONObject("voiceConfig")
+                    .getJSONObject("prebuiltVoiceConfig")
+                    .getString("voiceName")
+            )
+        }
     }
 }

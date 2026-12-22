@@ -210,7 +210,7 @@ class AppPreferences(context: Context) {
         private const val KEY_TTS_FALLBACK_MODELS = "tts_fallback_gemini_models_v1"
         private const val KEY_TTS_ANDROID_FALLBACK = "tts_android_fallback_enabled_v1"
         private const val KEY_TTS_LAST_VERIFIED_MS = "tts_last_verified_ms_v1"
-        private const val DEFAULT_TTS_VOICE_PROFILE = "girl_jannat"
+        private const val DEFAULT_TTS_VOICE_PROFILE = "girl_pori_moni"
 
         private const val KEY_CACHED_YOUTUBE_URL = "cached_dynamic_youtube_url"
         private const val KEY_CACHED_TELEGRAM_URL = "cached_dynamic_telegram_url"

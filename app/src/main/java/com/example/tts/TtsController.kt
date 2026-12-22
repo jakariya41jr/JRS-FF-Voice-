@@ -73,6 +73,12 @@ class TtsController(
     fun selectVoiceProfile(profile: TtsVoiceProfile) {
         prefs.setTtsVoiceProfileKey(profile.storageKey)
         _selectedProfile.value = profile
+        runCatching {
+            android.util.Log.d(
+                "JrsGeminiTts",
+                "Selected profile=${profile.displayName} boundVoice=${TtsVoiceProfile.boundVoiceNameFor(profile)}"
+            )
+        }
     }
 
     fun setAndroidFallbackEnabled(enabled: Boolean) {
@@ -175,7 +181,11 @@ class TtsController(
 
             val preferredModel = prefs.ttsDetectedModel.value
             val hintLabel = preferredModel?.let { GeminiTtsClient.formatEngineLabel(it) } ?: "Google Gemini TTS"
-            _speakState.value = TtsSpeakState.Synthesizing(profile = profile, engineHint = hintLabel)
+            _speakState.value = TtsSpeakState.Synthesizing(
+                profile = profile,
+                engineHint = hintLabel,
+                boundVoiceName = TtsVoiceProfile.boundVoiceNameFor(profile)
+            )
 
             val result = geminiClient.synthesizeVerbatim(
                 apiKey = apiKey,
@@ -298,11 +308,13 @@ class TtsController(
         onStatusMessage: ((String) -> Unit)?
     ) {
         val preview = text.take(28)
+        val boundVoice = TtsVoiceProfile.boundVoiceNameFor(profile)
         _speakState.value = TtsSpeakState.Playing(
             profile = profile,
             engineType = engineType,
             engineBadge = engineBadge,
-            textPreview = preview
+            textPreview = preview,
+            boundVoiceName = boundVoice
         )
 
         val started = runCatching {

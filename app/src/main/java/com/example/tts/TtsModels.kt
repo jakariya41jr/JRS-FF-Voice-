@@ -1,5 +1,13 @@
 package com.example.tts
 
+/**
+ * Deterministic voice profiles for JRS FF Voice BYOK Gemini TTS.
+ * Developer: Md Jakariya Hasan | Supported by: MOHAMMAD RISHAD
+ *
+ * Strict hardcoded prebuilt voice bindings (zero rotation, randomization, or silent drift):
+ * - "পরি মনি (Girl)" -> "Kore"
+ * - "হিরো আলম (Boy)" -> "Charon"
+ */
 enum class TtsVoiceProfile(
     val storageKey: String,
     val displayName: String,
@@ -10,31 +18,51 @@ enum class TtsVoiceProfile(
     val androidFallbackPitch: Float,
     val androidFallbackRate: Float
 ) {
-    GIRL_JANNAT(
-        storageKey = "girl_jannat",
-        displayName = "Girl Mode (Jannat)",
-        shortLabel = "Jannat",
-        subtitle = "Natural young female voice",
+    GIRL_PORI_MONI(
+        storageKey = "girl_pori_moni",
+        displayName = "পরি মনি (Girl)",
+        shortLabel = "পরি মনি",
+        subtitle = "Girl Mode • Bound: Kore",
         geminiVoiceName = "Kore",
         voiceStyleDirective = "Deliver in a clear, natural young female voice with accurate Bengali/Banglish/English pronunciation.",
-        androidFallbackPitch = 1.24f,
-        androidFallbackRate = 1.02f
-    ),
-    BOY_JAKARIYA(
-        storageKey = "boy_jakariya",
-        displayName = "Boy Mode (Jakariya)",
-        shortLabel = "Jakariya",
-        subtitle = "Natural confident male voice",
-        geminiVoiceName = "Orus",
-        voiceStyleDirective = "Deliver in a clear, natural young male voice with accurate Bengali/Banglish/English pronunciation.",
-        androidFallbackPitch = 0.88f,
+        androidFallbackPitch = 1.22f,
         androidFallbackRate = 1.00f
+    ),
+    BOY_HERO_ALOM(
+        storageKey = "boy_hero_alom",
+        displayName = "হিরো আলম (Boy)",
+        shortLabel = "হিরো আলম",
+        subtitle = "Boy Mode • Bound: Charon",
+        geminiVoiceName = "Charon",
+        voiceStyleDirective = "Deliver in a clear, natural young male voice with accurate Bengali/Banglish/English pronunciation.",
+        androidFallbackPitch = 0.86f,
+        androidFallbackRate = 0.98f
     );
 
     companion object {
+        const val BOUND_GIRL_VOICE_NAME = "Kore"
+        const val BOUND_BOY_VOICE_NAME = "Charon"
+
+        const val FIXED_GIRL_FALLBACK_PITCH = 1.22f
+        const val FIXED_GIRL_FALLBACK_RATE = 1.00f
+        const val FIXED_BOY_FALLBACK_PITCH = 0.86f
+        const val FIXED_BOY_FALLBACK_RATE = 0.98f
+
+        /**
+         * Returns the strictly locked prebuilt Gemini voice name for [profile].
+         */
+        fun boundVoiceNameFor(profile: TtsVoiceProfile): String = when (profile) {
+            GIRL_PORI_MONI -> BOUND_GIRL_VOICE_NAME
+            BOY_HERO_ALOM -> BOUND_BOY_VOICE_NAME
+        }
+
         fun fromKey(raw: String?): TtsVoiceProfile {
-            return entries.firstOrNull { it.storageKey.equals(raw?.trim(), ignoreCase = true) }
-                ?: GIRL_JANNAT
+            val clean = raw?.trim()?.lowercase().orEmpty()
+            return when (clean) {
+                "boy_hero_alom", "boy_jakariya", "hero_alom", "boy" -> BOY_HERO_ALOM
+                "girl_pori_moni", "girl_jannat", "pori_moni", "girl" -> GIRL_PORI_MONI
+                else -> GIRL_PORI_MONI
+            }
         }
     }
 }
@@ -87,14 +115,16 @@ sealed class TtsSpeakState {
     data object Idle : TtsSpeakState()
     data class Synthesizing(
         val profile: TtsVoiceProfile,
-        val engineHint: String
+        val engineHint: String,
+        val boundVoiceName: String = TtsVoiceProfile.boundVoiceNameFor(profile)
     ) : TtsSpeakState()
 
     data class Playing(
         val profile: TtsVoiceProfile,
         val engineType: TtsEngineType,
         val engineBadge: String,
-        val textPreview: String
+        val textPreview: String,
+        val boundVoiceName: String = TtsVoiceProfile.boundVoiceNameFor(profile)
     ) : TtsSpeakState()
 
     data class Error(
@@ -108,7 +138,8 @@ sealed class GeminiSynthesisResult {
         val audioBytes: ByteArray,
         val mimeType: String,
         val modelId: String,
-        val latencyMs: Long
+        val latencyMs: Long,
+        val boundVoiceName: String = ""
     ) : GeminiSynthesisResult()
 
     data class Failure(

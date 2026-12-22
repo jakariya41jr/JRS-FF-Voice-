@@ -279,11 +279,18 @@ class GeminiTtsClient {
 
         val startMs = System.currentTimeMillis()
         val endpoint = "$BASE_API_URL/models/$cleanModel:generateContent"
+        val boundVoiceName = TtsVoiceProfile.boundVoiceNameFor(profile)
         val payloadJson = buildGeneratePayloadJson(
             modelId = cleanModel,
             sanitizedText = sanitizedText,
             profile = profile
         )
+        runCatching {
+            android.util.Log.d(
+                LOG_TAG,
+                "Synthesizing profile=${profile.displayName} boundVoice=$boundVoiceName model=$cleanModel"
+            )
+        }
 
         val conn = runCatching {
             (URL(endpoint).openConnection() as HttpURLConnection).apply {
@@ -320,7 +327,7 @@ class GeminiTtsClient {
                 )
             }
 
-            parseAudioResponse(body, cleanModel, latencyMs)
+            parseAudioResponse(body, cleanModel, latencyMs, boundVoiceName)
         } catch (_: SocketTimeoutException) {
             GeminiSynthesisResult.Failure(
                 errorKind = GeminiErrorKind.NETWORK_TIMEOUT,
@@ -349,7 +356,8 @@ class GeminiTtsClient {
     private fun parseAudioResponse(
         jsonBody: String,
         modelId: String,
-        latencyMs: Long
+        latencyMs: Long,
+        boundVoiceName: String = ""
     ): GeminiSynthesisResult {
         val root = runCatching { JSONObject(jsonBody) }.getOrElse {
             return GeminiSynthesisResult.Failure(
@@ -398,7 +406,8 @@ class GeminiTtsClient {
                                     audioBytes = decoded,
                                     mimeType = mimeType.ifEmpty { "audio/L16;rate=24000" },
                                     modelId = modelId,
-                                    latencyMs = latencyMs
+                                    latencyMs = latencyMs,
+                                    boundVoiceName = boundVoiceName
                                 )
                             }
                         }
@@ -441,6 +450,7 @@ class GeminiTtsClient {
     }
 
     companion object {
+        private const val LOG_TAG = "JrsGeminiTts"
         private const val BASE_API_URL = "https://generativelanguage.googleapis.com/v1beta"
         private const val CONNECT_TIMEOUT_MS = 10_000
         private const val READ_TIMEOUT_MS = 12_000
@@ -501,6 +511,7 @@ class GeminiTtsClient {
                 }
             )
 
+            val boundVoiceName = TtsVoiceProfile.boundVoiceNameFor(profile)
             val generationConfig = JSONObject().apply {
                 put("responseModalities", JSONArray().put("AUDIO"))
                 put(
@@ -509,7 +520,7 @@ class GeminiTtsClient {
                         "voiceConfig",
                         JSONObject().put(
                             "prebuiltVoiceConfig",
-                            JSONObject().put("voiceName", profile.geminiVoiceName)
+                            JSONObject().put("voiceName", boundVoiceName)
                         )
                     )
                 )

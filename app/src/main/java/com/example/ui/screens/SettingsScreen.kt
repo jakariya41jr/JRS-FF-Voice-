@@ -129,7 +129,7 @@ fun SettingsScreen(
     ttsDetectedModel: String? = null,
     ttsDetectedEngineLabel: String = "",
     ttsKeyTestState: TtsKeyTestState = TtsKeyTestState.Idle,
-    ttsSelectedProfile: TtsVoiceProfile = TtsVoiceProfile.GIRL_JANNAT,
+    ttsSelectedProfile: TtsVoiceProfile = TtsVoiceProfile.GIRL_PORI_MONI,
     ttsAndroidFallbackEnabled: Boolean = true,
     onBack: () -> Unit,
     onCheckRoot: () -> Unit,
@@ -800,6 +800,11 @@ fun SettingsScreen(
                     )
                     Text(
                         text = "Developer: Md Jakariya Hasan (jakariya41jr)",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MutedText
+                    )
+                    Text(
+                        text = "Supported by: MOHAMMAD RISHAD",
                         style = MaterialTheme.typography.bodySmall,
                         color = MutedText
                     )

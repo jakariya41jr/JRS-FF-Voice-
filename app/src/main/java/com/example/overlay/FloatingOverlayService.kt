@@ -84,8 +84,8 @@ class FloatingOverlayService : Service() {
     private var injectionBtn: TextView? = null
     private var myVoiceBtn: TextView? = null
     private var ttsInputEt: EditText? = null
-    private var ttsJannatPill: TextView? = null
-    private var ttsJakariyaPill: TextView? = null
+    private var ttsGirlPill: TextView? = null
+    private var ttsBoyPill: TextView? = null
     private var ttsPlayBtn: TextView? = null
     private var ttsStatusMini: TextView? = null
     private var tabScroll: HorizontalScrollView? = null
@@ -1291,7 +1291,7 @@ class FloatingOverlayService : Service() {
             }
         }
 
-        // Top mini row: voice profile pills (Jannat / Jakariya) + compact engine/status badge
+        // Top mini row: voice profile pills (পরি মনি / হিরো আলম) + compact engine/status badge
         val topRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1303,8 +1303,8 @@ class FloatingOverlayService : Service() {
             }
         }
 
-        val jannatPill = TextView(this).apply {
-            text = TtsVoiceProfile.GIRL_JANNAT.shortLabel
+        val girlPill = TextView(this).apply {
+            text = TtsVoiceProfile.GIRL_PORI_MONI.shortLabel
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
             paint.isFakeBoldText = true
             gravity = Gravity.CENTER
@@ -1316,15 +1316,16 @@ class FloatingOverlayService : Service() {
             ).apply {
                 marginEnd = dp(5)
             }
+            contentDescription = TtsVoiceProfile.GIRL_PORI_MONI.displayName
             attachPressScale(this, 0.93f)
             setOnClickListener {
-                container.ttsController.selectVoiceProfile(TtsVoiceProfile.GIRL_JANNAT)
+                container.ttsController.selectVoiceProfile(TtsVoiceProfile.GIRL_PORI_MONI)
             }
         }
-        ttsJannatPill = jannatPill
+        ttsGirlPill = girlPill
 
-        val jakariyaPill = TextView(this).apply {
-            text = TtsVoiceProfile.BOY_JAKARIYA.shortLabel
+        val boyPill = TextView(this).apply {
+            text = TtsVoiceProfile.BOY_HERO_ALOM.shortLabel
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
             paint.isFakeBoldText = true
             gravity = Gravity.CENTER
@@ -1336,15 +1337,16 @@ class FloatingOverlayService : Service() {
             ).apply {
                 marginEnd = dp(6)
             }
+            contentDescription = TtsVoiceProfile.BOY_HERO_ALOM.displayName
             attachPressScale(this, 0.93f)
             setOnClickListener {
-                container.ttsController.selectVoiceProfile(TtsVoiceProfile.BOY_JAKARIYA)
+                container.ttsController.selectVoiceProfile(TtsVoiceProfile.BOY_HERO_ALOM)
             }
         }
-        ttsJakariyaPill = jakariyaPill
+        ttsBoyPill = boyPill
 
         val statusMini = TextView(this).apply {
-            text = container.ttsController.lastUsedEngineBadge.value
+            text = "${container.ttsController.lastUsedEngineBadge.value} • ${container.ttsController.selectedProfile.value.geminiVoiceName}"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
             setTextColor(Color.parseColor("#94A3B8"))
             maxLines = 1
@@ -1354,8 +1356,8 @@ class FloatingOverlayService : Service() {
         }
         ttsStatusMini = statusMini
 
-        topRow.addView(jannatPill)
-        topRow.addView(jakariyaPill)
+        topRow.addView(girlPill)
+        topRow.addView(boyPill)
         topRow.addView(statusMini)
 
         // Input row: verbatim EditText + Play/Inject button (NO API key field on overlay)
@@ -1502,29 +1504,29 @@ class FloatingOverlayService : Service() {
         speakState: TtsSpeakState,
         engineBadge: String
     ) {
-        val jannatActive = profile == TtsVoiceProfile.GIRL_JANNAT
-        val jakariyaActive = profile == TtsVoiceProfile.BOY_JAKARIYA
+        val girlActive = profile == TtsVoiceProfile.GIRL_PORI_MONI
+        val boyActive = profile == TtsVoiceProfile.BOY_HERO_ALOM
 
-        ttsJannatPill?.apply {
-            setTextColor(if (jannatActive) Color.parseColor("#0B0E12") else Color.parseColor("#CBD5E1"))
+        ttsGirlPill?.apply {
+            setTextColor(if (girlActive) Color.parseColor("#0B0E12") else Color.parseColor("#CBD5E1"))
             background = GradientDrawable().apply {
-                setColor(if (jannatActive) Color.parseColor("#FF4D9D") else Color.parseColor("#1E2530"))
+                setColor(if (girlActive) Color.parseColor("#FF4D9D") else Color.parseColor("#1E2530"))
                 cornerRadius = dp(8).toFloat()
                 setStroke(
                     dp(1),
-                    if (jannatActive) Color.parseColor("#FF4D9D") else Color.parseColor("#334155")
+                    if (girlActive) Color.parseColor("#FF4D9D") else Color.parseColor("#334155")
                 )
             }
         }
 
-        ttsJakariyaPill?.apply {
-            setTextColor(if (jakariyaActive) Color.parseColor("#0B0E12") else Color.parseColor("#CBD5E1"))
+        ttsBoyPill?.apply {
+            setTextColor(if (boyActive) Color.parseColor("#0B0E12") else Color.parseColor("#CBD5E1"))
             background = GradientDrawable().apply {
-                setColor(if (jakariyaActive) Color.parseColor("#00E5FF") else Color.parseColor("#1E2530"))
+                setColor(if (boyActive) Color.parseColor("#00E5FF") else Color.parseColor("#1E2530"))
                 cornerRadius = dp(8).toFloat()
                 setStroke(
                     dp(1),
-                    if (jakariyaActive) Color.parseColor("#00E5FF") else Color.parseColor("#334155")
+                    if (boyActive) Color.parseColor("#00E5FF") else Color.parseColor("#334155")
                 )
             }
         }
@@ -1542,7 +1544,7 @@ class FloatingOverlayService : Service() {
                     when (speakState) {
                         is TtsSpeakState.Playing -> Color.parseColor("#EF4444")
                         is TtsSpeakState.Synthesizing -> Color.parseColor("#8B5CF6")
-                        else -> if (jannatActive) Color.parseColor("#FF4D9D") else Color.parseColor("#00E5FF")
+                        else -> if (girlActive) Color.parseColor("#FF4D9D") else Color.parseColor("#00E5FF")
                     }
                 )
                 cornerRadius = dp(9).toFloat()
@@ -1551,10 +1553,10 @@ class FloatingOverlayService : Service() {
 
         ttsStatusMini?.apply {
             text = when (speakState) {
-                is TtsSpeakState.Synthesizing -> "Generating…"
-                is TtsSpeakState.Playing -> "Playing • ${speakState.engineBadge}"
+                is TtsSpeakState.Synthesizing -> "Generating • ${speakState.boundVoiceName}"
+                is TtsSpeakState.Playing -> "Playing • ${speakState.boundVoiceName}"
                 is TtsSpeakState.Error -> speakState.message.take(36)
-                is TtsSpeakState.Idle -> engineBadge
+                is TtsSpeakState.Idle -> "$engineBadge • ${profile.geminiVoiceName}"
             }
             setTextColor(
                 when (speakState) {
