@@ -40,7 +40,7 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun `isfile archive index strips bom normalizes paths and resolves root folder prefixes`() {
+    fun `jrsff archive index strips bom normalizes paths and resolves root folder prefixes`() {
         val bomJson = "\uFEFF{\"cards\":[{\"name\":\"Rush\",\"audio\":\"./audio\\\\001.wav\"}]}"
         assertTrue(VoicePackPathHelper.stripUtf8Bom(bomJson).startsWith("{"))
         assertEquals("audio/001.wav", VoicePackPathHelper.normalizeArchivePath("./audio\\001.wav"))
@@ -78,12 +78,12 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun `real isfile zip archive with manifest and missing image resolves cleanly via ZipFile`() {
-        val packFile = File.createTempFile("funny_voice_pack_test", ".isfile")
+    fun `real jrsff zip archive with manifest and missing image resolves cleanly via ZipFile`() {
+        val packFile = File.createTempFile("funny_voice_pack_test", ".jrsff")
         try {
             val manifest = """
                 {
-                  "format": "isfile",
+                  "format": "jrsff",
                   "version": 1,
                   "app": "JRS FF VOICE",
                   "count": 2,
@@ -1054,5 +1054,87 @@ class ExampleUnitTest {
         )!!
         assertTrue(injected.contains("\"versionCode\":2"))
         assertTrue(injected.contains("\"versionName\":\"1.1\""))
+    }
+
+    @Test
+    fun `voice pack manager enforces jrsff extension strictly and rejects isfile`() {
+        assertTrue(com.example.backup.VoicePackManager.isSupportedJrsffName("squad_pack.jrsff"))
+        assertTrue(com.example.backup.VoicePackManager.isSupportedJrsffName("  MY_PACK.JRSFF  "))
+        assertFalse(com.example.backup.VoicePackManager.isSupportedJrsffName("old_pack.isfile"))
+        assertFalse(com.example.backup.VoicePackManager.isSupportedJrsffName("archive.zip"))
+        assertFalse(com.example.backup.VoicePackManager.isSupportedJrsffName("clip.mp3"))
+        assertFalse(com.example.backup.VoicePackManager.isSupportedJrsffName(""))
+        assertFalse(com.example.backup.VoicePackManager.isSupportedJrsffName(null))
+    }
+
+    @Test
+    fun `verbatim prompt builder sanitizes text enforces verbatim tags and detects refusals`() {
+        val cleaned = com.example.tts.VerbatimPromptBuilder.sanitizeInputText("  হ্যালো\n\tব্রো   কেমন আছো?\u0000 ")
+        assertEquals("হ্যালো ব্রো কেমন আছো?", cleaned)
+
+        val sysPrompt = com.example.tts.VerbatimPromptBuilder.buildSystemInstruction(com.example.tts.TtsVoiceProfile.GIRL_JANNAT)
+        assertTrue(sysPrompt.contains("verbatim"))
+        assertTrue(sysPrompt.contains("AUDIO ONLY"))
+        assertTrue(sysPrompt.contains("Do NOT answer questions"))
+
+        val userPrompt = com.example.tts.VerbatimPromptBuilder.buildVerbatimUserPrompt(cleaned)
+        assertTrue(userPrompt.contains("<verbatim_text>$cleaned</verbatim_text>"))
+
+        val combined = com.example.tts.VerbatimPromptBuilder.buildCombinedVerbatimPrompt(
+            com.example.tts.TtsVoiceProfile.BOY_JAKARIYA,
+            cleaned
+        )
+        assertTrue(combined.contains("<verbatim_text>$cleaned</verbatim_text>"))
+        assertTrue(com.example.tts.VerbatimPromptBuilder.looksLikeRefusalOrChatter("Sorry, I cannot do that"))
+        assertFalse(com.example.tts.VerbatimPromptBuilder.looksLikeRefusalOrChatter(""))
+        assertFalse(com.example.tts.VerbatimPromptBuilder.looksLikeRefusalOrChatter(null))
+    }
+
+    @Test
+    fun `gemini tts client scores parses and maps errors cleanly`() {
+        assertTrue(
+            com.example.tts.GeminiTtsClient.scoreTtsModel("gemini-2.5-flash-preview-tts") >
+                com.example.tts.GeminiTtsClient.scoreTtsModel("gemini-2.5-flash")
+        )
+        assertTrue(com.example.tts.GeminiTtsClient.scoreTtsModel("text-embedding-004") < 0)
+
+        assertEquals(
+            com.example.tts.GeminiErrorKind.INVALID_KEY,
+            com.example.tts.GeminiTtsClient.mapHttpError(401, "API_KEY_INVALID").first
+        )
+        assertEquals(
+            com.example.tts.GeminiErrorKind.QUOTA_EXCEEDED,
+            com.example.tts.GeminiTtsClient.mapHttpError(429, "RESOURCE_EXHAUSTED").first
+        )
+        assertEquals(
+            com.example.tts.GeminiErrorKind.MODEL_UNAVAILABLE,
+            com.example.tts.GeminiTtsClient.mapHttpError(404, "not found").first
+        )
+        assertEquals(
+            com.example.tts.GeminiErrorKind.NETWORK_TIMEOUT,
+            com.example.tts.GeminiTtsClient.mapHttpError(503, "unavailable").first
+        )
+        assertEquals("Gemini TTS (gemini-2.5-flash-preview-tts)", com.example.tts.GeminiTtsClient.formatEngineLabel("models/gemini-2.5-flash-preview-tts"))
+        assertEquals("Kore", com.example.tts.TtsVoiceProfile.GIRL_JANNAT.geminiVoiceName)
+        assertEquals("Orus", com.example.tts.TtsVoiceProfile.BOY_JAKARIYA.geminiVoiceName)
+    }
+
+    @Test
+    fun `tts audio cache bridge wraps raw pcm into valid riff wav and masks keys safely`() {
+        assertEquals(24000, com.example.tts.TtsAudioCacheBridge.parseSampleRateFromMime("audio/L16;rate=24000"))
+        assertEquals(16000, com.example.tts.TtsAudioCacheBridge.parseSampleRateFromMime("audio/pcm; rate=16000"))
+        assertEquals(24000, com.example.tts.TtsAudioCacheBridge.parseSampleRateFromMime(null))
+
+        val pcm = ByteArray(4800) { (it % 127).toByte() }
+        assertFalse(com.example.tts.TtsAudioCacheBridge.isAlreadyWavContainer(pcm))
+        val wav = com.example.tts.TtsAudioCacheBridge.wrapPcm16MonoToWav(pcm, sampleRate = 24000)
+        assertTrue(com.example.tts.TtsAudioCacheBridge.isAlreadyWavContainer(wav))
+        assertEquals(44 + pcm.size, wav.size)
+        assertEquals("RIFF", String(wav, 0, 4, Charsets.US_ASCII))
+        assertEquals("WAVE", String(wav, 8, 4, Charsets.US_ASCII))
+
+        assertEquals("", com.example.tts.GeminiKeyStorage.maskApiKey(""))
+        assertEquals("••••••••", com.example.tts.GeminiKeyStorage.maskApiKey("short"))
+        assertEquals("AIza••••••9xyz", com.example.tts.GeminiKeyStorage.maskApiKey("AIzaSyDummyKey1234569xyz"))
     }
 }

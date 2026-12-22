@@ -23,6 +23,11 @@ val AmberHighlight = Color(0xFFF59E0B)
 // Stop / Alert State
 val SoftRedStop = Color(0xFFEF4444)
 
+// Neon Cyberpunk AI Voice & Glassmorphism Accents
+val NeonRoseJannat = Color(0xFFFF4D9D)
+val GlassSurface = Color(0xCC181E27)
+val GlassBorder = Color(0x4D00E5FF)
+
 // Muted Dark-Mode Accents for Sound Cards & Custom Folders
 val MutedAccentPalette: List<Color> = listOf(
     Color(0xFF38BDF8), // Sky Teal

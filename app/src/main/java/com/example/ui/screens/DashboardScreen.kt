@@ -118,9 +118,12 @@ import kotlinx.coroutines.delay
 import com.example.system.ActivePrivilegeBackend
 import com.example.system.RootAccessState
 import com.example.system.ShizukuServiceStatus
+import com.example.tts.TtsSpeakState
+import com.example.tts.TtsVoiceProfile
 import com.example.ui.components.AssignFoldersDialog
 import com.example.ui.components.DeleteFolderDialog
 import com.example.ui.components.FolderEditorDialog
+import com.example.ui.components.InstantVoiceCard
 import com.example.ui.components.SoundGridCard
 import com.example.ui.components.pressScale
 import com.example.ui.theme.AmberHighlight
@@ -159,9 +162,18 @@ fun DashboardScreen(
     folderToCardCount: Map<Long, Int>,
     filterTabOrder: List<String>,
     cards: List<SoundCardEntity>,
+    ttsSelectedProfile: TtsVoiceProfile = TtsVoiceProfile.GIRL_JANNAT,
+    ttsSpeakState: TtsSpeakState = TtsSpeakState.Idle,
+    ttsEngineBadge: String = "Set Gemini Key in Settings",
+    ttsHasApiKey: Boolean = false,
+    ttsAndroidFallbackEnabled: Boolean = true,
     onRetryRoot: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenShizukuSettings: () -> Unit,
+    onOpenAiVoiceSettings: () -> Unit = onOpenSettings,
+    onSelectTtsProfile: (TtsVoiceProfile) -> Unit = {},
+    onSpeakInstantVoice: (String) -> Unit = {},
+    onStopInstantVoice: () -> Unit = {},
     onRequestOverlayPermission: () -> Unit,
     onToggleOverlay: () -> Unit,
     onToggleInjection: () -> Unit,
@@ -262,6 +274,18 @@ fun DashboardScreen(
                         onToggleInjection = onToggleInjection,
                         onMyVoiceChange = onMyVoiceChange,
                         onStopAll = onStopAll
+                    )
+
+                    InstantVoiceCard(
+                        selectedProfile = ttsSelectedProfile,
+                        speakState = ttsSpeakState,
+                        engineBadge = ttsEngineBadge,
+                        hasApiKey = ttsHasApiKey,
+                        androidFallbackEnabled = ttsAndroidFallbackEnabled,
+                        onSelectProfile = onSelectTtsProfile,
+                        onSpeakOrInject = onSpeakInstantVoice,
+                        onStop = onStopInstantVoice,
+                        onOpenAiSettings = onOpenAiVoiceSettings
                     )
 
                     SoundLibraryHeader(

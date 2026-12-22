@@ -223,6 +223,13 @@ class VoicePackManager(
         sourceUri: Uri,
         existingCards: List<SoundCardEntity> = emptyList()
     ): PackInspectResult = withContext(Dispatchers.IO) {
+        val displayName = resolveDisplayName(sourceUri)
+        if (!isSupportedJrsffName(displayName)) {
+            return@withContext PackInspectResult.Error(
+                "Only .jrsff voice pack files are supported. Please select a valid .jrsff file."
+            )
+        }
+
         val prepared = prepareArchiveFile(sourceUri)
         val archiveFile = prepared?.first
         val ownsCachedFile = prepared?.second ?: false
@@ -241,14 +248,14 @@ class VoicePackManager(
         if (archiveRead == null) {
             if (ownsCachedFile) archiveFile?.delete()
             return@withContext PackInspectResult.Error(
-                "Could not open the selected file as a ZIP/.isfile/.jrsff archive."
+                "Could not open the selected file as a .jrsff voice pack."
             )
         }
 
         if (archiveRead.entryNames.isEmpty()) {
             if (ownsCachedFile) archiveFile?.delete()
             return@withContext PackInspectResult.Error(
-                "Archive opened (ZIP error: ${archiveRead.diagnosticNote ?: "none"}), but 0 entries were found inside."
+                "Voice pack opened (archive error: ${archiveRead.diagnosticNote ?: "none"}), but 0 entries were found inside."
             )
         }
 
@@ -859,5 +866,39 @@ class VoicePackManager(
             return FileInputStream(direct)
         }
         return context.contentResolver.openInputStream(uri)
+    }
+
+    private fun resolveDisplayName(uri: Uri): String? {
+        val directPathName = resolveDirectFile(uri)?.name
+        if (!directPathName.isNullOrBlank()) return directPathName
+
+        runCatching {
+            context.contentResolver.query(
+                uri,
+                arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) {
+                        val name = cursor.getString(idx)
+                        if (!name.isNullOrBlank()) return name
+                    }
+                }
+            }
+        }
+        return uri.lastPathSegment
+    }
+
+    companion object {
+        const val VOICE_PACK_EXTENSION = "jrsff"
+
+        fun isSupportedJrsffName(rawName: String?): Boolean {
+            if (rawName.isNullOrBlank()) return false
+            val cleaned = rawName.trim().substringBefore('?').substringBefore('#').lowercase()
+            return cleaned.endsWith(".$VOICE_PACK_EXTENSION")
+        }
     }
 }

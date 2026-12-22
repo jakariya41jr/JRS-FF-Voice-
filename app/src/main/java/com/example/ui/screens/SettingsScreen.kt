@@ -74,6 +74,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.BuildConfig
 import com.example.audio.InjectionMode
 import com.example.audio.InjectionStatus
 import com.example.auth.AuthSession
@@ -82,13 +83,15 @@ import com.example.auth.SessionExpiryState
 import com.example.backup.DuplicateImportMode
 import com.example.backup.ParsedVoicePack
 import com.example.security.NativeGateStatus
-import kotlinx.coroutines.delay
 import com.example.system.ActivePrivilegeBackend
 import com.example.system.PrivilegeModePreference
 import com.example.system.RootAccessState
 import com.example.system.RootAudioCapabilities
 import com.example.system.ShizukuServiceStatus
 import com.example.system.VoiceChatRouteMode
+import com.example.tts.TtsKeyTestState
+import com.example.tts.TtsVoiceProfile
+import com.example.ui.components.AiVoiceSettingsCard
 import com.example.ui.components.pressScale
 import com.example.ui.theme.AmberHighlight
 import com.example.ui.theme.CyanVoice
@@ -103,14 +106,16 @@ import com.example.ui.theme.VioletPlaying
 @Composable
 fun SettingsScreen(
     activeSession: AuthSession? = null,
-    resolveGateStatus: (Long) -> NativeGateStatus = { NativeGateStatus.GRANTED },
+    resolveGateStatus: () -> NativeGateStatus = { NativeGateStatus.UNAUTHENTICATED },
     rootState: RootAccessState,
     activeBackend: ActivePrivilegeBackend,
     privilegeModePreference: PrivilegeModePreference,
     shizukuStatus: ShizukuServiceStatus,
     focusShizukuSection: Boolean,
+    focusAiSection: Boolean = false,
     audioCapabilities: RootAudioCapabilities,
     injectionStatus: InjectionStatus,
+    myVoiceEnabled: Boolean = false,
     hasOverlayPermission: Boolean,
     isOverlayRunning: Boolean,
     rootHalGuard: Boolean,
@@ -118,6 +123,14 @@ fun SettingsScreen(
     totalCardCount: Int,
     isPackBusy: Boolean,
     pendingVoicePack: ParsedVoicePack?,
+    ttsHasApiKey: Boolean = false,
+    ttsMaskedKey: String = "",
+    ttsIsKeystoreDegraded: Boolean = false,
+    ttsDetectedModel: String? = null,
+    ttsDetectedEngineLabel: String = "",
+    ttsKeyTestState: TtsKeyTestState = TtsKeyTestState.Idle,
+    ttsSelectedProfile: TtsVoiceProfile = TtsVoiceProfile.GIRL_JANNAT,
+    ttsAndroidFallbackEnabled: Boolean = true,
     onBack: () -> Unit,
     onCheckRoot: () -> Unit,
     onPrivilegeModeChange: (PrivilegeModePreference) -> Unit,
@@ -125,7 +138,7 @@ fun SettingsScreen(
     onRefreshShizukuStatus: () -> Unit,
     onReProbeAudioRoute: () -> Unit,
     onToggleInjection: () -> Unit,
-    onLogout: () -> Unit,
+    onMyVoiceChange: (Boolean) -> Unit = {},
     onRequestOverlayPermission: () -> Unit,
     onToggleOverlay: () -> Unit,
     onRootHalGuardChange: (Boolean) -> Unit,
@@ -134,6 +147,11 @@ fun SettingsScreen(
     onImportVoicePackClick: () -> Unit,
     onConfirmMergePack: (DuplicateImportMode) -> Unit,
     onDismissPendingPack: () -> Unit,
+    onTestAndSaveGeminiKey: (String) -> Unit = {},
+    onClearGeminiKey: () -> Unit = {},
+    onSelectTtsProfile: (TtsVoiceProfile) -> Unit = {},
+    onTtsAndroidFallbackChange: (Boolean) -> Unit = {},
+    onLogout: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     BackHandler(onBack = onBack)
@@ -142,37 +160,36 @@ fun SettingsScreen(
     var showShizukuGuide by remember(focusShizukuSection, shizukuStatus.isRunning) {
         mutableStateOf(focusShizukuSection || !shizukuStatus.isRunning || !shizukuStatus.isPermissionGranted)
     }
-    var nowMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(Unit) {
-        while (true) {
-            delay(30_000L)
-            nowMillis = System.currentTimeMillis()
-        }
-    }
-    LaunchedEffect(Unit) {
+    LaunchedEffect(focusShizukuSection, focusAiSection) {
         onRefreshShizukuStatus()
-        if (focusShizukuSection) {
-            scrollState.animateScrollTo(240)
+        if (focusAiSection) {
+            scrollState.animateScrollTo(0)
+        } else if (focusShizukuSection) {
+            scrollState.animateScrollTo(520)
         }
-    }
-
-    val gateStatus = remember(activeSession, nowMillis) {
-        resolveGateStatus(nowMillis)
-    }
-    val expiryDisplay = remember(activeSession, gateStatus, nowMillis) {
-        SessionExpiryFormatter.format(
-            session = activeSession,
-            gateStatus = gateStatus,
-            nowMillis = nowMillis
-        )
     }
 
     val isRootGranted = rootState == RootAccessState.GRANTED
+    var nowTickMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(activeSession?.expiresAtMillis) {
+        while (true) {
+            nowTickMillis = System.currentTimeMillis()
+            kotlinx.coroutines.delay(30_000L)
+        }
+    }
+    val sessionExpiryDisplay = remember(activeSession, nowTickMillis) {
+        SessionExpiryFormatter.format(
+            session = activeSession,
+            gateStatus = resolveGateStatus(),
+            nowMillis = nowTickMillis
+        )
+    }
     val backInteraction = remember { MutableInteractionSource() }
     val checkRootInteraction = remember { MutableInteractionSource() }
     val overlayInteraction = remember { MutableInteractionSource() }
     val exportInteraction = remember { MutableInteractionSource() }
     val importInteraction = remember { MutableInteractionSource() }
+    val logoutInteraction = remember { MutableInteractionSource() }
 
     val rootStatusTarget = when (rootState) {
         RootAccessState.GRANTED -> EmeraldActive
@@ -245,159 +262,24 @@ fun SettingsScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // 0. Remote Session & Access Card
-            Surface(
-                shape = RoundedCornerShape(18.dp),
-                color = MutedSurface,
-                border = BorderStroke(1.dp, MutedBorder),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    val badgeText = when (gateStatus) {
-                        NativeGateStatus.GRANTED -> "VERIFIED"
-                        NativeGateStatus.EXPIRED -> "EXPIRED"
-                        NativeGateStatus.BANNED -> "BLOCKED"
-                        NativeGateStatus.UNAUTHENTICATED -> "LOCKED"
-                    }
-                    val badgeColor = when (gateStatus) {
-                        NativeGateStatus.GRANTED -> EmeraldActive
-                        NativeGateStatus.EXPIRED, NativeGateStatus.BANNED -> SoftRedStop
-                        NativeGateStatus.UNAUTHENTICATED -> AmberHighlight
-                    }
-                    val expiryColor = when (expiryDisplay.state) {
-                        SessionExpiryState.ACTIVE -> CyanVoice
-                        SessionExpiryState.EXPIRING_SOON -> AmberHighlight
-                        SessionExpiryState.EXPIRED -> SoftRedStop
-                        SessionExpiryState.FALLBACK -> MaterialTheme.colorScheme.onSurface
-                    }
-                    val expiryBorder = when (expiryDisplay.state) {
-                        SessionExpiryState.ACTIVE -> MutedBorder
-                        SessionExpiryState.EXPIRING_SOON -> AmberHighlight.copy(alpha = 0.55f)
-                        SessionExpiryState.EXPIRED -> SoftRedStop.copy(alpha = 0.65f)
-                        SessionExpiryState.FALLBACK -> MutedBorder
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.VerifiedUser,
-                                contentDescription = "Session Status",
-                                tint = badgeColor,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "Session & Access",
-                                style = MaterialTheme.typography.titleMedium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = badgeColor.copy(alpha = 0.16f),
-                            border = BorderStroke(1.dp, badgeColor)
-                        ) {
-                            Text(
-                                text = badgeText,
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.Bold,
-                                color = badgeColor,
-                                maxLines = 1,
-                                softWrap = false,
-                                modifier = Modifier
-                                    .padding(horizontal = 8.dp, vertical = 4.dp)
-                                    .testTag("settings_session_status_badge")
-                            )
-                        }
-                    }
-
-                    // Key Expiry info strip placed below header to prevent crowding/overlap on narrow screens
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = MutedCard,
-                        border = BorderStroke(1.dp, expiryBorder),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Schedule,
-                                contentDescription = "Access Key Expiry",
-                                tint = expiryColor,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Column(
-                                modifier = Modifier.weight(1f),
-                                verticalArrangement = Arrangement.spacedBy(2.dp)
-                            ) {
-                                Text(
-                                    text = "Access Key Expiry",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MutedText,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    text = expiryDisplay.headline,
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = expiryColor,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.testTag("settings_key_expiry_text")
-                                )
-                                expiryDisplay.detail?.let { detailText ->
-                                    Text(
-                                        text = detailText,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MutedText,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    Button(
-                        onClick = onLogout,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = SoftRedStop.copy(alpha = 0.18f),
-                            contentColor = SoftRedStop
-                        ),
-                        border = BorderStroke(1.dp, SoftRedStop),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp)
-                            .testTag("settings_logout_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.Logout,
-                            contentDescription = "Logout",
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Logout", fontWeight = FontWeight.Bold)
-                    }
-                }
-            }
+            // 0. JRS AI Voice Settings (ONLY location for BYOK Gemini API Key)
+            AiVoiceSettingsCard(
+                hasApiKey = ttsHasApiKey,
+                maskedKey = ttsMaskedKey,
+                isKeystoreDegraded = ttsIsKeystoreDegraded,
+                detectedModel = ttsDetectedModel,
+                detectedEngineLabel = ttsDetectedEngineLabel,
+                keyTestState = ttsKeyTestState,
+                selectedProfile = ttsSelectedProfile,
+                androidFallbackEnabled = ttsAndroidFallbackEnabled,
+                myVoiceEnabled = myVoiceEnabled,
+                injectionStatus = injectionStatus,
+                onTestAndSaveKey = onTestAndSaveGeminiKey,
+                onClearKey = onClearGeminiKey,
+                onSelectProfile = onSelectTtsProfile,
+                onAndroidFallbackChange = onTtsAndroidFallbackChange,
+                onMyVoiceChange = onMyVoiceChange
+            )
 
             // 1. Shizuku & Execution Mode Section (Root + Non-Root Shizuku)
             ShizukuAndPrivilegeCard(
@@ -663,7 +545,7 @@ fun SettingsScreen(
                 }
             }
 
-            // 2. Voice Pack Import & Export Section (.jrsff / .isfile)
+            // 2. Voice Pack Import & Export Section (.jrsff only)
             Surface(
                 shape = RoundedCornerShape(18.dp),
                 color = MutedSurface,
@@ -683,11 +565,11 @@ fun SettingsScreen(
                             tint = VioletPlaying
                         )
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("Voice Pack (.jrsff / .isfile)", style = MaterialTheme.typography.titleMedium)
+                        Text("Voice Pack (.jrsff)", style = MaterialTheme.typography.titleMedium)
                     }
 
                     Text(
-                        text = "Export all $totalCardCount soundboard clip(s) as a .jrsff pack, or import a .isfile / .jrsff / .zip pack to merge new voices without deleting existing ones.",
+                        text = "Export all $totalCardCount soundboard clip(s) as a .jrsff pack, or import a .jrsff pack to merge new voices without deleting existing ones.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MutedText
                     )
@@ -798,6 +680,133 @@ fun SettingsScreen(
                             checkedTrackColor = EmeraldActive
                         ),
                         modifier = Modifier.testTag("settings_normalize_switch")
+                    )
+                }
+            }
+
+            // 4. Session & Access Card (Active Key Expiry + Logout)
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = MutedSurface,
+                border = BorderStroke(1.dp, MutedBorder),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("settings_session_card")
+            ) {
+                val expiryColor = when (sessionExpiryDisplay.state) {
+                    SessionExpiryState.ACTIVE -> EmeraldActive
+                    SessionExpiryState.EXPIRING_SOON -> AmberHighlight
+                    SessionExpiryState.EXPIRED -> SoftRedStop
+                    SessionExpiryState.FALLBACK -> CyanVoice
+                }
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Filled.VerifiedUser,
+                                contentDescription = "Session Status",
+                                tint = expiryColor
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Session & Access", style = MaterialTheme.typography.titleMedium)
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = expiryColor.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, expiryColor.copy(alpha = 0.65f))
+                        ) {
+                            Text(
+                                text = sessionExpiryDisplay.headline,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = expiryColor,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                                    .testTag("settings_session_expiry_badge")
+                            )
+                        }
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Schedule,
+                            contentDescription = "Expiry",
+                            tint = MutedText,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = sessionExpiryDisplay.detail ?: "Validated Access Key session active",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MutedText
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = onLogout,
+                        interactionSource = logoutInteraction,
+                        border = BorderStroke(1.dp, SoftRedStop.copy(alpha = 0.7f)),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .pressScale(logoutInteraction)
+                            .testTag("settings_logout_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.Logout,
+                            contentDescription = "Logout",
+                            tint = SoftRedStop,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Logout",
+                            fontWeight = FontWeight.Bold,
+                            color = SoftRedStop
+                        )
+                    }
+                }
+            }
+
+            // 5. App Version & Developer Credit Footer
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MutedCard.copy(alpha = 0.72f),
+                border = BorderStroke(1.dp, MutedBorder),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = "JRS FF Voice v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = CyanVoice,
+                        modifier = Modifier.testTag("settings_app_version_text")
+                    )
+                    Text(
+                        text = "Developer: Md Jakariya Hasan (jakariya41jr)",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MutedText
+                    )
+                    Text(
+                        text = "Access Key Auth • Root Audio Routing • BYOK Gemini TTS • .jrsff Packs",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MutedText.copy(alpha = 0.8f)
                     )
                 }
             }

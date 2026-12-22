@@ -1,0 +1,597 @@
+package com.example.ui.components
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.RadioButtonUnchecked
+import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.example.audio.InjectionMode
+import com.example.audio.InjectionStatus
+import com.example.tts.TtsKeyTestState
+import com.example.tts.TtsVoiceProfile
+import com.example.ui.theme.AmberHighlight
+import com.example.ui.theme.CyanVoice
+import com.example.ui.theme.EmeraldActive
+import com.example.ui.theme.GlassSurface
+import com.example.ui.theme.MutedBorder
+import com.example.ui.theme.MutedCard
+import com.example.ui.theme.MutedText
+import com.example.ui.theme.NeonRoseJannat
+import com.example.ui.theme.SoftRedStop
+import com.example.ui.theme.VioletPlaying
+
+/**
+ * Dedicated "JRS AI Voice Settings" card — the ONLY screen in the app that accepts
+ * the user's BYOK Google Gemini API Key.
+ */
+@Composable
+fun AiVoiceSettingsCard(
+    hasApiKey: Boolean,
+    maskedKey: String,
+    isKeystoreDegraded: Boolean,
+    detectedModel: String?,
+    detectedEngineLabel: String,
+    keyTestState: TtsKeyTestState,
+    selectedProfile: TtsVoiceProfile,
+    androidFallbackEnabled: Boolean,
+    myVoiceEnabled: Boolean,
+    injectionStatus: InjectionStatus,
+    onTestAndSaveKey: (String) -> Unit,
+    onClearKey: () -> Unit,
+    onSelectProfile: (TtsVoiceProfile) -> Unit,
+    onAndroidFallbackChange: (Boolean) -> Unit,
+    onMyVoiceChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var keyDraft by remember { mutableStateOf("") }
+    var showKey by remember { mutableStateOf(false) }
+    val testInteraction = remember { MutableInteractionSource() }
+    val clearInteraction = remember { MutableInteractionSource() }
+    val isTesting = keyTestState is TtsKeyTestState.Testing
+
+    val statusColor = when (keyTestState) {
+        is TtsKeyTestState.Valid -> EmeraldActive
+        is TtsKeyTestState.Invalid -> SoftRedStop
+        TtsKeyTestState.Testing -> AmberHighlight
+        TtsKeyTestState.Idle -> if (detectedModel != null) EmeraldActive else CyanVoice
+    }
+
+    val routeColor = when (injectionStatus.mode) {
+        InjectionMode.ACTIVE_AUDIOPOLICY, InjectionMode.ACTIVE_ALSA_LOOPBACK -> EmeraldActive
+        InjectionMode.STARTING, InjectionMode.SPEAKER_FALLBACK -> AmberHighlight
+        InjectionMode.FAILED -> SoftRedStop
+        InjectionMode.OFF -> MutedText
+    }
+
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = GlassSurface,
+        border = BorderStroke(
+            width = 1.dp,
+            brush = Brush.linearGradient(
+                colors = listOf(
+                    CyanVoice.copy(alpha = 0.65f),
+                    NeonRoseJannat.copy(alpha = 0.50f)
+                )
+            )
+        ),
+        modifier = modifier
+            .fillMaxWidth()
+            .animateContentSize(tween(180))
+            .testTag("ai_voice_settings_card")
+    ) {
+        Column(
+            modifier = Modifier
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(
+                            CyanVoice.copy(alpha = 0.08f),
+                            VioletPlaying.copy(alpha = 0.04f)
+                        )
+                    )
+                )
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            // Card Header
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.AutoAwesome,
+                        contentDescription = "JRS AI Voice Settings",
+                        tint = CyanVoice
+                    )
+                    Column {
+                        Text(
+                            text = "JRS AI Voice Settings",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "BYOK Google Gemini TTS • Auto Model Detect",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MutedText
+                        )
+                    }
+                }
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = statusColor.copy(alpha = 0.16f),
+                    border = BorderStroke(1.dp, statusColor)
+                ) {
+                    Text(
+                        text = when {
+                            isTesting -> "TESTING"
+                            keyTestState is TtsKeyTestState.Valid || detectedModel != null -> "ACTIVE"
+                            hasApiKey -> "SAVED"
+                            else -> "NO KEY"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = statusColor,
+                        modifier = Modifier
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                            .testTag("ai_key_status_badge")
+                    )
+                }
+            }
+
+            // Keystore Encryption Assurance Strip
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MutedCard.copy(alpha = 0.85f),
+                border = BorderStroke(
+                    1.dp,
+                    if (isKeystoreDegraded) AmberHighlight.copy(alpha = 0.6f) else EmeraldActive.copy(alpha = 0.45f)
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.VerifiedUser,
+                        contentDescription = "Keystore Security",
+                        tint = if (isKeystoreDegraded) AmberHighlight else EmeraldActive,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = if (isKeystoreDegraded) {
+                            "Keystore unavailable — API Key kept in memory only (never written plaintext)."
+                        } else {
+                            "Stored strictly in Android Keystore / EncryptedSharedPreferences on this device. Never sent to JRS servers."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (isKeystoreDegraded) AmberHighlight else MutedText
+                    )
+                }
+            }
+
+            // BYOK Gemini API Key Input (with Hide / Show toggle)
+            OutlinedTextField(
+                value = keyDraft,
+                onValueChange = { keyDraft = it },
+                label = { Text("Gemini API Key (BYOK)") },
+                placeholder = {
+                    Text(
+                        text = if (hasApiKey && maskedKey.isNotBlank()) "Saved: $maskedKey" else "Paste your AIza... key",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Filled.Key,
+                        contentDescription = "API Key",
+                        tint = CyanVoice
+                    )
+                },
+                trailingIcon = {
+                    IconButton(
+                        onClick = { showKey = !showKey },
+                        modifier = Modifier.testTag("ai_key_visibility_toggle")
+                    ) {
+                        Icon(
+                            imageVector = if (showKey) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                            contentDescription = if (showKey) "Hide API Key" else "Show API Key",
+                            tint = MutedText
+                        )
+                    }
+                },
+                visualTransformation = if (showKey) VisualTransformation.None else PasswordVisualTransformation(),
+                singleLine = true,
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = CyanVoice,
+                    unfocusedBorderColor = MutedBorder,
+                    focusedContainerColor = MutedCard,
+                    unfocusedContainerColor = MutedCard.copy(alpha = 0.7f)
+                ),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("ai_gemini_api_key_input")
+            )
+
+            // Test Key + Clear Key buttons
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = {
+                        val toTest = keyDraft.trim()
+                        onTestAndSaveKey(toTest)
+                        if (toTest.isNotEmpty()) {
+                            keyDraft = ""
+                        }
+                    },
+                    interactionSource = testInteraction,
+                    enabled = !isTesting && (keyDraft.isNotBlank() || hasApiKey),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = CyanVoice,
+                        contentColor = Color(0xFF061318)
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .weight(1.2f)
+                        .heightIn(min = 48.dp)
+                        .pressScale(testInteraction)
+                        .testTag("ai_test_key_button")
+                ) {
+                    if (isTesting) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = Color(0xFF061318)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Testing...", fontWeight = FontWeight.Bold)
+                    } else {
+                        Text(
+                            text = if (keyDraft.isNotBlank()) "Save & Test Key" else "Test Key",
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1
+                        )
+                    }
+                }
+
+                OutlinedButton(
+                    onClick = {
+                        keyDraft = ""
+                        onClearKey()
+                    },
+                    interactionSource = clearInteraction,
+                    enabled = !isTesting && (hasApiKey || keyDraft.isNotBlank()),
+                    border = BorderStroke(1.dp, SoftRedStop.copy(alpha = 0.65f)),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .weight(0.8f)
+                        .heightIn(min = 48.dp)
+                        .pressScale(clearInteraction)
+                        .testTag("ai_clear_key_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Delete,
+                        contentDescription = "Clear API Key",
+                        tint = SoftRedStop,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Clear Key", color = SoftRedStop, maxLines = 1)
+                }
+            }
+
+            // Auto-Detected Model Badge & Engine Label
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MutedCard,
+                border = BorderStroke(1.dp, statusColor.copy(alpha = 0.45f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = "AUTO-DETECTED ENGINE & MODEL",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MutedText,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = when {
+                            detectedModel != null -> detectedEngineLabel.ifBlank { "Gemini TTS ($detectedModel)" }
+                            hasApiKey -> "Tap \"Test Key\" to auto-detect best audio model"
+                            else -> "No Gemini key configured"
+                        },
+                        style = MaterialTheme.typography.labelLarge,
+                        color = if (detectedModel != null) CyanVoice else MutedText,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.testTag("ai_detected_model_badge")
+                    )
+                    if (detectedModel != null) {
+                        Text(
+                            text = "Model ID: $detectedModel • Strict Verbatim Audio Mode",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = EmeraldActive
+                        )
+                    }
+                    AnimatedVisibility(visible = keyTestState is TtsKeyTestState.Valid || keyTestState is TtsKeyTestState.Invalid) {
+                        when (keyTestState) {
+                            is TtsKeyTestState.Valid -> {
+                                Text(
+                                    text = "Verified (${keyTestState.latencyMs} ms) — Ready for Instant Voice & Overlay.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = EmeraldActive,
+                                    modifier = Modifier.testTag("ai_key_test_message")
+                                )
+                            }
+                            is TtsKeyTestState.Invalid -> {
+                                Text(
+                                    text = keyTestState.message,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = SoftRedStop,
+                                    modifier = Modifier.testTag("ai_key_test_message")
+                                )
+                            }
+                            else -> Unit
+                        }
+                    }
+                }
+            }
+
+            // Voice Profile Selector (Girl Mode / Jannat vs Boy Mode / Jakariya)
+            Text(
+                text = "Voice Profile",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                VoiceProfileSelectorCard(
+                    profile = TtsVoiceProfile.GIRL_JANNAT,
+                    selected = selectedProfile == TtsVoiceProfile.GIRL_JANNAT,
+                    accent = NeonRoseJannat,
+                    onClick = { onSelectProfile(TtsVoiceProfile.GIRL_JANNAT) },
+                    testTag = "settings_voice_profile_jannat",
+                    modifier = Modifier.weight(1f)
+                )
+                VoiceProfileSelectorCard(
+                    profile = TtsVoiceProfile.BOY_JAKARIYA,
+                    selected = selectedProfile == TtsVoiceProfile.BOY_JAKARIYA,
+                    accent = CyanVoice,
+                    onClick = { onSelectProfile(TtsVoiceProfile.BOY_JAKARIYA) },
+                    testTag = "settings_voice_profile_jakariya",
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            // Optional Android TTS Fallback Toggle
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MutedCard,
+                border = BorderStroke(1.dp, MutedBorder),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Offline Android TTS Fallback",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "If Gemini quota ends or fails, route local Android TTS cleanly (clearly labeled).",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MutedText
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Switch(
+                        checked = androidFallbackEnabled,
+                        onCheckedChange = onAndroidFallbackChange,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color(0xFF0A1014),
+                            checkedTrackColor = AmberHighlight
+                        ),
+                        modifier = Modifier.testTag("ai_android_fallback_switch")
+                    )
+                }
+            }
+
+            // "My Voice" Mic-Gating Toggle + Root Audio Route Status Indicator
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MutedCard,
+                border = BorderStroke(1.dp, if (myVoiceEnabled) CyanVoice.copy(alpha = 0.6f) else MutedBorder),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Mic,
+                                contentDescription = "My Voice Mic Gate",
+                                tint = if (myVoiceEnabled) CyanVoice else MutedText,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Column {
+                                Text(
+                                    text = "My Voice (Mic Gating)",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = if (myVoiceEnabled) CyanVoice else MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = if (myVoiceEnabled) {
+                                        "Live mic mixes with AI TTS & soundboard"
+                                    } else {
+                                        "Isolated — only AI TTS / soundboard goes to VC"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MutedText
+                                )
+                            }
+                        }
+                        Switch(
+                            checked = myVoiceEnabled,
+                            onCheckedChange = onMyVoiceChange,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color(0xFF061318),
+                                checkedTrackColor = CyanVoice
+                            ),
+                            modifier = Modifier.testTag("ai_my_voice_gate_switch")
+                        )
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = routeColor.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, routeColor.copy(alpha = 0.55f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "Root Audio Route: ${injectionStatus.label}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = routeColor,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                                .testTag("ai_root_route_status_text")
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun VoiceProfileSelectorCard(
+    profile: TtsVoiceProfile,
+    selected: Boolean,
+    accent: Color,
+    onClick: () -> Unit,
+    testTag: String,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = if (selected) accent.copy(alpha = 0.16f) else MutedCard,
+        border = BorderStroke(if (selected) 1.5.dp else 1.dp, if (selected) accent else MutedBorder),
+        modifier = modifier
+            .heightIn(min = 56.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+            .testTag(testTag)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = if (selected) Icons.Filled.CheckCircle else Icons.Filled.RadioButtonUnchecked,
+                contentDescription = profile.displayName,
+                tint = if (selected) accent else MutedText,
+                modifier = Modifier.size(18.dp)
+            )
+            Column {
+                Text(
+                    text = profile.shortLabel,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = if (selected) accent else MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = if (profile == TtsVoiceProfile.GIRL_JANNAT) "Girl Mode" else "Boy Mode",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MutedText,
+                    maxLines = 1
+                )
+            }
+        }
+    }
+}

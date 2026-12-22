@@ -14,6 +14,7 @@ import com.example.data.repository.SoundboardRepository
 import com.example.system.ActivePrivilegeBackend
 import com.example.system.PrivilegeManager
 import com.example.system.RootChecker
+import com.example.tts.TtsController
 
 class AppContainer(app: Application) {
     val prefs = AppPreferences(app)
@@ -23,11 +24,18 @@ class AppContainer(app: Application) {
     val authGuard = AuthGuard(sessionManager)
     val rootChecker = RootChecker(prefs, app)
     val database = AppDatabase.getInstance(app)
+
+    // Preserve full login/license gate while keeping BYOK Gemini TTS & .jrsff v2.1.0 upgrades.
     val soundEngine = SoundEngine(
         context = app,
         prefs = prefs,
         rootChecker = rootChecker,
-        accessGateCheck = { authGuard.requireValidAccessOrLock() }
+        accessGateCheck = { authGuard.hasValidAccess() }
+    )
+    val ttsController = TtsController(
+        context = app,
+        prefs = prefs,
+        soundEngine = soundEngine
     )
     val privilegeManager = PrivilegeManager(
         context = app,
@@ -43,10 +51,14 @@ class AppContainer(app: Application) {
     val authApiClient = AuthApiClient(
         sessionManager = sessionManager,
         onForceUpdateRequired = { info ->
+            ttsController.stopSpeaking()
             soundEngine.shutdown()
             forceUpdateController.triggerForceUpdate(info)
         },
-        onSessionInvalidated = { soundEngine.shutdown() }
+        onSessionInvalidated = {
+            ttsController.stopSpeaking()
+            soundEngine.shutdown()
+        }
     )
     val repository = SoundboardRepository(app, database, prefs, soundEngine)
 
@@ -69,6 +81,7 @@ class JrsVoiceApp : Application() {
 
     override fun onTerminate() {
         if (::container.isInitialized) {
+            container.ttsController.dispose()
             container.privilegeManager.dispose()
         }
         super.onTerminate()

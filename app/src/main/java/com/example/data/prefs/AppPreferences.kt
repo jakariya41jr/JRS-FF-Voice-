@@ -111,6 +111,84 @@ class AppPreferences(context: Context) {
         _privilegeMode.value = mode
     }
 
+    private val _ttsVoiceProfileKey = MutableStateFlow(
+        prefs.getString(KEY_TTS_VOICE_PROFILE, DEFAULT_TTS_VOICE_PROFILE).orEmpty()
+            .ifBlank { DEFAULT_TTS_VOICE_PROFILE }
+    )
+    val ttsVoiceProfileKey: StateFlow<String> = _ttsVoiceProfileKey.asStateFlow()
+
+    private val _ttsDetectedModel = MutableStateFlow(
+        prefs.getString(KEY_TTS_DETECTED_MODEL, "").orEmpty().trim().ifEmpty { null }
+    )
+    val ttsDetectedModel: StateFlow<String?> = _ttsDetectedModel.asStateFlow()
+
+    private val _ttsDetectedEngineLabel = MutableStateFlow(
+        prefs.getString(KEY_TTS_DETECTED_ENGINE_LABEL, "").orEmpty().trim()
+    )
+    val ttsDetectedEngineLabel: StateFlow<String> = _ttsDetectedEngineLabel.asStateFlow()
+
+    private val _ttsFallbackModels = MutableStateFlow(
+        prefs.getString(KEY_TTS_FALLBACK_MODELS, "").orEmpty()
+            .split(',')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+    )
+    val ttsFallbackModels: StateFlow<List<String>> = _ttsFallbackModels.asStateFlow()
+
+    private val _ttsAndroidFallbackEnabled = MutableStateFlow(
+        prefs.getBoolean(KEY_TTS_ANDROID_FALLBACK, true)
+    )
+    val ttsAndroidFallbackEnabled: StateFlow<Boolean> = _ttsAndroidFallbackEnabled.asStateFlow()
+
+    private val _ttsLastVerifiedAtMs = MutableStateFlow(
+        prefs.getLong(KEY_TTS_LAST_VERIFIED_MS, 0L)
+    )
+    val ttsLastVerifiedAtMs: StateFlow<Long> = _ttsLastVerifiedAtMs.asStateFlow()
+
+    fun setTtsVoiceProfileKey(key: String) {
+        val clean = key.trim().ifEmpty { DEFAULT_TTS_VOICE_PROFILE }
+        prefs.edit().putString(KEY_TTS_VOICE_PROFILE, clean).apply()
+        _ttsVoiceProfileKey.value = clean
+    }
+
+    fun saveTtsDetectedModelInfo(
+        modelId: String?,
+        engineLabel: String,
+        fallbackModels: List<String>,
+        verifiedAtMs: Long
+    ) {
+        val cleanModel = modelId?.trim()?.ifEmpty { null }
+        val cleanFallbacks = fallbackModels.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        prefs.edit()
+            .putString(KEY_TTS_DETECTED_MODEL, cleanModel.orEmpty())
+            .putString(KEY_TTS_DETECTED_ENGINE_LABEL, engineLabel.trim())
+            .putString(KEY_TTS_FALLBACK_MODELS, cleanFallbacks.joinToString(","))
+            .putLong(KEY_TTS_LAST_VERIFIED_MS, verifiedAtMs)
+            .apply()
+        _ttsDetectedModel.value = cleanModel
+        _ttsDetectedEngineLabel.value = engineLabel.trim()
+        _ttsFallbackModels.value = cleanFallbacks
+        _ttsLastVerifiedAtMs.value = verifiedAtMs
+    }
+
+    fun clearTtsDetectedModelInfo() {
+        prefs.edit()
+            .remove(KEY_TTS_DETECTED_MODEL)
+            .remove(KEY_TTS_DETECTED_ENGINE_LABEL)
+            .remove(KEY_TTS_FALLBACK_MODELS)
+            .remove(KEY_TTS_LAST_VERIFIED_MS)
+            .apply()
+        _ttsDetectedModel.value = null
+        _ttsDetectedEngineLabel.value = ""
+        _ttsFallbackModels.value = emptyList()
+        _ttsLastVerifiedAtMs.value = 0L
+    }
+
+    fun setTtsAndroidFallbackEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_TTS_ANDROID_FALLBACK, enabled).apply()
+        _ttsAndroidFallbackEnabled.value = enabled
+    }
+
     fun saveFilterTabOrder(order: List<String>) {
         val clean = order.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         prefs.edit().putString(KEY_FILTER_TAB_ORDER, FolderTabOrderHelper.serialize(clean)).apply()
@@ -125,6 +203,14 @@ class AppPreferences(context: Context) {
         private const val KEY_FILTER_TAB_ORDER = "library_filter_tab_order_v1"
         private const val KEY_HAS_SAVED_ROOT_MODE = "has_saved_root_mode"
         private const val KEY_SEEDED_STARTER = "seeded_starter_clips_v3"
+
+        private const val KEY_TTS_VOICE_PROFILE = "tts_voice_profile_key_v1"
+        private const val KEY_TTS_DETECTED_MODEL = "tts_detected_gemini_model_v1"
+        private const val KEY_TTS_DETECTED_ENGINE_LABEL = "tts_detected_engine_label_v1"
+        private const val KEY_TTS_FALLBACK_MODELS = "tts_fallback_gemini_models_v1"
+        private const val KEY_TTS_ANDROID_FALLBACK = "tts_android_fallback_enabled_v1"
+        private const val KEY_TTS_LAST_VERIFIED_MS = "tts_last_verified_ms_v1"
+        private const val DEFAULT_TTS_VOICE_PROFILE = "girl_jannat"
 
         private const val KEY_CACHED_YOUTUBE_URL = "cached_dynamic_youtube_url"
         private const val KEY_CACHED_TELEGRAM_URL = "cached_dynamic_telegram_url"

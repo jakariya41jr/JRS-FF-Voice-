@@ -13,8 +13,8 @@ android {
     applicationId = "com.jrs.ffvoice"
     minSdk = 24
     targetSdk = 36
-    versionCode = 1
-    versionName = "1.0"
+    versionCode = 3
+    versionName = "2.1.1"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     val authBaseUrl = System.getenv("JRS_AUTH_BASE_URL") ?: "https://jrs-ff-voice-server.vercel.app"

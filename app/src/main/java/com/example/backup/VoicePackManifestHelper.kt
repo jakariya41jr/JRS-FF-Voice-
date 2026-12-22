@@ -48,7 +48,7 @@ data class PackImportSummary(
 
 /**
  * Pure-Kotlin helper for clip fingerprinting, folder key normalization, and
- * duplicate detection across `.jrsff` / `.jrsoff` / `.isfile` / `.zip` imports.
+ * duplicate detection across `.jrsff` voice pack imports.
  */
 object VoicePackManifestHelper {
     fun normalizeTitle(raw: String): String {

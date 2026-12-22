@@ -32,6 +32,9 @@ import android.view.ViewOutlineProvider
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import android.view.animation.OvershootInterpolator
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.GridLayout
 import android.widget.HorizontalScrollView
@@ -52,6 +55,8 @@ import com.example.data.db.SoundFolderEntity
 import com.example.data.repository.FolderTabOrderHelper
 import com.example.data.repository.LibraryFilterHelper
 import com.example.data.repository.OverlayTabHelper
+import com.example.tts.TtsSpeakState
+import com.example.tts.TtsVoiceProfile
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -78,6 +83,11 @@ class FloatingOverlayService : Service() {
     private var statusLabel: TextView? = null
     private var injectionBtn: TextView? = null
     private var myVoiceBtn: TextView? = null
+    private var ttsInputEt: EditText? = null
+    private var ttsJannatPill: TextView? = null
+    private var ttsJakariyaPill: TextView? = null
+    private var ttsPlayBtn: TextView? = null
+    private var ttsStatusMini: TextView? = null
     private var tabScroll: HorizontalScrollView? = null
     private var tabContainer: LinearLayout? = null
     private val tabViewMap = LinkedHashMap<String, View>()
@@ -121,7 +131,9 @@ class FloatingOverlayService : Service() {
         }
 
         val container = (application as JrsVoiceApp).container
-        if (!container.authGuard.requireValidAccessOrLock()) {
+
+        if (container.forceUpdateController.isBlocked() || !container.authGuard.requireValidAccessOrLock()) {
+            container.ttsController.stopSpeaking()
             container.soundEngine.shutdown()
             stopSelf()
             return START_NOT_STICKY
@@ -306,21 +318,11 @@ class FloatingOverlayService : Service() {
             attachPressScale(this, 0.95f)
             setOnClickListener {
                 val c = (application as JrsVoiceApp).container
-                if (c.authGuard.requireValidAccessOrLock()) {
-                    c.soundEngine.toggleInjection()
-                } else {
-                    c.soundEngine.shutdown()
-                    stopSelf()
-                }
+                c.soundEngine.toggleInjection()
             }
             setOnLongClickListener {
                 val c = (application as JrsVoiceApp).container
-                if (c.authGuard.requireValidAccessOrLock()) {
-                    c.soundEngine.resetInjection()
-                } else {
-                    c.soundEngine.shutdown()
-                    stopSelf()
-                }
+                c.soundEngine.resetInjection()
                 true
             }
         }
@@ -349,12 +351,7 @@ class FloatingOverlayService : Service() {
             attachPressScale(this, 0.95f)
             setOnClickListener {
                 val c = (application as JrsVoiceApp).container
-                if (c.authGuard.requireValidAccessOrLock()) {
-                    c.soundEngine.toggleMyVoice()
-                } else {
-                    c.soundEngine.shutdown()
-                    stopSelf()
-                }
+                c.soundEngine.toggleMyVoice()
             }
         }
         myVoiceBtn = voiceToggle
@@ -430,6 +427,7 @@ class FloatingOverlayService : Service() {
         panel.addView(headerRow)
         panel.addView(injectionToggle)
         panel.addView(voiceStopRow)
+        panel.addView(buildMiniTtsSection())
         panel.addView(horizontalTabs)
         panel.addView(gridScroll)
 
@@ -554,6 +552,7 @@ class FloatingOverlayService : Service() {
                 .setListener(null)
                 .start()
         } else {
+            restoreOverlayNonFocusable()
             panel.animate().cancel()
             bubble.animate().cancel()
             panel.animate()
@@ -593,11 +592,29 @@ class FloatingOverlayService : Service() {
         val engine = container.soundEngine
 
         scope.launch {
-            container.sessionManager.isAuthorizedFlow.collect { authed ->
-                if (!authed) {
-                    engine.shutdown()
+            combine(
+                container.sessionManager.isAuthorizedFlow,
+                container.forceUpdateController.forceUpdateState
+            ) { authorized, forceUpdate ->
+                !authorized || forceUpdate != null
+            }.collect { shouldLock ->
+                if (shouldLock) {
+                    container.ttsController.stopSpeaking()
+                    container.soundEngine.shutdown()
                     stopSelf()
                 }
+            }
+        }
+
+        scope.launch {
+            combine(
+                container.ttsController.selectedProfile,
+                container.ttsController.speakState,
+                container.ttsController.lastUsedEngineBadge
+            ) { profile, speakState, badge ->
+                Triple(profile, speakState, badge)
+            }.collect { (profile, speakState, badge) ->
+                updateMiniTtsUi(profile, speakState, badge)
             }
         }
 
@@ -1127,12 +1144,7 @@ class FloatingOverlayService : Service() {
                 }
                 attachPressScale(this, 0.94f)
                 setOnClickListener {
-                    if (container.authGuard.requireValidAccessOrLock()) {
-                        engine.playOrStopCard(card)
-                    } else {
-                        engine.shutdown()
-                        stopSelf()
-                    }
+                    engine.playOrStopCard(card)
                 }
             }
 
@@ -1260,6 +1272,301 @@ class FloatingOverlayService : Service() {
         }
     }
 
+    @SuppressLint("ClickableViewAccessibility")
+    private fun buildMiniTtsSection(): View {
+        val container = (application as JrsVoiceApp).container
+        val wrapper = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(8), dp(7), dp(8), dp(7))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(8)
+            }
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#CC141A23"))
+                cornerRadius = dp(12).toFloat()
+                setStroke(dp(1), Color.parseColor("#4D00E5FF"))
+            }
+        }
+
+        // Top mini row: voice profile pills (Jannat / Jakariya) + compact engine/status badge
+        val topRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(6)
+            }
+        }
+
+        val jannatPill = TextView(this).apply {
+            text = TtsVoiceProfile.GIRL_JANNAT.shortLabel
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            paint.isFakeBoldText = true
+            gravity = Gravity.CENTER
+            setPadding(dp(9), dp(4), dp(9), dp(4))
+            minimumHeight = dp(26)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginEnd = dp(5)
+            }
+            attachPressScale(this, 0.93f)
+            setOnClickListener {
+                container.ttsController.selectVoiceProfile(TtsVoiceProfile.GIRL_JANNAT)
+            }
+        }
+        ttsJannatPill = jannatPill
+
+        val jakariyaPill = TextView(this).apply {
+            text = TtsVoiceProfile.BOY_JAKARIYA.shortLabel
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            paint.isFakeBoldText = true
+            gravity = Gravity.CENTER
+            setPadding(dp(9), dp(4), dp(9), dp(4))
+            minimumHeight = dp(26)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginEnd = dp(6)
+            }
+            attachPressScale(this, 0.93f)
+            setOnClickListener {
+                container.ttsController.selectVoiceProfile(TtsVoiceProfile.BOY_JAKARIYA)
+            }
+        }
+        ttsJakariyaPill = jakariyaPill
+
+        val statusMini = TextView(this).apply {
+            text = container.ttsController.lastUsedEngineBadge.value
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+            setTextColor(Color.parseColor("#94A3B8"))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        ttsStatusMini = statusMini
+
+        topRow.addView(jannatPill)
+        topRow.addView(jakariyaPill)
+        topRow.addView(statusMini)
+
+        // Input row: verbatim EditText + Play/Inject button (NO API key field on overlay)
+        val inputRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val inputEt = EditText(this).apply {
+            hint = "Type exact voice text..."
+            setHintTextColor(Color.parseColor("#64748B"))
+            setTextColor(Color.parseColor("#F8FAFC"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            isSingleLine = true
+            maxLines = 1
+            imeOptions = EditorInfo.IME_ACTION_SEND
+            filters = arrayOf(android.text.InputFilter.LengthFilter(500))
+            setPadding(dp(9), dp(6), dp(9), dp(6))
+            minimumHeight = dp(34)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(6)
+            }
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#10151C"))
+                cornerRadius = dp(9).toFloat()
+                setStroke(dp(1), Color.parseColor("#334155"))
+            }
+            setOnTouchListener { v, event ->
+                if (event.actionMasked == MotionEvent.ACTION_UP) {
+                    enableOverlayFocusableForInput(v as EditText)
+                }
+                false
+            }
+            setOnFocusChangeListener { v, hasFocus ->
+                if (hasFocus) {
+                    enableOverlayFocusableForInput(v as EditText)
+                }
+            }
+            setOnEditorActionListener { v, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_SEND || actionId == EditorInfo.IME_ACTION_DONE) {
+                    val txt = v.text?.toString().orEmpty()
+                    restoreOverlayNonFocusable()
+                    if (txt.isNotBlank()) {
+                        if (container.authGuard.requireValidAccessOrLock() && !container.forceUpdateController.isBlocked()) {
+                            container.ttsController.speakAndInject(txt)
+                        } else {
+                            stopSelf()
+                        }
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+        ttsInputEt = inputEt
+
+        val playBtn = TextView(this).apply {
+            text = "▶"
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            paint.isFakeBoldText = true
+            setTextColor(Color.parseColor("#0B0E12"))
+            layoutParams = LinearLayout.LayoutParams(dp(38), dp(34))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#00E5FF"))
+                cornerRadius = dp(9).toFloat()
+            }
+            attachPressScale(this, 0.90f)
+            contentDescription = "Speak and inject voice text"
+            setOnClickListener {
+                val state = container.ttsController.speakState.value
+                restoreOverlayNonFocusable()
+                if (state is TtsSpeakState.Playing || state is TtsSpeakState.Synthesizing) {
+                    container.ttsController.stopSpeaking()
+                } else {
+                    if (container.authGuard.requireValidAccessOrLock() && !container.forceUpdateController.isBlocked()) {
+                        val txt = inputEt.text?.toString().orEmpty()
+                        container.ttsController.speakAndInject(txt)
+                    } else {
+                        stopSelf()
+                    }
+                }
+            }
+        }
+        ttsPlayBtn = playBtn
+
+        inputRow.addView(inputEt)
+        inputRow.addView(playBtn)
+
+        wrapper.addView(topRow)
+        wrapper.addView(inputRow)
+
+        updateMiniTtsUi(
+            profile = container.ttsController.selectedProfile.value,
+            speakState = container.ttsController.speakState.value,
+            engineBadge = container.ttsController.lastUsedEngineBadge.value
+        )
+        return wrapper
+    }
+
+    private fun enableOverlayFocusableForInput(editText: EditText) {
+        val root = rootContainer ?: return
+        val params = layoutParams ?: return
+        runCatching {
+            val hadFlag = (params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) != 0
+            if (hadFlag) {
+                params.flags = params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
+                params.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_PAN
+                windowManager.updateViewLayout(root, params)
+            }
+            editText.requestFocus()
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.showSoftInput(editText, InputMethodManager.SHOW_IMPLICIT)
+        }
+    }
+
+    private fun restoreOverlayNonFocusable() {
+        val inputEt = ttsInputEt
+        runCatching {
+            if (inputEt != null) {
+                val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                imm?.hideSoftInputFromWindow(inputEt.windowToken, 0)
+                inputEt.clearFocus()
+            }
+        }
+        val root = rootContainer ?: return
+        val params = layoutParams ?: return
+        runCatching {
+            val hasFlag = (params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) != 0
+            if (!hasFlag) {
+                params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                windowManager.updateViewLayout(root, params)
+            }
+        }
+    }
+
+    private fun updateMiniTtsUi(
+        profile: TtsVoiceProfile,
+        speakState: TtsSpeakState,
+        engineBadge: String
+    ) {
+        val jannatActive = profile == TtsVoiceProfile.GIRL_JANNAT
+        val jakariyaActive = profile == TtsVoiceProfile.BOY_JAKARIYA
+
+        ttsJannatPill?.apply {
+            setTextColor(if (jannatActive) Color.parseColor("#0B0E12") else Color.parseColor("#CBD5E1"))
+            background = GradientDrawable().apply {
+                setColor(if (jannatActive) Color.parseColor("#FF4D9D") else Color.parseColor("#1E2530"))
+                cornerRadius = dp(8).toFloat()
+                setStroke(
+                    dp(1),
+                    if (jannatActive) Color.parseColor("#FF4D9D") else Color.parseColor("#334155")
+                )
+            }
+        }
+
+        ttsJakariyaPill?.apply {
+            setTextColor(if (jakariyaActive) Color.parseColor("#0B0E12") else Color.parseColor("#CBD5E1"))
+            background = GradientDrawable().apply {
+                setColor(if (jakariyaActive) Color.parseColor("#00E5FF") else Color.parseColor("#1E2530"))
+                cornerRadius = dp(8).toFloat()
+                setStroke(
+                    dp(1),
+                    if (jakariyaActive) Color.parseColor("#00E5FF") else Color.parseColor("#334155")
+                )
+            }
+        }
+
+        val isBusy = speakState is TtsSpeakState.Synthesizing || speakState is TtsSpeakState.Playing
+        ttsPlayBtn?.apply {
+            text = when (speakState) {
+                is TtsSpeakState.Synthesizing -> "…"
+                is TtsSpeakState.Playing -> "■"
+                else -> "▶"
+            }
+            setTextColor(if (isBusy) Color.WHITE else Color.parseColor("#0B0E12"))
+            background = GradientDrawable().apply {
+                setColor(
+                    when (speakState) {
+                        is TtsSpeakState.Playing -> Color.parseColor("#EF4444")
+                        is TtsSpeakState.Synthesizing -> Color.parseColor("#8B5CF6")
+                        else -> if (jannatActive) Color.parseColor("#FF4D9D") else Color.parseColor("#00E5FF")
+                    }
+                )
+                cornerRadius = dp(9).toFloat()
+            }
+        }
+
+        ttsStatusMini?.apply {
+            text = when (speakState) {
+                is TtsSpeakState.Synthesizing -> "Generating…"
+                is TtsSpeakState.Playing -> "Playing • ${speakState.engineBadge}"
+                is TtsSpeakState.Error -> speakState.message.take(36)
+                is TtsSpeakState.Idle -> engineBadge
+            }
+            setTextColor(
+                when (speakState) {
+                    is TtsSpeakState.Error -> Color.parseColor("#FB7185")
+                    is TtsSpeakState.Playing -> Color.parseColor("#34D399")
+                    is TtsSpeakState.Synthesizing -> Color.parseColor("#C084FC")
+                    is TtsSpeakState.Idle -> Color.parseColor("#94A3B8")
+                }
+            )
+        }
+    }
+
     private fun decodeSmallThumb(path: String, maxDim: Int): Bitmap? {
         return runCatching {
             val f = File(path)
@@ -1331,6 +1638,7 @@ class FloatingOverlayService : Service() {
     }
 
     override fun onDestroy() {
+        restoreOverlayNonFocusable()
         val container = (application as JrsVoiceApp).container
         container.soundEngine.setOverlayRunning(false)
         container.soundEngine.shutdown()

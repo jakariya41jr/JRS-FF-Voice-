@@ -530,6 +530,106 @@ class SoundEngine(
         return true
     }
 
+    /**
+     * Routes a temporary synthesized TTS audio file (WAV/PCM) through the exact same
+     * PCM + RootAudioInjectorClient / ALSA Loopback / Speaker pipeline used by soundboard cards,
+     * preserving "My Voice" gating, volume scaling, limiter, and overlay status.
+     */
+    fun playTempAudioFile(
+        file: File,
+        title: String,
+        deleteAfterPlayback: Boolean = false,
+        onError: ((String) -> Unit)? = null,
+        onCompleted: (() -> Unit)? = null
+    ): Boolean {
+        if (!accessGateCheck()) {
+            shutdown()
+            return false
+        }
+        if (!file.exists() || file.length() == 0L) {
+            onError?.invoke("TTS audio buffer is empty.")
+            return false
+        }
+
+        val gen = playbackGeneration.incrementAndGet()
+        cancelFlag.set(true)
+        playbackJob?.cancel()
+        stopPlaybackResources()
+
+        val currentCancel = AtomicBoolean(false)
+        cancelFlag = currentCancel
+
+        val syntheticCard = SoundCardEntity(
+            id = TTS_CARD_ID,
+            title = title.ifBlank { "AI Voice" },
+            filePath = file.absolutePath,
+            format = "WAV",
+            durationMs = 0L,
+            normalizedGainDb = 0f,
+            isPinned = false
+        )
+
+        _playingCardId.value = TTS_CARD_ID
+        _playingCardTitle.value = syntheticCard.title
+        _playbackProgress.value = 0f
+        updateRouteState()
+
+        runCatching { audioManager.isMicrophoneMute = false }
+
+        playbackJob = engineScope.launch {
+            try {
+                val injMode = _injectionStatus.value.mode
+                val caps = rootChecker.audioCapabilities.value
+                if (injMode == InjectionMode.ACTIVE_ALSA_LOOPBACK) {
+                    runCatching {
+                        rootChecker.applyAlsaUplinkState(
+                            injecting = true,
+                            keepLiveMicOn = _myVoiceEnabled.value
+                        )
+                    }
+                }
+
+                val streamed = withContext(Dispatchers.IO) {
+                    runCatching {
+                        playViaPcmAndVoiceRoute(syntheticCard, file, caps, gen, currentCancel)
+                    }.getOrElse { err ->
+                        onError?.invoke("Audio routing error: ${err.message ?: err.javaClass.simpleName}")
+                        false
+                    }
+                }
+
+                if (playbackGeneration.get() == gen && !currentCancel.get()) {
+                    if (!streamed) {
+                        val mpStarted = runCatching {
+                            startMediaPlayerFallback(syntheticCard, file, gen)
+                        }.getOrDefault(false)
+                        if (!mpStarted) {
+                            onError?.invoke("Unable to play synthesized TTS audio.")
+                            finishPlaybackCleanup(gen)
+                            onCompleted?.invoke()
+                        }
+                    } else {
+                        finishPlaybackCleanup(gen)
+                        onCompleted?.invoke()
+                    }
+                }
+            } catch (t: Throwable) {
+                onError?.invoke("Audio engine guard caught error: ${t.message ?: t.javaClass.simpleName}")
+                finishPlaybackCleanup(gen)
+                onCompleted?.invoke()
+            } finally {
+                if (deleteAfterPlayback && playbackGeneration.get() != gen) {
+                    runCatching { file.delete() }
+                }
+            }
+        }
+        return true
+    }
+
+    companion object {
+        const val TTS_CARD_ID: Long = -9001L
+    }
+
     private fun playViaPcmAndVoiceRoute(
         card: SoundCardEntity,
         file: File,

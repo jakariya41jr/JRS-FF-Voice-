@@ -44,7 +44,6 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.auth.DynamicLinkParser
 import com.example.data.db.SoundCardEntity
 import com.example.overlay.FloatingOverlayService
-import com.example.system.RootAccessState
 import com.example.ui.MainViewModel
 import com.example.ui.screens.DashboardScreen
 import com.example.ui.screens.ForceUpdateScreen
@@ -58,10 +57,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (savedInstanceState == null) {
-            // Mandatory fresh login on every app start/onCreate + immediate background Root (su) check
-            stopService(Intent(this, FloatingOverlayService::class.java))
-            viewModel.requireFreshLoginOnStart()
-            viewModel.checkPrivilegesOnStartup()
+            viewModel.checkVersionPolicyOnLaunch()
         }
         enableEdgeToEdge()
         setContent {
@@ -85,12 +81,11 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
 
     val isAuthenticated by viewModel.isAuthenticated.collectAsStateWithLifecycle()
     val activeSession by viewModel.activeSession.collectAsStateWithLifecycle()
-    val runtimeConfig by viewModel.runtimeConfig.collectAsStateWithLifecycle()
-    val isAuthLoading by viewModel.isAuthLoading.collectAsStateWithLifecycle()
-    val authErrorMessage by viewModel.authErrorMessage.collectAsStateWithLifecycle()
+    val forceUpdateInfo by viewModel.forceUpdateInfo.collectAsStateWithLifecycle()
     val savedAccessKey by viewModel.savedAccessKey.collectAsStateWithLifecycle()
     val dynamicLinks by viewModel.dynamicLinks.collectAsStateWithLifecycle()
-    val forceUpdateState by viewModel.forceUpdateState.collectAsStateWithLifecycle()
+    val isVerifyingKey by viewModel.isVerifyingKey.collectAsStateWithLifecycle()
+    val loginError by viewModel.loginError.collectAsStateWithLifecycle()
 
     val rootState by viewModel.rootState.collectAsStateWithLifecycle()
     val audioCapabilities by viewModel.audioCapabilities.collectAsStateWithLifecycle()
@@ -120,9 +115,21 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
     val allCards by viewModel.allCards.collectAsStateWithLifecycle()
     val cards by viewModel.filteredCards.collectAsStateWithLifecycle()
 
-    val hasAuthorizedSession = isAuthenticated && runtimeConfig?.validated == true && runtimeConfig?.banned == false
+    // BYOK Gemini TTS state
+    val ttsHasApiKey by viewModel.ttsHasApiKey.collectAsStateWithLifecycle()
+    val ttsMaskedKey by viewModel.ttsMaskedKey.collectAsStateWithLifecycle()
+    val ttsIsKeystoreDegraded by viewModel.ttsIsKeystoreDegraded.collectAsStateWithLifecycle()
+    val ttsSelectedProfile by viewModel.ttsSelectedProfile.collectAsStateWithLifecycle()
+    val ttsDetectedModel by viewModel.ttsDetectedModel.collectAsStateWithLifecycle()
+    val ttsDetectedEngineLabel by viewModel.ttsDetectedEngineLabel.collectAsStateWithLifecycle()
+    val ttsKeyTestState by viewModel.ttsKeyTestState.collectAsStateWithLifecycle()
+    val ttsSpeakState by viewModel.ttsSpeakState.collectAsStateWithLifecycle()
+    val ttsLastUsedEngineBadge by viewModel.ttsLastUsedEngineBadge.collectAsStateWithLifecycle()
+    val ttsAndroidFallbackEnabled by viewModel.ttsAndroidFallbackEnabled.collectAsStateWithLifecycle()
+
     var showSettings by remember { mutableStateOf(false) }
     var focusShizukuSection by remember { mutableStateOf(false) }
+    var focusAiSection by remember { mutableStateOf(false) }
     var thumbnailTargetCard by remember { mutableStateOf<SoundCardEntity?>(null) }
 
     var hasOverlayPermission by remember {
@@ -131,25 +138,22 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
         )
     }
 
-    DisposableEffect(lifecycleOwner, hasAuthorizedSession) {
+    DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 hasOverlayPermission =
                     Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)
                 viewModel.refreshShizukuStatus()
-                if (hasAuthorizedSession && forceUpdateState == null) {
-                    viewModel.verifyActiveKeySession(silent = true)
-                } else if (forceUpdateState == null) {
-                    viewModel.syncDynamicLinks()
-                }
+                viewModel.checkVersionPolicyOnLaunch()
+                viewModel.revalidateSessionIfActive()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    LaunchedEffect(hasAuthorizedSession, forceUpdateState) {
-        if (!hasAuthorizedSession || forceUpdateState != null) {
+    LaunchedEffect(isAuthenticated, forceUpdateInfo) {
+        if (!isAuthenticated || forceUpdateInfo != null) {
             showSettings = false
             context.stopService(Intent(context, FloatingOverlayService::class.java))
         }
@@ -232,8 +236,6 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
     }
 
     fun toggleFloatingPanel() {
-        if (!hasAuthorizedSession) return
-        viewModel.triggerCriticalSessionSync()
         val serviceIntent = Intent(context, FloatingOverlayService::class.java)
         if (isOverlayRunning) {
             context.stopService(serviceIntent)
@@ -255,9 +257,13 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
     }
 
     fun openExternalHttpsUrl(rawUrl: String) {
-        val validUrl = DynamicLinkParser.sanitizeHttpsUrl(rawUrl) ?: return
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(validUrl))
-        runCatching { context.startActivity(intent) }
+        val safeUrl = DynamicLinkParser.sanitizeHttpsUrl(rawUrl) ?: return
+        runCatching {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        }
     }
 
     JrsFfVoiceTheme {
@@ -266,13 +272,16 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
             snackbarHost = { SnackbarHost(hostState = snackbarHostState) }
         ) { innerPadding ->
+            val currentForceUpdate = forceUpdateInfo
+            val targetRoute = when {
+                currentForceUpdate != null -> "force_update"
+                !isAuthenticated -> "login"
+                showSettings -> "settings"
+                else -> "dashboard"
+            }
+
             AnimatedContent(
-                targetState = when {
-                    forceUpdateState != null -> "force_update"
-                    !hasAuthorizedSession -> "login"
-                    showSettings -> "settings"
-                    else -> "dashboard"
-                },
+                targetState = targetRoute,
                 transitionSpec = {
                     if (targetState == "settings") {
                         (slideInHorizontally(tween(220)) { it / 4 } + fadeIn(tween(200)))
@@ -281,47 +290,48 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
                         (slideInHorizontally(tween(220)) { -it / 4 } + fadeIn(tween(200)))
                             .togetherWith(slideOutHorizontally(tween(180)) { it / 4 } + fadeOut(tween(160)))
                     } else {
-                        fadeIn(tween(220)).togetherWith(fadeOut(tween(180)))
+                        fadeIn(tween(200)).togetherWith(fadeOut(tween(160)))
                     }
                 },
                 label = "screen_transition",
                 modifier = Modifier.padding(innerPadding)
             ) { routeKey ->
-                val requiredUpdate = forceUpdateState
-                when {
-                    requiredUpdate != null || routeKey == "force_update" -> {
-                        if (requiredUpdate != null) {
+                when (routeKey) {
+                    "force_update" -> {
+                        if (currentForceUpdate != null) {
                             ForceUpdateScreen(
-                                info = requiredUpdate,
+                                info = currentForceUpdate,
                                 currentVersionName = BuildConfig.VERSION_NAME,
                                 currentVersionCode = BuildConfig.VERSION_CODE,
                                 onDownloadUpdate = ::openExternalHttpsUrl
                             )
                         }
                     }
-                    !hasAuthorizedSession || routeKey == "login" -> {
+                    "login" -> {
                         LoginScreen(
                             savedAccessKey = savedAccessKey,
                             dynamicLinks = dynamicLinks,
-                            isLoading = isAuthLoading,
-                            errorMessage = authErrorMessage,
+                            isLoading = isVerifyingKey,
+                            errorMessage = loginError,
                             onSyncDynamicLinks = viewModel::syncDynamicLinks,
-                            onVerifyKeySubmit = viewModel::verifyAccessKey,
+                            onVerifyKeySubmit = viewModel::verifyKey,
                             onOpenExternalUrl = ::openExternalHttpsUrl,
-                            onClearError = viewModel::clearAuthError
+                            onClearError = viewModel::clearLoginError
                         )
                     }
-                    routeKey == "settings" -> {
+                    "settings" -> {
                         SettingsScreen(
                             activeSession = activeSession,
-                            resolveGateStatus = viewModel::currentNativeGateStatus,
+                            resolveGateStatus = viewModel::resolveSessionGateStatus,
                             rootState = rootState,
                             activeBackend = activeBackend,
                             privilegeModePreference = privilegeModePreference,
                             shizukuStatus = shizukuStatus,
                             focusShizukuSection = focusShizukuSection,
+                            focusAiSection = focusAiSection,
                             audioCapabilities = audioCapabilities,
                             injectionStatus = injectionStatus,
+                            myVoiceEnabled = myVoiceEnabled,
                             hasOverlayPermission = hasOverlayPermission,
                             isOverlayRunning = isOverlayRunning,
                             rootHalGuard = rootHalGuard,
@@ -329,8 +339,17 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
                             totalCardCount = allCards.size,
                             isPackBusy = isPackBusy,
                             pendingVoicePack = pendingVoicePack,
+                            ttsHasApiKey = ttsHasApiKey,
+                            ttsMaskedKey = ttsMaskedKey,
+                            ttsIsKeystoreDegraded = ttsIsKeystoreDegraded,
+                            ttsDetectedModel = ttsDetectedModel,
+                            ttsDetectedEngineLabel = ttsDetectedEngineLabel,
+                            ttsKeyTestState = ttsKeyTestState,
+                            ttsSelectedProfile = ttsSelectedProfile,
+                            ttsAndroidFallbackEnabled = ttsAndroidFallbackEnabled,
                             onBack = {
                                 focusShizukuSection = false
+                                focusAiSection = false
                                 showSettings = false
                             },
                             onCheckRoot = viewModel::checkRootOnLaunch,
@@ -339,7 +358,7 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
                             onRefreshShizukuStatus = viewModel::refreshShizukuStatus,
                             onReProbeAudioRoute = viewModel::reProbeAudioRoute,
                             onToggleInjection = viewModel::toggleInjection,
-                            onLogout = viewModel::logout,
+                            onMyVoiceChange = viewModel::setMyVoiceEnabled,
                             onRequestOverlayPermission = ::requestOverlayPermission,
                             onToggleOverlay = ::toggleFloatingPanel,
                             onRootHalGuardChange = viewModel::setRootHalGuard,
@@ -351,7 +370,16 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
                                 importPackLauncher.launch(arrayOf("*/*"))
                             },
                             onConfirmMergePack = viewModel::confirmMergeVoicePack,
-                            onDismissPendingPack = viewModel::dismissPendingVoicePack
+                            onDismissPendingPack = viewModel::dismissPendingVoicePack,
+                            onTestAndSaveGeminiKey = viewModel::saveAndTestGeminiKey,
+                            onClearGeminiKey = viewModel::clearGeminiKey,
+                            onSelectTtsProfile = viewModel::selectTtsVoiceProfile,
+                            onTtsAndroidFallbackChange = viewModel::setTtsAndroidFallbackEnabled,
+                            onLogout = {
+                                context.stopService(Intent(context, FloatingOverlayService::class.java))
+                                showSettings = false
+                                viewModel.logout()
+                            }
                         )
                     }
                     else -> {
@@ -378,15 +406,30 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
                             folderToCardCount = folderToCardCount,
                             filterTabOrder = filterTabOrder,
                             cards = cards,
+                            ttsSelectedProfile = ttsSelectedProfile,
+                            ttsSpeakState = ttsSpeakState,
+                            ttsEngineBadge = ttsLastUsedEngineBadge,
+                            ttsHasApiKey = ttsHasApiKey,
+                            ttsAndroidFallbackEnabled = ttsAndroidFallbackEnabled,
                             onRetryRoot = viewModel::checkRootOnLaunch,
                             onOpenSettings = {
                                 focusShizukuSection = false
+                                focusAiSection = false
                                 showSettings = true
                             },
                             onOpenShizukuSettings = {
                                 focusShizukuSection = true
+                                focusAiSection = false
                                 showSettings = true
                             },
+                            onOpenAiVoiceSettings = {
+                                focusShizukuSection = false
+                                focusAiSection = true
+                                showSettings = true
+                            },
+                            onSelectTtsProfile = viewModel::selectTtsVoiceProfile,
+                            onSpeakInstantVoice = viewModel::speakInstantVoice,
+                            onStopInstantVoice = viewModel::stopInstantVoice,
                             onRequestOverlayPermission = ::requestOverlayPermission,
                             onToggleOverlay = ::toggleFloatingPanel,
                             onToggleInjection = viewModel::toggleInjection,

@@ -197,4 +197,32 @@ class ExampleRobolectricTest {
             audioFile.delete()
         }
     }
+
+    @Test
+    fun `gemini tts client parses and prioritizes audio capable models json`() {
+        val modelsJson = """
+            {
+              "models": [
+                {
+                  "name": "models/text-embedding-004",
+                  "displayName": "Embedding",
+                  "supportedGenerationMethods": ["embedContent"]
+                },
+                {
+                  "name": "models/gemini-2.5-flash",
+                  "displayName": "Gemini 2.5 Flash",
+                  "supportedGenerationMethods": ["generateContent"]
+                },
+                {
+                  "name": "models/gemini-2.5-flash-preview-tts",
+                  "displayName": "Gemini 2.5 Flash TTS",
+                  "supportedGenerationMethods": ["generateContent"]
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsed = com.example.tts.GeminiTtsClient.parseModelListJson(modelsJson)
+        assertEquals(2, parsed.size)
+        assertEquals("gemini-2.5-flash-preview-tts", parsed.first().modelId)
+    }
 }
