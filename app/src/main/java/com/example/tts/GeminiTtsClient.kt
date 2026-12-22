@@ -280,6 +280,9 @@ class GeminiTtsClient {
         val startMs = System.currentTimeMillis()
         val endpoint = "$BASE_API_URL/models/$cleanModel:generateContent"
         val boundVoiceName = TtsVoiceProfile.boundVoiceNameFor(profile)
+        check(TtsVoiceProfile.isVoiceBindingValid(profile, boundVoiceName)) {
+            "Voice binding violation for ${profile.storageKey}: $boundVoiceName"
+        }
         val payloadJson = buildGeneratePayloadJson(
             modelId = cleanModel,
             sanitizedText = sanitizedText,
@@ -288,7 +291,7 @@ class GeminiTtsClient {
         runCatching {
             android.util.Log.d(
                 LOG_TAG,
-                "Synthesizing profile=${profile.displayName} boundVoice=$boundVoiceName model=$cleanModel"
+                "Synthesizing profileId=${profile.storageKey} gender=${profile.expectedGender} boundVoice=$boundVoiceName model=$cleanModel"
             )
         }
 
@@ -512,6 +515,9 @@ class GeminiTtsClient {
             )
 
             val boundVoiceName = TtsVoiceProfile.boundVoiceNameFor(profile)
+            check(TtsVoiceProfile.isVoiceBindingValid(profile, boundVoiceName)) {
+                "Voice binding violation for ${profile.storageKey}: $boundVoiceName"
+            }
             val generationConfig = JSONObject().apply {
                 put("responseModalities", JSONArray().put("AUDIO"))
                 put(

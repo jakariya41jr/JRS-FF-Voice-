@@ -154,6 +154,7 @@ fun DashboardScreen(
     volume: Float,
     normalizeVolume: Boolean,
     isImporting: Boolean,
+    importProgressLabel: String? = null,
     searchQuery: String,
     pinnedOnly: Boolean,
     folders: List<SoundFolderEntity>,
@@ -292,6 +293,7 @@ fun DashboardScreen(
                         volume = volume,
                         normalizeVolume = normalizeVolume,
                         isImporting = isImporting,
+                        importProgressLabel = importProgressLabel,
                         searchQuery = searchQuery,
                         pinnedOnly = pinnedOnly,
                         folders = folders,
@@ -1133,6 +1135,7 @@ private fun SoundLibraryHeader(
     volume: Float,
     normalizeVolume: Boolean,
     isImporting: Boolean,
+    importProgressLabel: String? = null,
     searchQuery: String,
     pinnedOnly: Boolean,
     folders: List<SoundFolderEntity>,
@@ -1327,7 +1330,13 @@ private fun SoundLibraryHeader(
                         Icon(Icons.Filled.Add, contentDescription = "Add Audio", modifier = Modifier.size(18.dp))
                     }
                     Spacer(modifier = Modifier.width(4.dp))
-                    Text("Add Audio")
+                    Text(
+                        if (isImporting) {
+                            importProgressLabel ?: "Importing"
+                        } else {
+                            "Add Audio"
+                        }
+                    )
                 }
             }
 
@@ -1791,7 +1800,7 @@ private fun AddAudioDialog(
                         Column {
                             Text("Extract Audio from Video", style = MaterialTheme.typography.titleMedium)
                             Text(
-                                "Pick a video file and save its audio track",
+                                "Select one or more videos to extract audio & covers",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MutedText
                             )

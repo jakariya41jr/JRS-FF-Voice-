@@ -1,12 +1,22 @@
 package com.example.tts
 
+import java.util.Locale
+
+/**
+ * Canonical gender classification enforced across online Gemini TTS and offline fallback.
+ */
+enum class VoiceGender {
+    FEMALE,
+    MALE
+}
+
 /**
  * Deterministic voice profiles for JRS FF Voice BYOK Gemini TTS.
  * Developer: Md Jakariya Hasan | Supported by: MOHAMMAD RISHAD
  *
  * Strict hardcoded prebuilt voice bindings (zero rotation, randomization, or silent drift):
- * - "পরি মনি (Girl)" -> "Kore"
- * - "হিরো আলম (Boy)" -> "Charon"
+ * - "পরি মনি (Girl)" -> FEMALE, strictly "Kore"
+ * - "হিরো আলম (Boy)" -> MALE, strictly "Charon"
  */
 enum class TtsVoiceProfile(
     val storageKey: String,
@@ -14,6 +24,7 @@ enum class TtsVoiceProfile(
     val shortLabel: String,
     val subtitle: String,
     val geminiVoiceName: String,
+    val expectedGender: VoiceGender,
     val voiceStyleDirective: String,
     val androidFallbackPitch: Float,
     val androidFallbackRate: Float
@@ -24,7 +35,8 @@ enum class TtsVoiceProfile(
         shortLabel = "পরি মনি",
         subtitle = "Girl Mode • Bound: Kore",
         geminiVoiceName = "Kore",
-        voiceStyleDirective = "Deliver in a clear, natural young female voice with accurate Bengali/Banglish/English pronunciation.",
+        expectedGender = VoiceGender.FEMALE,
+        voiceStyleDirective = "Deliver in a clear, natural young female voice with accurate Bengali/Banglish/English pronunciation. Never switch to a male voice.",
         androidFallbackPitch = 1.22f,
         androidFallbackRate = 1.00f
     ),
@@ -34,7 +46,8 @@ enum class TtsVoiceProfile(
         shortLabel = "হিরো আলম",
         subtitle = "Boy Mode • Bound: Charon",
         geminiVoiceName = "Charon",
-        voiceStyleDirective = "Deliver in a clear, natural young male voice with accurate Bengali/Banglish/English pronunciation.",
+        expectedGender = VoiceGender.MALE,
+        voiceStyleDirective = "Deliver in a clear, natural young male voice with accurate Bengali/Banglish/English pronunciation. Never switch to a female voice.",
         androidFallbackPitch = 0.86f,
         androidFallbackRate = 0.98f
     );
@@ -50,14 +63,33 @@ enum class TtsVoiceProfile(
 
         /**
          * Returns the strictly locked prebuilt Gemini voice name for [profile].
+         * Uses canonical enum matching (never string/locale comparisons).
          */
         fun boundVoiceNameFor(profile: TtsVoiceProfile): String = when (profile) {
             GIRL_PORI_MONI -> BOUND_GIRL_VOICE_NAME
             BOY_HERO_ALOM -> BOUND_BOY_VOICE_NAME
         }
 
+        /**
+         * Validates that [voiceName] matches the exact locked prebuilt voice for [profile].
+         */
+        fun isVoiceBindingValid(profile: TtsVoiceProfile, voiceName: String): Boolean {
+            return voiceName == boundVoiceNameFor(profile)
+        }
+
+        /**
+         * Strict canonical ID/storageKey lookup using Locale.ROOT (never localized labels).
+         */
+        fun canonicalProfileForId(rawId: String?): TtsVoiceProfile {
+            return when (rawId?.trim()?.lowercase(Locale.ROOT).orEmpty()) {
+                "boy_hero_alom", "boy_jakariya" -> BOY_HERO_ALOM
+                "girl_pori_moni", "girl_jannat" -> GIRL_PORI_MONI
+                else -> GIRL_PORI_MONI
+            }
+        }
+
         fun fromKey(raw: String?): TtsVoiceProfile {
-            val clean = raw?.trim()?.lowercase().orEmpty()
+            val clean = raw?.trim()?.lowercase(Locale.ROOT).orEmpty()
             return when (clean) {
                 "boy_hero_alom", "boy_jakariya", "hero_alom", "boy" -> BOY_HERO_ALOM
                 "girl_pori_moni", "girl_jannat", "pori_moni", "girl" -> GIRL_PORI_MONI

@@ -17,6 +17,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 import kotlin.math.log10
 import kotlin.math.max
@@ -38,6 +39,12 @@ class MediaImporter(private val context: Context) {
     private val thumbsDir: File
         get() = File(context.filesDir, "thumbs").apply { mkdirs() }
 
+    private fun uniqueStamp(): String = "${System.currentTimeMillis()}_${fileSequence.incrementAndGet()}"
+
+    companion object {
+        private val fileSequence = AtomicInteger(0)
+    }
+
     suspend fun importAudioUri(uri: Uri): ImportedSound? = withContext(Dispatchers.IO) {
         val displayName = queryDisplayName(uri) ?: "clip_${System.currentTimeMillis()}.wav"
         val mimeType = context.contentResolver.getType(uri).orEmpty().lowercase()
@@ -51,7 +58,7 @@ class MediaImporter(private val context: Context) {
         }
 
         val cleanTitle = displayName.substringBeforeLast('.').ifBlank { "Audio Clip" }.take(38)
-        val outFile = File(soundsDir, "ff_${System.currentTimeMillis()}_${(100..999).random()}.$ext")
+        val outFile = File(soundsDir, "ff_${uniqueStamp()}.$ext")
 
         val copied = copyUriToFile(uri, outFile)
         if (!copied || !outFile.exists() || outFile.length() == 0L) {
@@ -74,7 +81,7 @@ class MediaImporter(private val context: Context) {
     suspend fun extractAudioFromVideoUri(uri: Uri): ImportedSound? = withContext(Dispatchers.IO) {
         val displayName = queryDisplayName(uri) ?: "video_${System.currentTimeMillis()}.mp4"
         val cleanTitle = displayName.substringBeforeLast('.').ifBlank { "Video Clip" }.take(38)
-        val stamp = "${System.currentTimeMillis()}_${(100..999).random()}"
+        val stamp = uniqueStamp()
         val m4aOut = File(soundsDir, "vid_$stamp.m4a")
 
         val extracted = remuxAudioTrack(uri, m4aOut)
@@ -223,7 +230,7 @@ class MediaImporter(private val context: Context) {
                 decoded
             }
 
-            val outFile = File(thumbsDir, "${prefix}_${System.currentTimeMillis()}_${(100..999).random()}.jpg")
+            val outFile = File(thumbsDir, "${prefix}_${uniqueStamp()}.jpg")
             FileOutputStream(outFile).use { fos ->
                 finalBitmap.compress(Bitmap.CompressFormat.JPEG, 84, fos)
             }

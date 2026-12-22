@@ -1194,4 +1194,59 @@ class ExampleUnitTest {
         assertEquals("••••••••", com.example.tts.GeminiKeyStorage.maskApiKey("short"))
         assertEquals("AIza••••••9xyz", com.example.tts.GeminiKeyStorage.maskApiKey("AIzaSyDummyKey1234569xyz"))
     }
+
+    @Test
+    fun `strict single voice locking enforces gender canonical ids and binding validation`() {
+        val girl = com.example.tts.TtsVoiceProfile.GIRL_PORI_MONI
+        val boy = com.example.tts.TtsVoiceProfile.BOY_HERO_ALOM
+
+        assertEquals(com.example.tts.VoiceGender.FEMALE, girl.expectedGender)
+        assertEquals(com.example.tts.VoiceGender.MALE, boy.expectedGender)
+
+        assertEquals(girl, com.example.tts.TtsVoiceProfile.canonicalProfileForId("girl_pori_moni"))
+        assertEquals(boy, com.example.tts.TtsVoiceProfile.canonicalProfileForId("boy_hero_alom"))
+        assertEquals(girl, com.example.tts.TtsVoiceProfile.canonicalProfileForId("পরি মনি (Girl)"))
+
+        assertTrue(com.example.tts.TtsVoiceProfile.isVoiceBindingValid(girl, "Kore"))
+        assertFalse(com.example.tts.TtsVoiceProfile.isVoiceBindingValid(girl, "Charon"))
+        assertTrue(com.example.tts.TtsVoiceProfile.isVoiceBindingValid(boy, "Charon"))
+        assertFalse(com.example.tts.TtsVoiceProfile.isVoiceBindingValid(boy, "Kore"))
+
+        val voices = listOf(
+            com.example.tts.TtsAudioCacheBridge.OfflineVoiceDescriptor(
+                name = "bn-bd-x-bnm-local",
+                language = "bn",
+                country = "BD",
+                isNetworkRequired = false,
+                quality = 500,
+                features = setOf("gender=male")
+            ),
+            com.example.tts.TtsAudioCacheBridge.OfflineVoiceDescriptor(
+                name = "bn-bd-x-bnc-local",
+                language = "bn",
+                country = "BD",
+                isNetworkRequired = false,
+                quality = 400,
+                features = setOf("gender=female")
+            )
+        )
+
+        repeat(5) {
+            val pickedGirl = com.example.tts.TtsAudioCacheBridge.pickLockedOfflineVoiceCandidate(
+                candidates = voices,
+                targetLang = "bn",
+                targetCountry = "BD",
+                expectedGender = com.example.tts.VoiceGender.FEMALE
+            )
+            assertEquals("bn-bd-x-bnc-local", pickedGirl?.name)
+
+            val pickedBoy = com.example.tts.TtsAudioCacheBridge.pickLockedOfflineVoiceCandidate(
+                candidates = voices,
+                targetLang = "bn",
+                targetCountry = "BD",
+                expectedGender = com.example.tts.VoiceGender.MALE
+            )
+            assertEquals("bn-bd-x-bnm-local", pickedBoy?.name)
+        }
+    }
 }

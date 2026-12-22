@@ -103,6 +103,7 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
     val normalizeVolume by viewModel.normalizeVolume.collectAsStateWithLifecycle()
     val rootHalGuard by viewModel.rootHalGuard.collectAsStateWithLifecycle()
     val isImporting by viewModel.isImporting.collectAsStateWithLifecycle()
+    val importState by viewModel.importState.collectAsStateWithLifecycle()
     val isPackBusy by viewModel.isPackBusy.collectAsStateWithLifecycle()
     val pendingVoicePack by viewModel.pendingVoicePack.collectAsStateWithLifecycle()
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
@@ -174,10 +175,10 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
     }
 
     val videoPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri: Uri? ->
-        if (uri != null) {
-            viewModel.importVideoAudio(uri)
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris: List<Uri> ->
+        if (uris.isNotEmpty()) {
+            viewModel.importMultipleVideoAudio(uris)
         }
     }
 
@@ -398,6 +399,11 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
                             volume = volume,
                             normalizeVolume = normalizeVolume,
                             isImporting = isImporting,
+                            importProgressLabel = if (importState.isImporting && importState.total > 0) {
+                                "${importState.current}/${importState.total}"
+                            } else {
+                                null
+                            },
                             searchQuery = searchQuery,
                             pinnedOnly = pinnedOnly,
                             folders = folders,

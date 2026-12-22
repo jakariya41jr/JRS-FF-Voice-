@@ -19,6 +19,12 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.IdentityHashMap
 
+data class BatchImportResult(
+    val addedCount: Int,
+    val failedCount: Int,
+    val totalCount: Int
+)
+
 class SoundboardRepository(
     private val context: Context,
     db: AppDatabase,
@@ -79,12 +85,22 @@ class SoundboardRepository(
         }
     }
 
-    suspend fun importMultipleAudioUris(uris: List<Uri>): Int {
-        var addedCount = 0
-        uris.forEach { uri ->
-            val imported = mediaImporter.importAudioUri(uri)
+    suspend fun importMultipleAudioUris(
+        uris: List<Uri>,
+        onProgress: (current: Int, total: Int) -> Unit = { _, _ -> }
+    ): BatchImportResult = withContext(Dispatchers.IO) {
+        val uniqueUris = uris.distinct()
+        if (uniqueUris.isEmpty()) return@withContext BatchImportResult(0, 0, 0)
+
+        val preparedCards = ArrayList<SoundCardEntity>(uniqueUris.size)
+        val baseTime = System.currentTimeMillis()
+        var failedCount = 0
+
+        uniqueUris.forEachIndexed { index, uri ->
+            onProgress(index + 1, uniqueUris.size)
+            val imported = runCatching { mediaImporter.importAudioUri(uri) }.getOrNull()
             if (imported != null) {
-                soundDao.insertCard(
+                preparedCards.add(
                     SoundCardEntity(
                         title = imported.title,
                         filePath = imported.filePath,
@@ -92,29 +108,69 @@ class SoundboardRepository(
                         durationMs = imported.durationMs,
                         thumbnailPath = imported.thumbnailPath,
                         normalizedGainDb = imported.normalizedGainDb,
-                        isPinned = false
+                        isPinned = false,
+                        createdAt = baseTime + index
                     )
                 )
-                addedCount++
+            } else {
+                failedCount++
             }
         }
-        return addedCount
+
+        if (preparedCards.isNotEmpty()) {
+            soundDao.insertCards(preparedCards)
+        }
+        BatchImportResult(
+            addedCount = preparedCards.size,
+            failedCount = failedCount,
+            totalCount = uniqueUris.size
+        )
+    }
+
+    suspend fun importMultipleVideoUris(
+        uris: List<Uri>,
+        onProgress: (current: Int, total: Int) -> Unit = { _, _ -> }
+    ): BatchImportResult = withContext(Dispatchers.IO) {
+        val uniqueUris = uris.distinct()
+        if (uniqueUris.isEmpty()) return@withContext BatchImportResult(0, 0, 0)
+
+        val preparedCards = ArrayList<SoundCardEntity>(uniqueUris.size)
+        val baseTime = System.currentTimeMillis()
+        var failedCount = 0
+
+        uniqueUris.forEachIndexed { index, uri ->
+            onProgress(index + 1, uniqueUris.size)
+            val imported = runCatching { mediaImporter.extractAudioFromVideoUri(uri) }.getOrNull()
+            if (imported != null) {
+                preparedCards.add(
+                    SoundCardEntity(
+                        title = imported.title,
+                        filePath = imported.filePath,
+                        format = imported.format,
+                        durationMs = imported.durationMs,
+                        thumbnailPath = imported.thumbnailPath,
+                        normalizedGainDb = imported.normalizedGainDb,
+                        isPinned = false,
+                        createdAt = baseTime + index
+                    )
+                )
+            } else {
+                failedCount++
+            }
+        }
+
+        if (preparedCards.isNotEmpty()) {
+            soundDao.insertCards(preparedCards)
+        }
+        BatchImportResult(
+            addedCount = preparedCards.size,
+            failedCount = failedCount,
+            totalCount = uniqueUris.size
+        )
     }
 
     suspend fun importAudioFromVideoUri(uri: Uri): Boolean {
-        val imported = mediaImporter.extractAudioFromVideoUri(uri) ?: return false
-        soundDao.insertCard(
-            SoundCardEntity(
-                title = imported.title,
-                filePath = imported.filePath,
-                format = imported.format,
-                durationMs = imported.durationMs,
-                thumbnailPath = imported.thumbnailPath,
-                normalizedGainDb = imported.normalizedGainDb,
-                isPinned = false
-            )
-        )
-        return true
+        return importMultipleVideoUris(listOf(uri)).addedCount > 0
     }
 
     suspend fun setCardThumbnail(card: SoundCardEntity, imageUri: Uri?): Boolean {

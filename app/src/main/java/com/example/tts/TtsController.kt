@@ -29,6 +29,9 @@ class TtsController(
 
     private var activeJob: Job? = null
 
+    @Volatile
+    private var activeRequestId: Long = 0L
+
     val hasApiKey: StateFlow<Boolean> = keyStorage.hasApiKey
     val maskedKey: StateFlow<String> = keyStorage.maskedKey
     val isKeystoreDegraded: StateFlow<Boolean> = keyStorage.isKeystoreDegraded
@@ -39,7 +42,7 @@ class TtsController(
     val androidFallbackEnabled: StateFlow<Boolean> = prefs.ttsAndroidFallbackEnabled
 
     private val _selectedProfile = MutableStateFlow(
-        TtsVoiceProfile.fromKey(prefs.ttsVoiceProfileKey.value)
+        TtsVoiceProfile.canonicalProfileForId(prefs.ttsVoiceProfileKey.value)
     )
     val selectedProfile: StateFlow<TtsVoiceProfile> = _selectedProfile.asStateFlow()
 
@@ -76,7 +79,7 @@ class TtsController(
         runCatching {
             android.util.Log.d(
                 "JrsGeminiTts",
-                "Selected profile=${profile.displayName} boundVoice=${TtsVoiceProfile.boundVoiceNameFor(profile)}"
+                "Selected profileId=${profile.storageKey} gender=${profile.expectedGender} boundVoice=${TtsVoiceProfile.boundVoiceNameFor(profile)}"
             )
         }
     }
@@ -156,7 +159,9 @@ class TtsController(
             return
         }
 
-        val profile = _selectedProfile.value
+        val lockedProfile = _selectedProfile.value
+        val lockedVoiceName = TtsVoiceProfile.boundVoiceNameFor(lockedProfile)
+        val requestId = ++activeRequestId
         val apiKey = keyStorage.getApiKey()
         val fallbackAllowed = prefs.ttsAndroidFallbackEnabled.value
 
@@ -166,12 +171,13 @@ class TtsController(
             if (apiKey.isEmpty()) {
                 if (fallbackAllowed) {
                     runAndroidFallback(
+                        requestId = requestId,
                         text = text,
-                        profile = profile,
+                        profile = lockedProfile,
                         reasonNotice = "Gemini Key নেই — Android TTS Fallback (Offline) ব্যবহার হচ্ছে।",
                         onStatusMessage = onStatusMessage
                     )
-                } else {
+                } else if (requestId == activeRequestId) {
                     val msg = "Settings → JRS AI Voice Settings-এ Gemini API Key বসান।"
                     _speakState.value = TtsSpeakState.Error(msg, GeminiErrorKind.MISSING_KEY)
                     onStatusMessage?.invoke(msg)
@@ -182,9 +188,9 @@ class TtsController(
             val preferredModel = prefs.ttsDetectedModel.value
             val hintLabel = preferredModel?.let { GeminiTtsClient.formatEngineLabel(it) } ?: "Google Gemini TTS"
             _speakState.value = TtsSpeakState.Synthesizing(
-                profile = profile,
+                profile = lockedProfile,
                 engineHint = hintLabel,
-                boundVoiceName = TtsVoiceProfile.boundVoiceNameFor(profile)
+                boundVoiceName = lockedVoiceName
             )
 
             val result = geminiClient.synthesizeVerbatim(
@@ -192,11 +198,21 @@ class TtsController(
                 preferredModel = preferredModel,
                 fallbackModels = prefs.ttsFallbackModels.value,
                 rawText = text,
-                profile = profile
+                profile = lockedProfile
             )
+
+            if (requestId != activeRequestId) return@launch
 
             when (result) {
                 is GeminiSynthesisResult.AudioReady -> {
+                    // Fail closed if returned voice metadata does not match the strictly locked profile voice.
+                    if (!TtsVoiceProfile.isVoiceBindingValid(lockedProfile, result.boundVoiceName)) {
+                        val msg = "ভয়েস লক ভেরিফিকেশন ব্যর্থ হয়েছে (${result.boundVoiceName} != $lockedVoiceName)।"
+                        _speakState.value = TtsSpeakState.Error(msg, GeminiErrorKind.UNKNOWN)
+                        onStatusMessage?.invoke(msg)
+                        return@launch
+                    }
+
                     val engineLabel = GeminiTtsClient.formatEngineLabel(result.modelId)
                     if (result.modelId != prefs.ttsDetectedModel.value) {
                         prefs.saveTtsDetectedModelInfo(
@@ -209,14 +225,16 @@ class TtsController(
                     _lastUsedEngineBadge.value = engineLabel
 
                     val wavFile = cacheBridge.writeGeminiAudioToWavFile(result.audioBytes, result.mimeType)
+                    if (requestId != activeRequestId) return@launch
                     if (wavFile == null) {
                         handleGeminiFailure(
+                            requestId = requestId,
                             failure = GeminiSynthesisResult.Failure(
                                 GeminiErrorKind.EMPTY_AUDIO,
                                 "Gemini অডিও ক্যাশ বাফারে লেখা যায়নি।"
                             ),
                             text = text,
-                            profile = profile,
+                            profile = lockedProfile,
                             fallbackAllowed = fallbackAllowed,
                             onStatusMessage = onStatusMessage
                         )
@@ -224,8 +242,9 @@ class TtsController(
                     }
 
                     playWavThroughEngine(
+                        requestId = requestId,
                         wavFile = wavFile,
-                        profile = profile,
+                        profile = lockedProfile,
                         engineType = TtsEngineType.GEMINI,
                         engineBadge = engineLabel,
                         text = text,
@@ -234,9 +253,10 @@ class TtsController(
                 }
                 is GeminiSynthesisResult.Failure -> {
                     handleGeminiFailure(
+                        requestId = requestId,
                         failure = result,
                         text = text,
-                        profile = profile,
+                        profile = lockedProfile,
                         fallbackAllowed = fallbackAllowed,
                         onStatusMessage = onStatusMessage
                     )
@@ -246,12 +266,14 @@ class TtsController(
     }
 
     private suspend fun handleGeminiFailure(
+        requestId: Long,
         failure: GeminiSynthesisResult.Failure,
         text: String,
         profile: TtsVoiceProfile,
         fallbackAllowed: Boolean,
         onStatusMessage: ((String) -> Unit)?
     ) {
+        if (requestId != activeRequestId) return
         if (failure.errorKind == GeminiErrorKind.INVALID_KEY) {
             _lastUsedEngineBadge.value = "Invalid Gemini Key"
             _speakState.value = TtsSpeakState.Error(failure.message, failure.errorKind)
@@ -261,6 +283,7 @@ class TtsController(
 
         if (fallbackAllowed) {
             runAndroidFallback(
+                requestId = requestId,
                 text = text,
                 profile = profile,
                 reasonNotice = "${failure.message} → Android TTS Fallback চালু হয়েছে।",
@@ -273,14 +296,22 @@ class TtsController(
     }
 
     private suspend fun runAndroidFallback(
+        requestId: Long,
         text: String,
         profile: TtsVoiceProfile,
         reasonNotice: String,
         onStatusMessage: ((String) -> Unit)?
     ) {
+        if (requestId != activeRequestId) return
         val fallbackBadge = "Android TTS Fallback (Offline)"
-        _speakState.value = TtsSpeakState.Synthesizing(profile = profile, engineHint = fallbackBadge)
+        val lockedVoice = TtsVoiceProfile.boundVoiceNameFor(profile)
+        _speakState.value = TtsSpeakState.Synthesizing(
+            profile = profile,
+            engineHint = fallbackBadge,
+            boundVoiceName = lockedVoice
+        )
         val fallbackFile = cacheBridge.synthesizeWithAndroidFallback(text, profile)
+        if (requestId != activeRequestId) return
         if (fallbackFile == null) {
             val msg = "Android TTS Fallbackও ব্যর্থ হয়েছে।"
             _speakState.value = TtsSpeakState.Error(msg, GeminiErrorKind.UNKNOWN)
@@ -290,6 +321,7 @@ class TtsController(
         _lastUsedEngineBadge.value = fallbackBadge
         onStatusMessage?.invoke(reasonNotice)
         playWavThroughEngine(
+            requestId = requestId,
             wavFile = fallbackFile,
             profile = profile,
             engineType = TtsEngineType.ANDROID_FALLBACK,
@@ -300,6 +332,7 @@ class TtsController(
     }
 
     private fun playWavThroughEngine(
+        requestId: Long,
         wavFile: java.io.File,
         profile: TtsVoiceProfile,
         engineType: TtsEngineType,
@@ -307,6 +340,7 @@ class TtsController(
         text: String,
         onStatusMessage: ((String) -> Unit)?
     ) {
+        if (requestId != activeRequestId) return
         val preview = text.take(28)
         val boundVoice = TtsVoiceProfile.boundVoiceNameFor(profile)
         _speakState.value = TtsSpeakState.Playing(
@@ -323,28 +357,33 @@ class TtsController(
                 title = "${profile.shortLabel}: $preview",
                 deleteAfterPlayback = false,
                 onError = { err ->
-                    _speakState.value = TtsSpeakState.Error(err, GeminiErrorKind.UNKNOWN)
-                    onStatusMessage?.invoke(err)
+                    if (requestId == activeRequestId) {
+                        _speakState.value = TtsSpeakState.Error(err, GeminiErrorKind.UNKNOWN)
+                        onStatusMessage?.invoke(err)
+                    }
                 },
                 onCompleted = {
-                    if (_speakState.value is TtsSpeakState.Playing) {
+                    if (requestId == activeRequestId && _speakState.value is TtsSpeakState.Playing) {
                         _speakState.value = TtsSpeakState.Idle
                     }
                 }
             )
         }.getOrElse { err ->
             val msg = "অডিও রাউটিং গার্ড: ${err.message ?: err.javaClass.simpleName}"
-            _speakState.value = TtsSpeakState.Error(msg, GeminiErrorKind.UNKNOWN)
-            onStatusMessage?.invoke(msg)
+            if (requestId == activeRequestId) {
+                _speakState.value = TtsSpeakState.Error(msg, GeminiErrorKind.UNKNOWN)
+                onStatusMessage?.invoke(msg)
+            }
             false
         }
 
-        if (!started && _speakState.value is TtsSpeakState.Playing) {
+        if (!started && requestId == activeRequestId && _speakState.value is TtsSpeakState.Playing) {
             _speakState.value = TtsSpeakState.Idle
         }
     }
 
     fun stopSpeaking() {
+        activeRequestId++
         activeJob?.cancel()
         activeJob = null
         if (soundEngine.playingCardId.value == SoundEngine.TTS_CARD_ID) {

@@ -38,6 +38,13 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
+data class BatchImportState(
+    val isImporting: Boolean = false,
+    val kind: String = "",
+    val current: Int = 0,
+    val total: Int = 0
+)
+
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val container = (application as JrsVoiceApp).container
     private val prefs = container.prefs
@@ -114,6 +121,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _isImporting = MutableStateFlow(false)
     val isImporting: StateFlow<Boolean> = _isImporting.asStateFlow()
+
+    private val _importState = MutableStateFlow(BatchImportState())
+    val importState: StateFlow<BatchImportState> = _importState.asStateFlow()
 
     private val _isPackBusy = MutableStateFlow(false)
     val isPackBusy: StateFlow<Boolean> = _isPackBusy.asStateFlow()
@@ -567,34 +577,87 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun importMultipleAudio(uris: List<Uri>) {
-        if (uris.isEmpty()) return
+        val uniqueUris = uris.distinct()
+        if (uniqueUris.isEmpty()) return
+        if (_importState.value.isImporting) {
+            _uiMessages.tryEmit("Import already in progress...")
+            return
+        }
         viewModelScope.launch {
             _isImporting.value = true
+            _importState.value = BatchImportState(
+                isImporting = true,
+                kind = "Audio",
+                current = 1,
+                total = uniqueUris.size
+            )
             try {
-                val count = repository.importMultipleAudioUris(uris)
-                _uiMessages.tryEmit(
-                    if (count > 0) "Added $count audio clip(s) to library."
-                    else "Failed to load selected audio file(s)."
-                )
+                val result = repository.importMultipleAudioUris(uniqueUris) { current, total ->
+                    _importState.value = BatchImportState(
+                        isImporting = true,
+                        kind = "Audio",
+                        current = current,
+                        total = total
+                    )
+                }
+                val msg = when {
+                    result.addedCount > 0 && result.failedCount > 0 ->
+                        "Added ${result.addedCount} audio clip(s) (${result.failedCount} skipped)."
+                    result.addedCount > 0 ->
+                        "Added ${result.addedCount} audio clip(s) to library."
+                    else ->
+                        "Failed to load selected audio file(s)."
+                }
+                _uiMessages.tryEmit(msg)
             } finally {
                 _isImporting.value = false
+                _importState.value = BatchImportState()
+            }
+        }
+    }
+
+    fun importMultipleVideoAudio(uris: List<Uri>) {
+        val uniqueUris = uris.distinct()
+        if (uniqueUris.isEmpty()) return
+        if (_importState.value.isImporting) {
+            _uiMessages.tryEmit("Import already in progress...")
+            return
+        }
+        viewModelScope.launch {
+            _isImporting.value = true
+            _importState.value = BatchImportState(
+                isImporting = true,
+                kind = "Video",
+                current = 1,
+                total = uniqueUris.size
+            )
+            try {
+                val result = repository.importMultipleVideoUris(uniqueUris) { current, total ->
+                    _importState.value = BatchImportState(
+                        isImporting = true,
+                        kind = "Video",
+                        current = current,
+                        total = total
+                    )
+                }
+                val msg = when {
+                    result.addedCount > 0 && result.failedCount > 0 ->
+                        "Extracted ${result.addedCount} video clip(s) with covers (${result.failedCount} skipped)."
+                    result.addedCount > 0 ->
+                        "Extracted ${result.addedCount} video clip(s) with covers."
+                    else ->
+                        "Could not extract audio from selected video(s)."
+                }
+                _uiMessages.tryEmit(msg)
+            } finally {
+                _isImporting.value = false
+                _importState.value = BatchImportState()
             }
         }
     }
 
     fun importVideoAudio(uri: Uri) {
-        viewModelScope.launch {
-            _isImporting.value = true
-            try {
-                val ok = repository.importAudioFromVideoUri(uri)
-                _uiMessages.tryEmit(
-                    if (ok) "Extracted audio from video clip."
-                    else "Could not extract audio from video."
-                )
-            } finally {
-                _isImporting.value = false
-            }
-        }
+        importMultipleVideoAudio(listOf(uri))
     }
 
     fun updateCardThumbnail(card: SoundCardEntity, imageUri: Uri?) {

@@ -6,6 +6,7 @@ import android.os.Handler
 import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.speech.tts.Voice
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.io.File
 import java.io.FileOutputStream
@@ -13,6 +14,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.resume
 
 /**
@@ -32,6 +34,9 @@ class TtsAudioCacheBridge(context: Context) {
 
     @Volatile
     private var localTtsReady = false
+
+    // Deterministic per-profile + locale voice lock cache so offline fallback never drifts
+    private val lockedOfflineVoiceCache = ConcurrentHashMap<String, String>()
 
     fun writeGeminiAudioToWavFile(audioBytes: ByteArray, mimeType: String): File? {
         if (audioBytes.isEmpty()) return null
@@ -104,14 +109,19 @@ class TtsAudioCacheBridge(context: Context) {
 
             val dispatchBlock = Runnable {
                 runCatching {
+                    runCatching { tts.stop() }
                     val preferredLocale = selectBestLocale(tts, clean)
                     tts.language = preferredLocale
+                    val lockedVoice = selectLockedOfflineVoice(tts, preferredLocale, profile)
+                    if (lockedVoice != null) {
+                        runCatching { tts.voice = lockedVoice }
+                    }
                     tts.setPitch(profile.androidFallbackPitch)
                     tts.setSpeechRate(profile.androidFallbackRate)
                     runCatching {
                         android.util.Log.d(
                             "JrsGeminiTts",
-                            "Offline TTS fallback profile=${profile.displayName} boundVoice=${TtsVoiceProfile.boundVoiceNameFor(profile)} pitch=${profile.androidFallbackPitch} rate=${profile.androidFallbackRate}"
+                            "Offline TTS fallback profileId=${profile.storageKey} gender=${profile.expectedGender} boundVoice=${TtsVoiceProfile.boundVoiceNameFor(profile)} lockedOfflineVoice=${lockedVoice?.name ?: "default"} pitch=${profile.androidFallbackPitch} rate=${profile.androidFallbackRate}"
                         )
                     }
                     val params = Bundle().apply {
@@ -175,6 +185,41 @@ class TtsAudioCacheBridge(context: Context) {
         }
     }
 
+    private fun selectLockedOfflineVoice(
+        tts: TextToSpeech,
+        locale: Locale,
+        profile: TtsVoiceProfile
+    ): Voice? {
+        val availableVoices = runCatching { tts.voices?.toList().orEmpty() }.getOrDefault(emptyList())
+        if (availableVoices.isEmpty()) return null
+
+        val cacheKey = "${profile.storageKey}:${locale.toLanguageTag()}"
+        val cachedName = lockedOfflineVoiceCache[cacheKey]
+        if (!cachedName.isNullOrBlank()) {
+            availableVoices.firstOrNull { it.name == cachedName }?.let { return it }
+        }
+
+        val descriptors = availableVoices.map { voice ->
+            OfflineVoiceDescriptor(
+                name = voice.name,
+                language = voice.locale?.language.orEmpty().lowercase(Locale.ROOT),
+                country = voice.locale?.country.orEmpty().uppercase(Locale.ROOT),
+                isNetworkRequired = voice.isNetworkConnectionRequired,
+                quality = voice.quality,
+                features = voice.features?.map { it.lowercase(Locale.ROOT) }?.toSet().orEmpty()
+            )
+        }
+        val chosen = pickLockedOfflineVoiceCandidate(
+            candidates = descriptors,
+            targetLang = locale.language.lowercase(Locale.ROOT),
+            targetCountry = locale.country.uppercase(Locale.ROOT),
+            expectedGender = profile.expectedGender
+        ) ?: return null
+
+        lockedOfflineVoiceCache[cacheKey] = chosen.name
+        return availableVoices.firstOrNull { it.name == chosen.name }
+    }
+
     private fun selectBestLocale(tts: TextToSpeech, text: String): Locale {
         val hasBengali = text.any { ch -> ch in '\u0980'..'\u09FF' }
         val candidates = if (hasBengali) {
@@ -209,10 +254,77 @@ class TtsAudioCacheBridge(context: Context) {
         localTtsReady = false
     }
 
+    data class OfflineVoiceDescriptor(
+        val name: String,
+        val language: String,
+        val country: String,
+        val isNetworkRequired: Boolean,
+        val quality: Int,
+        val features: Set<String> = emptySet()
+    )
+
     companion object {
         private const val TTS_CACHE_DIR = "jrs_tts_cache"
         private const val MAX_CACHE_FILES = 6
         const val DEFAULT_PCM_SAMPLE_RATE = 24000
+
+        private val FEMALE_NAME_HINTS = listOf("female", "#female", "-f-", "_f_", "sfg", "tpc", "kda", "x-bnc", "x-bnd")
+        private val MALE_NAME_HINTS = listOf("male", "#male", "-m-", "_m_", "iob", "iom", "tpd", "x-bnm")
+
+        /**
+         * Deterministically picks a single offline Android TTS voice matching [expectedGender]
+         * and [targetLang]. Zero randomness, zero rotation; prefers exact gender match and
+         * local (offline) voices, breaking ties deterministically by voice name.
+         */
+        fun pickLockedOfflineVoiceCandidate(
+            candidates: List<OfflineVoiceDescriptor>,
+            targetLang: String,
+            targetCountry: String,
+            expectedGender: VoiceGender
+        ): OfflineVoiceDescriptor? {
+            if (candidates.isEmpty()) return null
+            val langLower = targetLang.lowercase(Locale.ROOT)
+            val countryUpper = targetCountry.uppercase(Locale.ROOT)
+
+            val langMatches = candidates.filter { it.language == langLower }
+            if (langMatches.isEmpty()) return null
+
+            fun detectGender(v: OfflineVoiceDescriptor): VoiceGender? {
+                val lowerName = v.name.lowercase(Locale.ROOT)
+                val joined = (v.features + lowerName).joinToString(" ")
+                val hasFemaleToken = joined.contains("female") ||
+                    FEMALE_NAME_HINTS.any { hint -> lowerName.contains(hint) && !lowerName.contains("male") } ||
+                    lowerName.contains("#female")
+                val hasMaleToken = (Regex("\\bmale\\b").containsMatchIn(joined) && !joined.contains("female")) ||
+                    MALE_NAME_HINTS.any { hint ->
+                        hint != "male" && hint != "#male" && lowerName.contains(hint)
+                    } ||
+                    lowerName.contains("#male")
+                return when {
+                    hasFemaleToken && !hasMaleToken -> VoiceGender.FEMALE
+                    hasMaleToken && !hasFemaleToken -> VoiceGender.MALE
+                    else -> null
+                }
+            }
+
+            fun score(v: OfflineVoiceDescriptor): Int {
+                val detected = detectGender(v)
+                var s = when (detected) {
+                    expectedGender -> 100
+                    null -> 10
+                    else -> -100 // Strictly penalize opposite-gender voice so it's never chosen if any alternative exists
+                }
+                if (!v.isNetworkRequired) s += 30
+                if (v.country == countryUpper) s += 15
+                s += (v.quality / 100).coerceIn(0, 5)
+                return s
+            }
+
+            return langMatches.sortedWith(
+                compareByDescending<OfflineVoiceDescriptor> { score(it) }
+                    .thenBy { it.name }
+            ).firstOrNull()
+        }
 
         fun parseSampleRateFromMime(mimeType: String?): Int {
             if (mimeType.isNullOrBlank()) return DEFAULT_PCM_SAMPLE_RATE
