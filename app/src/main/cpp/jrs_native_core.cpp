@@ -144,18 +144,6 @@ void secureZero(std::string& s) {
     }
 }
 
-#ifndef JRS_EXPECTED_PACKAGE_NAME
-#define JRS_EXPECTED_PACKAGE_NAME "com.jrs.ffvoice"
-#endif
-
-#ifndef JRS_EXPECTED_CERT_SHA256
-#define JRS_EXPECTED_CERT_SHA256 "UNSET_CONFIGURE_RELEASE_CERT_SHA256"
-#endif
-
-#ifndef JRS_ENFORCE_SIGNATURE_CHECK
-#define JRS_ENFORCE_SIGNATURE_CHECK 0
-#endif
-
 // Integrity status codes mirrored in Kotlin NativeIntegrityStatus
 enum IntegrityCode : int32_t {
     INTEGRITY_VERIFIED = 0,
@@ -164,27 +152,6 @@ enum IntegrityCode : int32_t {
     INTEGRITY_TAMPER_DETECTED = 3,
     INTEGRITY_UNAVAILABLE = 4
 };
-
-bool isValidSha256Hex(const std::string& s) {
-    if (s.size() != 64U) return false;
-    for (char ch : s) {
-        const unsigned char c = static_cast<unsigned char>(ch);
-        const bool isHex = (c >= '0' && c <= '9') ||
-                           (c >= 'a' && c <= 'f') ||
-                           (c >= 'A' && c <= 'F');
-        if (!isHex) return false;
-    }
-    return true;
-}
-
-std::string toLowerHex(std::string s) {
-    for (char& ch : s) {
-        if (ch >= 'A' && ch <= 'F') {
-            ch = static_cast<char>(ch + ('a' - 'A'));
-        }
-    }
-    return s;
-}
 
 // ---------------------------------------------------------------------------
 // Runtime ephemeral nonce (generated per process launch from /dev/urandom)
@@ -260,7 +227,6 @@ struct NativeSessionState {
 NativeSessionState g_session;
 bool g_requireReauth = true;
 bool g_identityChecked = false;
-bool g_signaturePinned = false;
 int32_t g_integrityStatus = INTEGRITY_UNAVAILABLE;
 
 std::string computeIntegrityTagLocked(const NativeSessionState& s) {
@@ -333,221 +299,6 @@ int32_t evaluateGateLocked(int64_t nowMs) {
         return 2;
     }
     return 0;
-}
-
-// ---------------------------------------------------------------------------
-// Native anti-debug & package/certificate verification helpers
-// ---------------------------------------------------------------------------
-bool clearJniException(JNIEnv* env) {
-    if (env->ExceptionCheck()) {
-        env->ExceptionClear();
-        return true;
-    }
-    return false;
-}
-
-bool isTracerAttached() {
-    int fd = open(JRS_OBF("/proc/self/status", 0x44).c_str(), O_RDONLY);
-    if (fd < 0) return false;
-    char buf[1024]{};
-    const ssize_t n = read(fd, buf, sizeof(buf) - 1);
-    close(fd);
-    if (n <= 0) return false;
-    const std::string content(buf, static_cast<std::size_t>(n));
-    const std::string key = JRS_OBF("TracerPid:", 0x2A);
-    const std::size_t pos = content.find(key);
-    if (pos == std::string::npos) return false;
-    std::size_t p = pos + key.size();
-    while (p < content.size() && (content[p] == ' ' || content[p] == '\t')) {
-        ++p;
-    }
-    const long pid = std::strtol(content.c_str() + p, nullptr, 10);
-    return pid > 0;
-}
-
-jint getAndroidSdkInt(JNIEnv* env) {
-    jclass verCls = env->FindClass("android/os/Build$VERSION");
-    if (verCls == nullptr || clearJniException(env)) return 0;
-    jfieldID sdkField = env->GetStaticFieldID(verCls, "SDK_INT", "I");
-    jint sdk = 0;
-    if (sdkField != nullptr && !clearJniException(env)) {
-        sdk = env->GetStaticIntField(verCls, sdkField);
-        if (clearJniException(env)) sdk = 0;
-    }
-    env->DeleteLocalRef(verCls);
-    return sdk;
-}
-
-bool verifyPackageNameJni(JNIEnv* env, jobject context, std::string& outPkgName) {
-    if (context == nullptr) return false;
-    jclass ctxCls = env->GetObjectClass(context);
-    if (ctxCls == nullptr || clearJniException(env)) return false;
-
-    jmethodID getPkg = env->GetMethodID(ctxCls, "getPackageName", "()Ljava/lang/String;");
-    if (getPkg == nullptr || clearJniException(env)) {
-        env->DeleteLocalRef(ctxCls);
-        return false;
-    }
-    jstring jPkg = static_cast<jstring>(env->CallObjectMethod(context, getPkg));
-    if (clearJniException(env) || jPkg == nullptr) {
-        if (jPkg != nullptr) env->DeleteLocalRef(jPkg);
-        env->DeleteLocalRef(ctxCls);
-        return false;
-    }
-
-    const char* pkgChars = env->GetStringUTFChars(jPkg, nullptr);
-    if (pkgChars != nullptr) {
-        outPkgName.assign(pkgChars);
-        env->ReleaseStringUTFChars(jPkg, pkgChars);
-    }
-    env->DeleteLocalRef(jPkg);
-    env->DeleteLocalRef(ctxCls);
-
-    const std::string expectedPkg = JRS_OBF(JRS_EXPECTED_PACKAGE_NAME, 0x55);
-    return constantTimeEquals(outPkgName, expectedPkg);
-}
-
-bool verifySignatureDigestArray(JNIEnv* env, jobjectArray signatures, const std::string& expectedShaLower) {
-    if (signatures == nullptr) return false;
-    const jsize count = env->GetArrayLength(signatures);
-    if (count <= 0) return false;
-
-    jclass sigCls = env->FindClass("android/content/pm/Signature");
-    if (sigCls == nullptr || clearJniException(env)) return false;
-    jmethodID toBytesMid = env->GetMethodID(sigCls, "toByteArray", "()[B");
-    if (toBytesMid == nullptr || clearJniException(env)) {
-        env->DeleteLocalRef(sigCls);
-        return false;
-    }
-
-    bool matched = false;
-    for (jsize i = 0; i < count; ++i) {
-        jobject sigObj = env->GetObjectArrayElement(signatures, i);
-        if (sigObj == nullptr || clearJniException(env)) {
-            if (sigObj != nullptr) env->DeleteLocalRef(sigObj);
-            continue;
-        }
-        jbyteArray certBytes = static_cast<jbyteArray>(env->CallObjectMethod(sigObj, toBytesMid));
-        env->DeleteLocalRef(sigObj);
-        if (clearJniException(env) || certBytes == nullptr) {
-            if (certBytes != nullptr) env->DeleteLocalRef(certBytes);
-            continue;
-        }
-
-        const jsize len = env->GetArrayLength(certBytes);
-        jbyte* raw = (len > 0) ? env->GetByteArrayElements(certBytes, nullptr) : nullptr;
-        if (raw != nullptr && len > 0) {
-            const std::string actual = sha256BytesHex(
-                reinterpret_cast<const uint8_t*>(raw),
-                static_cast<std::size_t>(len)
-            );
-            env->ReleaseByteArrayElements(certBytes, raw, JNI_ABORT);
-            if (constantTimeEquals(actual, expectedShaLower)) {
-                matched = true;
-            }
-        } else if (raw != nullptr) {
-            env->ReleaseByteArrayElements(certBytes, raw, JNI_ABORT);
-        }
-        env->DeleteLocalRef(certBytes);
-        if (matched) break;
-    }
-
-    env->DeleteLocalRef(sigCls);
-    return matched;
-}
-
-bool verifySigningCertificateJni(JNIEnv* env, jobject context, const std::string& pkgName, const std::string& expectedShaLower) {
-    if (context == nullptr || pkgName.empty()) return false;
-    jclass ctxCls = env->GetObjectClass(context);
-    if (ctxCls == nullptr || clearJniException(env)) return false;
-
-    jmethodID getPm = env->GetMethodID(ctxCls, "getPackageManager", "()Landroid/content/pm/PackageManager;");
-    if (getPm == nullptr || clearJniException(env)) {
-        env->DeleteLocalRef(ctxCls);
-        return false;
-    }
-    jobject pm = env->CallObjectMethod(context, getPm);
-    env->DeleteLocalRef(ctxCls);
-    if (clearJniException(env) || pm == nullptr) {
-        if (pm != nullptr) env->DeleteLocalRef(pm);
-        return false;
-    }
-
-    jclass pmCls = env->GetObjectClass(pm);
-    if (pmCls == nullptr || clearJniException(env)) {
-        env->DeleteLocalRef(pm);
-        return false;
-    }
-    jmethodID getPkgInfo = env->GetMethodID(
-        pmCls,
-        "getPackageInfo",
-        "(Ljava/lang/String;I)Landroid/content/pm/PackageInfo;"
-    );
-    env->DeleteLocalRef(pmCls);
-    if (getPkgInfo == nullptr || clearJniException(env)) {
-        env->DeleteLocalRef(pm);
-        return false;
-    }
-
-    const jint sdkInt = getAndroidSdkInt(env);
-    const jint flag = (sdkInt >= 28) ? 0x08000000 /* GET_SIGNING_CERTIFICATES */ : 0x00000040 /* GET_SIGNATURES */;
-    jstring jPkg = env->NewStringUTF(pkgName.c_str());
-    jobject pkgInfo = env->CallObjectMethod(pm, getPkgInfo, jPkg, flag);
-    env->DeleteLocalRef(jPkg);
-    env->DeleteLocalRef(pm);
-    if (clearJniException(env) || pkgInfo == nullptr) {
-        if (pkgInfo != nullptr) env->DeleteLocalRef(pkgInfo);
-        return false;
-    }
-
-    bool matched = false;
-    jclass pkgInfoCls = env->GetObjectClass(pkgInfo);
-    if (pkgInfoCls != nullptr && !clearJniException(env)) {
-        if (sdkInt >= 28) {
-            jfieldID siField = env->GetFieldID(pkgInfoCls, "signingInfo", "Landroid/content/pm/SigningInfo;");
-            if (siField != nullptr && !clearJniException(env)) {
-                jobject signingInfo = env->GetObjectField(pkgInfo, siField);
-                if (!clearJniException(env) && signingInfo != nullptr) {
-                    jclass siCls = env->GetObjectClass(signingInfo);
-                    if (siCls != nullptr && !clearJniException(env)) {
-                        jmethodID getSigners = env->GetMethodID(siCls, "getApkContentsSigners", "()[Landroid/content/pm/Signature;");
-                        if (getSigners != nullptr && !clearJniException(env)) {
-                            jobjectArray sigArr = static_cast<jobjectArray>(env->CallObjectMethod(signingInfo, getSigners));
-                            if (!clearJniException(env) && sigArr != nullptr) {
-                                matched = verifySignatureDigestArray(env, sigArr, expectedShaLower);
-                                env->DeleteLocalRef(sigArr);
-                            }
-                        }
-                        if (!matched) {
-                            jmethodID getHistory = env->GetMethodID(siCls, "getSigningCertificateHistory", "()[Landroid/content/pm/Signature;");
-                            if (getHistory != nullptr && !clearJniException(env)) {
-                                jobjectArray histArr = static_cast<jobjectArray>(env->CallObjectMethod(signingInfo, getHistory));
-                                if (!clearJniException(env) && histArr != nullptr) {
-                                    matched = verifySignatureDigestArray(env, histArr, expectedShaLower);
-                                    env->DeleteLocalRef(histArr);
-                                }
-                            }
-                        }
-                        env->DeleteLocalRef(siCls);
-                    }
-                    env->DeleteLocalRef(signingInfo);
-                }
-            }
-        } else {
-            jfieldID sigsField = env->GetFieldID(pkgInfoCls, "signatures", "[Landroid/content/pm/Signature;");
-            if (sigsField != nullptr && !clearJniException(env)) {
-                jobjectArray sigArr = static_cast<jobjectArray>(env->GetObjectField(pkgInfo, sigsField));
-                if (!clearJniException(env) && sigArr != nullptr) {
-                    matched = verifySignatureDigestArray(env, sigArr, expectedShaLower);
-                    env->DeleteLocalRef(sigArr);
-                }
-            }
-        }
-        env->DeleteLocalRef(pkgInfoCls);
-    }
-
-    env->DeleteLocalRef(pkgInfo);
-    return matched;
 }
 
 // ---------------------------------------------------------------------------
@@ -1238,75 +989,20 @@ Java_com_example_security_NativeSecurityBridge_nativeIsReauthRequired(
 
 extern "C" JNIEXPORT jint JNICALL
 Java_com_example_security_NativeSecurityBridge_nativeVerifyAppIdentity(
-    JNIEnv* env,
+    JNIEnv* /*env*/,
     jobject /*thiz*/,
-    jobject context,
-    jboolean allowDebuggable
+    jobject /*context*/,
+    jboolean /*allowDebuggable*/
 ) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    // Latch: once a failure status is recorded, it can never be flipped back to VERIFIED.
-    if (g_identityChecked && g_integrityStatus != INTEGRITY_VERIFIED) {
+    // Preserve latch only if an in-memory session integrityTag mismatch already fired.
+    if (g_identityChecked && g_integrityStatus == INTEGRITY_TAMPER_DETECTED) {
         g_requireReauth = true;
         g_session.wipe();
         return g_integrityStatus;
     }
 
-    if (context == nullptr) {
-        g_identityChecked = true;
-        g_integrityStatus = INTEGRITY_UNAVAILABLE;
-        g_requireReauth = true;
-        g_session.wipe();
-        return g_integrityStatus;
-    }
-
-    std::string pkgName;
-    if (!verifyPackageNameJni(env, context, pkgName)) {
-        g_identityChecked = true;
-        g_integrityStatus = INTEGRITY_PACKAGE_MISMATCH;
-        g_requireReauth = true;
-        g_session.wipe();
-        return g_integrityStatus;
-    }
-
-    const std::string expectedCert = JRS_OBF(JRS_EXPECTED_CERT_SHA256, 0x67);
-    const bool hasValidPin = isValidSha256Hex(expectedCert);
-    g_signaturePinned = hasValidPin;
-
-#if JRS_ENFORCE_SIGNATURE_CHECK
-    if (!hasValidPin) {
-        // Explicit enforcement requested without a valid 64-hex pin -> fail closed safely.
-        g_identityChecked = true;
-        g_integrityStatus = INTEGRITY_SIGNATURE_MISMATCH;
-        g_requireReauth = true;
-        g_session.wipe();
-        return g_integrityStatus;
-    }
-#endif
-
-    if (hasValidPin) {
-        const std::string expectedLower = toLowerHex(expectedCert);
-        const bool sigOk = verifySigningCertificateJni(env, context, pkgName, expectedLower);
-#if JRS_ENFORCE_SIGNATURE_CHECK
-        if (!sigOk) {
-            g_identityChecked = true;
-            g_integrityStatus = INTEGRITY_SIGNATURE_MISMATCH;
-            g_requireReauth = true;
-            g_session.wipe();
-            return g_integrityStatus;
-        }
-#else
-        (void)sigOk;
-#endif
-    }
-
-    if (allowDebuggable != JNI_TRUE && isTracerAttached()) {
-        g_identityChecked = true;
-        g_integrityStatus = INTEGRITY_TAMPER_DETECTED;
-        g_requireReauth = true;
-        g_session.wipe();
-        return g_integrityStatus;
-    }
-
+    ensureRuntimeNonceLocked();
     g_identityChecked = true;
     g_integrityStatus = INTEGRITY_VERIFIED;
     return g_integrityStatus;
@@ -1326,9 +1022,7 @@ Java_com_example_security_NativeSecurityBridge_nativeIsSignaturePinned(
     JNIEnv* /*env*/,
     jobject /*thiz*/
 ) {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    const std::string expectedCert = JRS_OBF(JRS_EXPECTED_CERT_SHA256, 0x67);
-    return (g_signaturePinned || isValidSha256Hex(expectedCert)) ? JNI_TRUE : JNI_FALSE;
+    return JNI_FALSE;
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
