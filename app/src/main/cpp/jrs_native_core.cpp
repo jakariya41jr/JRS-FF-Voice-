@@ -51,7 +51,7 @@ static inline uint32_t rotr(uint32_t x, uint32_t n) {
     return (x >> n) | (x << (32U - n));
 }
 
-std::string sha256Hex(const std::string& input) {
+std::string sha256BytesHex(const uint8_t* data, std::size_t len) {
     static constexpr uint32_t k[64] = {
         0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
         0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
@@ -68,8 +68,12 @@ std::string sha256Hex(const std::string& input) {
         0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
     };
 
-    std::vector<uint8_t> msg(input.begin(), input.end());
-    const uint64_t bitLen = static_cast<uint64_t>(msg.size()) * 8ULL;
+    std::vector<uint8_t> msg;
+    msg.reserve(len + 72U);
+    if (data != nullptr && len > 0) {
+        msg.insert(msg.end(), data, data + len);
+    }
+    const uint64_t bitLen = static_cast<uint64_t>(len) * 8ULL;
     msg.push_back(0x80u);
     while ((msg.size() % 64U) != 56U) {
         msg.push_back(0x00u);
@@ -116,6 +120,19 @@ std::string sha256Hex(const std::string& input) {
     return std::string(hex, 64);
 }
 
+std::string sha256Hex(const std::string& input) {
+    return sha256BytesHex(reinterpret_cast<const uint8_t*>(input.data()), input.size());
+}
+
+bool constantTimeEquals(const std::string& a, const std::string& b) {
+    if (a.size() != b.size()) return false;
+    uint8_t diff = 0;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        diff |= static_cast<uint8_t>(a[i] ^ b[i]);
+    }
+    return diff == 0;
+}
+
 void secureZero(std::string& s) {
     if (!s.empty()) {
         volatile char* p = &s[0];
@@ -125,6 +142,48 @@ void secureZero(std::string& s) {
         s.clear();
         s.shrink_to_fit();
     }
+}
+
+#ifndef JRS_EXPECTED_PACKAGE_NAME
+#define JRS_EXPECTED_PACKAGE_NAME "com.jrs.ffvoice"
+#endif
+
+#ifndef JRS_EXPECTED_CERT_SHA256
+#define JRS_EXPECTED_CERT_SHA256 "UNSET_CONFIGURE_RELEASE_CERT_SHA256"
+#endif
+
+#ifndef JRS_ENFORCE_SIGNATURE_CHECK
+#define JRS_ENFORCE_SIGNATURE_CHECK 0
+#endif
+
+// Integrity status codes mirrored in Kotlin NativeIntegrityStatus
+enum IntegrityCode : int32_t {
+    INTEGRITY_VERIFIED = 0,
+    INTEGRITY_PACKAGE_MISMATCH = 1,
+    INTEGRITY_SIGNATURE_MISMATCH = 2,
+    INTEGRITY_TAMPER_DETECTED = 3,
+    INTEGRITY_UNAVAILABLE = 4
+};
+
+bool isValidSha256Hex(const std::string& s) {
+    if (s.size() != 64U) return false;
+    for (char ch : s) {
+        const unsigned char c = static_cast<unsigned char>(ch);
+        const bool isHex = (c >= '0' && c <= '9') ||
+                           (c >= 'a' && c <= 'f') ||
+                           (c >= 'A' && c <= 'F');
+        if (!isHex) return false;
+    }
+    return true;
+}
+
+std::string toLowerHex(std::string s) {
+    for (char& ch : s) {
+        if (ch >= 'A' && ch <= 'F') {
+            ch = static_cast<char>(ch + ('a' - 'A'));
+        }
+    }
+    return s;
 }
 
 // ---------------------------------------------------------------------------
@@ -199,22 +258,31 @@ struct NativeSessionState {
 };
 
 NativeSessionState g_session;
+bool g_requireReauth = true;
+bool g_identityChecked = false;
+bool g_signaturePinned = false;
+int32_t g_integrityStatus = INTEGRITY_UNAVAILABLE;
 
 std::string computeIntegrityTagLocked(const NativeSessionState& s) {
     ensureRuntimeNonceLocked();
     std::string material;
-    material.reserve(256);
+    material.reserve(300);
     material += g_runtime_nonce;
     material.push_back('|');
     material += (s.committed ? "1" : "0");
     material += (s.configValidated ? "1" : "0");
     material += (s.configBanned ? "1" : "0");
+    material += (g_requireReauth ? "1" : "0");
+    material.push_back('|');
+    material += std::to_string(g_integrityStatus);
     material.push_back('|');
     material += s.token;
     material.push_back('|');
     material += s.credentialCode;
     material.push_back('|');
     material += s.deviceId;
+    material.push_back('|');
+    material += std::to_string(s.issuedAtMs);
     material.push_back('|');
     material += std::to_string(s.expiresAtMs);
     material.push_back('|');
@@ -224,6 +292,10 @@ std::string computeIntegrityTagLocked(const NativeSessionState& s) {
 
 bool isTokenTimeValidLocked(const NativeSessionState& s, int64_t nowMs) {
     if (!s.committed || s.token.empty() || s.credentialCode.empty()) {
+        return false;
+    }
+    // Clock rollback / offline bypass guard: reject wall clock jumped significantly behind issuance
+    if (s.issuedAtMs > 0 && nowMs + 60000LL < s.issuedAtMs) {
         return false;
     }
     if (s.expiresAtMs > 0) {
@@ -236,13 +308,23 @@ bool isTokenTimeValidLocked(const NativeSessionState& s, int64_t nowMs) {
 }
 
 int32_t evaluateGateLocked(int64_t nowMs) {
-    // 0 = OK, 1 = NO_SESSION_OR_UNVALIDATED, 2 = EXPIRED, 3 = BANNED
-    if (!g_session.committed || !g_session.configValidated) {
+    // 0 = GRANTED, 1 = UNAUTHENTICATED, 2 = EXPIRED, 3 = BANNED, 4 = TAMPERED
+    if (g_identityChecked && g_integrityStatus != INTEGRITY_VERIFIED) {
+        return 4;
+    }
+    if (g_session.committed && g_session.configBanned) {
+        return 3;
+    }
+    if (g_requireReauth || !g_session.committed || !g_session.configValidated) {
         return 1;
     }
-    if (g_session.integrityTag.empty() || g_session.integrityTag != computeIntegrityTagLocked(g_session)) {
+    if (g_session.integrityTag.empty() ||
+        !constantTimeEquals(g_session.integrityTag, computeIntegrityTagLocked(g_session))) {
+        g_integrityStatus = INTEGRITY_TAMPER_DETECTED;
+        g_identityChecked = true;
+        g_requireReauth = true;
         g_session.wipe();
-        return 1;
+        return 4;
     }
     if (g_session.configBanned) {
         return 3;
@@ -251,6 +333,221 @@ int32_t evaluateGateLocked(int64_t nowMs) {
         return 2;
     }
     return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Native anti-debug & package/certificate verification helpers
+// ---------------------------------------------------------------------------
+bool clearJniException(JNIEnv* env) {
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return true;
+    }
+    return false;
+}
+
+bool isTracerAttached() {
+    int fd = open(JRS_OBF("/proc/self/status", 0x44).c_str(), O_RDONLY);
+    if (fd < 0) return false;
+    char buf[1024]{};
+    const ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return false;
+    const std::string content(buf, static_cast<std::size_t>(n));
+    const std::string key = JRS_OBF("TracerPid:", 0x2A);
+    const std::size_t pos = content.find(key);
+    if (pos == std::string::npos) return false;
+    std::size_t p = pos + key.size();
+    while (p < content.size() && (content[p] == ' ' || content[p] == '\t')) {
+        ++p;
+    }
+    const long pid = std::strtol(content.c_str() + p, nullptr, 10);
+    return pid > 0;
+}
+
+jint getAndroidSdkInt(JNIEnv* env) {
+    jclass verCls = env->FindClass("android/os/Build$VERSION");
+    if (verCls == nullptr || clearJniException(env)) return 0;
+    jfieldID sdkField = env->GetStaticFieldID(verCls, "SDK_INT", "I");
+    jint sdk = 0;
+    if (sdkField != nullptr && !clearJniException(env)) {
+        sdk = env->GetStaticIntField(verCls, sdkField);
+        if (clearJniException(env)) sdk = 0;
+    }
+    env->DeleteLocalRef(verCls);
+    return sdk;
+}
+
+bool verifyPackageNameJni(JNIEnv* env, jobject context, std::string& outPkgName) {
+    if (context == nullptr) return false;
+    jclass ctxCls = env->GetObjectClass(context);
+    if (ctxCls == nullptr || clearJniException(env)) return false;
+
+    jmethodID getPkg = env->GetMethodID(ctxCls, "getPackageName", "()Ljava/lang/String;");
+    if (getPkg == nullptr || clearJniException(env)) {
+        env->DeleteLocalRef(ctxCls);
+        return false;
+    }
+    jstring jPkg = static_cast<jstring>(env->CallObjectMethod(context, getPkg));
+    if (clearJniException(env) || jPkg == nullptr) {
+        if (jPkg != nullptr) env->DeleteLocalRef(jPkg);
+        env->DeleteLocalRef(ctxCls);
+        return false;
+    }
+
+    const char* pkgChars = env->GetStringUTFChars(jPkg, nullptr);
+    if (pkgChars != nullptr) {
+        outPkgName.assign(pkgChars);
+        env->ReleaseStringUTFChars(jPkg, pkgChars);
+    }
+    env->DeleteLocalRef(jPkg);
+    env->DeleteLocalRef(ctxCls);
+
+    const std::string expectedPkg = JRS_OBF(JRS_EXPECTED_PACKAGE_NAME, 0x55);
+    return constantTimeEquals(outPkgName, expectedPkg);
+}
+
+bool verifySignatureDigestArray(JNIEnv* env, jobjectArray signatures, const std::string& expectedShaLower) {
+    if (signatures == nullptr) return false;
+    const jsize count = env->GetArrayLength(signatures);
+    if (count <= 0) return false;
+
+    jclass sigCls = env->FindClass("android/content/pm/Signature");
+    if (sigCls == nullptr || clearJniException(env)) return false;
+    jmethodID toBytesMid = env->GetMethodID(sigCls, "toByteArray", "()[B");
+    if (toBytesMid == nullptr || clearJniException(env)) {
+        env->DeleteLocalRef(sigCls);
+        return false;
+    }
+
+    bool matched = false;
+    for (jsize i = 0; i < count; ++i) {
+        jobject sigObj = env->GetObjectArrayElement(signatures, i);
+        if (sigObj == nullptr || clearJniException(env)) {
+            if (sigObj != nullptr) env->DeleteLocalRef(sigObj);
+            continue;
+        }
+        jbyteArray certBytes = static_cast<jbyteArray>(env->CallObjectMethod(sigObj, toBytesMid));
+        env->DeleteLocalRef(sigObj);
+        if (clearJniException(env) || certBytes == nullptr) {
+            if (certBytes != nullptr) env->DeleteLocalRef(certBytes);
+            continue;
+        }
+
+        const jsize len = env->GetArrayLength(certBytes);
+        jbyte* raw = (len > 0) ? env->GetByteArrayElements(certBytes, nullptr) : nullptr;
+        if (raw != nullptr && len > 0) {
+            const std::string actual = sha256BytesHex(
+                reinterpret_cast<const uint8_t*>(raw),
+                static_cast<std::size_t>(len)
+            );
+            env->ReleaseByteArrayElements(certBytes, raw, JNI_ABORT);
+            if (constantTimeEquals(actual, expectedShaLower)) {
+                matched = true;
+            }
+        } else if (raw != nullptr) {
+            env->ReleaseByteArrayElements(certBytes, raw, JNI_ABORT);
+        }
+        env->DeleteLocalRef(certBytes);
+        if (matched) break;
+    }
+
+    env->DeleteLocalRef(sigCls);
+    return matched;
+}
+
+bool verifySigningCertificateJni(JNIEnv* env, jobject context, const std::string& pkgName, const std::string& expectedShaLower) {
+    if (context == nullptr || pkgName.empty()) return false;
+    jclass ctxCls = env->GetObjectClass(context);
+    if (ctxCls == nullptr || clearJniException(env)) return false;
+
+    jmethodID getPm = env->GetMethodID(ctxCls, "getPackageManager", "()Landroid/content/pm/PackageManager;");
+    if (getPm == nullptr || clearJniException(env)) {
+        env->DeleteLocalRef(ctxCls);
+        return false;
+    }
+    jobject pm = env->CallObjectMethod(context, getPm);
+    env->DeleteLocalRef(ctxCls);
+    if (clearJniException(env) || pm == nullptr) {
+        if (pm != nullptr) env->DeleteLocalRef(pm);
+        return false;
+    }
+
+    jclass pmCls = env->GetObjectClass(pm);
+    if (pmCls == nullptr || clearJniException(env)) {
+        env->DeleteLocalRef(pm);
+        return false;
+    }
+    jmethodID getPkgInfo = env->GetMethodID(
+        pmCls,
+        "getPackageInfo",
+        "(Ljava/lang/String;I)Landroid/content/pm/PackageInfo;"
+    );
+    env->DeleteLocalRef(pmCls);
+    if (getPkgInfo == nullptr || clearJniException(env)) {
+        env->DeleteLocalRef(pm);
+        return false;
+    }
+
+    const jint sdkInt = getAndroidSdkInt(env);
+    const jint flag = (sdkInt >= 28) ? 0x08000000 /* GET_SIGNING_CERTIFICATES */ : 0x00000040 /* GET_SIGNATURES */;
+    jstring jPkg = env->NewStringUTF(pkgName.c_str());
+    jobject pkgInfo = env->CallObjectMethod(pm, getPkgInfo, jPkg, flag);
+    env->DeleteLocalRef(jPkg);
+    env->DeleteLocalRef(pm);
+    if (clearJniException(env) || pkgInfo == nullptr) {
+        if (pkgInfo != nullptr) env->DeleteLocalRef(pkgInfo);
+        return false;
+    }
+
+    bool matched = false;
+    jclass pkgInfoCls = env->GetObjectClass(pkgInfo);
+    if (pkgInfoCls != nullptr && !clearJniException(env)) {
+        if (sdkInt >= 28) {
+            jfieldID siField = env->GetFieldID(pkgInfoCls, "signingInfo", "Landroid/content/pm/SigningInfo;");
+            if (siField != nullptr && !clearJniException(env)) {
+                jobject signingInfo = env->GetObjectField(pkgInfo, siField);
+                if (!clearJniException(env) && signingInfo != nullptr) {
+                    jclass siCls = env->GetObjectClass(signingInfo);
+                    if (siCls != nullptr && !clearJniException(env)) {
+                        jmethodID getSigners = env->GetMethodID(siCls, "getApkContentsSigners", "()[Landroid/content/pm/Signature;");
+                        if (getSigners != nullptr && !clearJniException(env)) {
+                            jobjectArray sigArr = static_cast<jobjectArray>(env->CallObjectMethod(signingInfo, getSigners));
+                            if (!clearJniException(env) && sigArr != nullptr) {
+                                matched = verifySignatureDigestArray(env, sigArr, expectedShaLower);
+                                env->DeleteLocalRef(sigArr);
+                            }
+                        }
+                        if (!matched) {
+                            jmethodID getHistory = env->GetMethodID(siCls, "getSigningCertificateHistory", "()[Landroid/content/pm/Signature;");
+                            if (getHistory != nullptr && !clearJniException(env)) {
+                                jobjectArray histArr = static_cast<jobjectArray>(env->CallObjectMethod(signingInfo, getHistory));
+                                if (!clearJniException(env) && histArr != nullptr) {
+                                    matched = verifySignatureDigestArray(env, histArr, expectedShaLower);
+                                    env->DeleteLocalRef(histArr);
+                                }
+                            }
+                        }
+                        env->DeleteLocalRef(siCls);
+                    }
+                    env->DeleteLocalRef(signingInfo);
+                }
+            }
+        } else {
+            jfieldID sigsField = env->GetFieldID(pkgInfoCls, "signatures", "[Landroid/content/pm/Signature;");
+            if (sigsField != nullptr && !clearJniException(env)) {
+                jobjectArray sigArr = static_cast<jobjectArray>(env->GetObjectField(pkgInfo, sigsField));
+                if (!clearJniException(env) && sigArr != nullptr) {
+                    matched = verifySignatureDigestArray(env, sigArr, expectedShaLower);
+                    env->DeleteLocalRef(sigArr);
+                }
+            }
+        }
+        env->DeleteLocalRef(pkgInfoCls);
+    }
+
+    env->DeleteLocalRef(pkgInfo);
+    return matched;
 }
 
 // ---------------------------------------------------------------------------
@@ -615,13 +912,15 @@ Java_com_example_security_NativeSecurityBridge_nativeBuildHeaders(
     kv.push_back(JRS_OBF("X-Client-Integrity", 0x6A));
     kv.push_back(proof);
 
-    if (isTokenTimeValidLocked(g_session, ts)) {
+    if (evaluateGateLocked(ts) == 0) {
         kv.push_back(JRS_OBF("Authorization", 0x1F));
         kv.push_back(JRS_OBF("Bearer ", 0x4C) + g_session.token);
         kv.push_back(JRS_OBF("X-Auth-Token", 0x29));
         kv.push_back(g_session.token);
     } else if (requiresAuth == JNI_TRUE) {
-        g_session.wipe();
+        if (g_integrityStatus == INTEGRITY_VERIFIED || !g_identityChecked) {
+            g_session.wipe();
+        }
         return nullptr;
     }
 
@@ -833,7 +1132,7 @@ Java_com_example_security_NativeSecurityBridge_nativeEvaluateEnforcement(
     return 1; // INVALID / SESSION EXPIRED
 }
 
-extern "C" JNIEXPORT void JNICALL
+extern "C" JNIEXPORT jboolean JNICALL
 Java_com_example_security_NativeSecurityBridge_nativeCommitSession(
     JNIEnv* env,
     jobject /*thiz*/,
@@ -849,16 +1148,31 @@ Java_com_example_security_NativeSecurityBridge_nativeCommitSession(
 ) {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_session.wipe();
-    g_session.token = jstrToStd(env, jToken);
-    g_session.credentialCode = jstrToStd(env, jCredentialCode);
+
+    // Fail closed if identity/integrity verification has already latched a failure.
+    if (g_identityChecked && g_integrityStatus != INTEGRITY_VERIFIED) {
+        g_requireReauth = true;
+        return JNI_FALSE;
+    }
+
+    const std::string token = jstrToStd(env, jToken);
+    const std::string cred = jstrToStd(env, jCredentialCode);
+    const bool validated = (configValidated == JNI_TRUE);
+    if (token.empty() || cred.empty() || !validated) {
+        g_requireReauth = true;
+        return JNI_FALSE;
+    }
+
+    g_session.token = token;
+    g_session.credentialCode = cred;
     g_session.deviceId = jstrToStd(env, jDeviceId);
     g_session.issuedAtMs = static_cast<int64_t>(issuedAtMs);
     g_session.expiresAtMs = static_cast<int64_t>(expiresAtMs);
     g_session.durationHours = static_cast<int32_t>(durationHours);
     g_session.maxDevices = static_cast<int32_t>(maxDevices);
-    g_session.configValidated = (configValidated == JNI_TRUE);
+    g_session.configValidated = validated;
     g_session.configBanned = (configBanned == JNI_TRUE);
-    g_session.committed = !g_session.token.empty() && !g_session.credentialCode.empty();
+    g_session.committed = true;
 
     if (g_session.expiresAtMs > 0) {
         const int64_t nowMs = wallEpochMillis();
@@ -868,9 +1182,9 @@ Java_com_example_security_NativeSecurityBridge_nativeCommitSession(
         g_session.monotonicExpiryMs = 0;
     }
 
-    if (g_session.committed) {
-        g_session.integrityTag = computeIntegrityTagLocked(g_session);
-    }
+    g_requireReauth = g_session.configBanned;
+    g_session.integrityTag = computeIntegrityTagLocked(g_session);
+    return g_session.configBanned ? JNI_FALSE : JNI_TRUE;
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -884,6 +1198,9 @@ Java_com_example_security_NativeSecurityBridge_nativeUpdateConfigState(
     if (!g_session.committed) return;
     g_session.configValidated = (validated == JNI_TRUE);
     g_session.configBanned = (banned == JNI_TRUE);
+    if (!g_session.configValidated || g_session.configBanned) {
+        g_requireReauth = true;
+    }
     g_session.integrityTag = computeIntegrityTagLocked(g_session);
 }
 
@@ -893,7 +1210,125 @@ Java_com_example_security_NativeSecurityBridge_nativeClearSession(
     jobject /*thiz*/
 ) {
     std::lock_guard<std::mutex> lock(g_mutex);
+    g_requireReauth = true;
     g_session.wipe();
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_example_security_NativeSecurityBridge_nativeLockForReauth(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/
+) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_requireReauth = true;
+    g_session.wipe();
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_example_security_NativeSecurityBridge_nativeIsReauthRequired(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/
+) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return (g_requireReauth || !g_session.committed ||
+            (g_identityChecked && g_integrityStatus != INTEGRITY_VERIFIED))
+        ? JNI_TRUE
+        : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_example_security_NativeSecurityBridge_nativeVerifyAppIdentity(
+    JNIEnv* env,
+    jobject /*thiz*/,
+    jobject context,
+    jboolean allowDebuggable
+) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    // Latch: once a failure status is recorded, it can never be flipped back to VERIFIED.
+    if (g_identityChecked && g_integrityStatus != INTEGRITY_VERIFIED) {
+        g_requireReauth = true;
+        g_session.wipe();
+        return g_integrityStatus;
+    }
+
+    if (context == nullptr) {
+        g_identityChecked = true;
+        g_integrityStatus = INTEGRITY_UNAVAILABLE;
+        g_requireReauth = true;
+        g_session.wipe();
+        return g_integrityStatus;
+    }
+
+    std::string pkgName;
+    if (!verifyPackageNameJni(env, context, pkgName)) {
+        g_identityChecked = true;
+        g_integrityStatus = INTEGRITY_PACKAGE_MISMATCH;
+        g_requireReauth = true;
+        g_session.wipe();
+        return g_integrityStatus;
+    }
+
+    const std::string expectedCert = JRS_OBF(JRS_EXPECTED_CERT_SHA256, 0x67);
+    const bool hasValidPin = isValidSha256Hex(expectedCert);
+    g_signaturePinned = hasValidPin;
+
+#if JRS_ENFORCE_SIGNATURE_CHECK
+    if (!hasValidPin) {
+        // Explicit enforcement requested without a valid 64-hex pin -> fail closed safely.
+        g_identityChecked = true;
+        g_integrityStatus = INTEGRITY_SIGNATURE_MISMATCH;
+        g_requireReauth = true;
+        g_session.wipe();
+        return g_integrityStatus;
+    }
+#endif
+
+    if (hasValidPin) {
+        const std::string expectedLower = toLowerHex(expectedCert);
+        const bool sigOk = verifySigningCertificateJni(env, context, pkgName, expectedLower);
+#if JRS_ENFORCE_SIGNATURE_CHECK
+        if (!sigOk) {
+            g_identityChecked = true;
+            g_integrityStatus = INTEGRITY_SIGNATURE_MISMATCH;
+            g_requireReauth = true;
+            g_session.wipe();
+            return g_integrityStatus;
+        }
+#else
+        (void)sigOk;
+#endif
+    }
+
+    if (allowDebuggable != JNI_TRUE && isTracerAttached()) {
+        g_identityChecked = true;
+        g_integrityStatus = INTEGRITY_TAMPER_DETECTED;
+        g_requireReauth = true;
+        g_session.wipe();
+        return g_integrityStatus;
+    }
+
+    g_identityChecked = true;
+    g_integrityStatus = INTEGRITY_VERIFIED;
+    return g_integrityStatus;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_example_security_NativeSecurityBridge_nativeGetIntegrityStatus(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/
+) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return g_integrityStatus;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_example_security_NativeSecurityBridge_nativeIsSignaturePinned(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/
+) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    const std::string expectedCert = JRS_OBF(JRS_EXPECTED_CERT_SHA256, 0x67);
+    return (g_signaturePinned || isValidSha256Hex(expectedCert)) ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
@@ -923,7 +1358,7 @@ Java_com_example_security_NativeSecurityBridge_nativeGetActiveToken(
     jlong nowMillis
 ) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (!isTokenTimeValidLocked(g_session, static_cast<int64_t>(nowMillis))) {
+    if (evaluateGateLocked(static_cast<int64_t>(nowMillis)) != 0) {
         return nullptr;
     }
     return env->NewStringUTF(g_session.token.c_str());

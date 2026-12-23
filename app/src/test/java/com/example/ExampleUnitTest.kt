@@ -856,17 +856,16 @@ class ExampleUnitTest {
             durationHours = 1,
             maxDevices = 1
         )
-        sessionManager.startSession(expiredSession, cfg)
+        assertFalse(sessionManager.startSession(expiredSession, cfg, nowMillis = now))
+        assertEquals(com.example.auth.KeyVerifyMessages.EXPIRED_KEY, sessionManager.sessionNotice.value)
         assertFalse(guard.requireValidAccessOrLock { lockedMsg = it })
-        assertEquals(com.example.auth.KeyVerifyMessages.EXPIRED_KEY, lockedMsg)
         assertNull(sessionManager.session.value)
 
-        // Banned session is also blocked immediately
+        // Banned session is also rejected immediately before any session state is stored
         val bannedSession = expiredSession.copy(expiresAtMillis = now + 60_000L)
-        sessionManager.startSession(bannedSession, cfg.copy(banned = true))
-        lockedMsg = null
+        assertFalse(sessionManager.startSession(bannedSession, cfg.copy(banned = true), nowMillis = now))
+        assertEquals(com.example.auth.KeyVerifyMessages.DEVICE_BANNED, sessionManager.sessionNotice.value)
         assertFalse(guard.requireValidAccessOrLock { lockedMsg = it })
-        assertEquals(com.example.auth.KeyVerifyMessages.DEVICE_BANNED, lockedMsg)
         assertNull(sessionManager.session.value)
     }
 
@@ -1385,7 +1384,8 @@ class ExampleUnitTest {
                 maxDevices = 1,
                 totalSteps = 1,
                 keyPrefix = "JRS-"
-            )
+            ),
+            nowMillis = now
         )
         assertTrue(sessionManager.activeSessionVerified.value)
         assertFalse(sessionManager.requireReauthOnNextOpen.value)
@@ -1602,5 +1602,96 @@ class ExampleUnitTest {
         assertEquals("Stopped", stopped.serviceStatusLabel)
         assertEquals("Service Stopped", stopped.permissionStatusLabel)
     }
+
+    @Test
+    fun `native integrity and gate enums fail closed on unknown codes`() {
+        assertEquals(
+            com.example.security.NativeIntegrityStatus.UNAVAILABLE,
+            com.example.security.NativeIntegrityStatus.fromCode(99)
+        )
+        assertEquals(
+            com.example.security.NativeIntegrityStatus.PACKAGE_MISMATCH,
+            com.example.security.NativeIntegrityStatus.fromCode(1)
+        )
+        assertEquals(
+            com.example.security.NativeIntegrityStatus.SIGNATURE_MISMATCH,
+            com.example.security.NativeIntegrityStatus.fromCode(2)
+        )
+        assertEquals(
+            com.example.security.NativeIntegrityStatus.TAMPER_DETECTED,
+            com.example.security.NativeIntegrityStatus.fromCode(3)
+        )
+        assertFalse(com.example.security.NativeIntegrityStatus.SIGNATURE_MISMATCH.isOk)
+        assertTrue(com.example.security.NativeIntegrityStatus.VERIFIED.isOk)
+
+        assertEquals(
+            com.example.security.NativeGateStatus.TAMPERED,
+            com.example.security.NativeGateStatus.fromCode(4)
+        )
+        assertEquals(
+            com.example.security.NativeGateStatus.TAMPERED,
+            com.example.security.NativeGateStatus.fromCode(-777)
+        )
+    }
+
+    @Test
+    fun `session manager and auth guard fail closed on tamper signature mismatch and clock rollback`() {
+        val ops = TestSecurityCoreOps()
+        val sessionManager = com.example.auth.SessionManager(coreOps = ops)
+        val authGuard = com.example.auth.AuthGuard(sessionManager)
+        val now = 1_766_000_000_000L
+
+        val cfg = com.example.auth.RemoteRuntimeConfig(
+            validated = true,
+            banned = false,
+            durationHours = 24,
+            maxDevices = 1,
+            totalSteps = 6,
+            keyPrefix = "JRS"
+        )
+        val validSession = com.example.auth.AuthSession(
+            token = "tok_sec_212",
+            credentialCode = "JRS-212",
+            deviceId = "dev_212",
+            issuedAtMillis = now,
+            expiresAtMillis = now + 86_400_000L,
+            durationHours = 24,
+            maxDevices = 1
+        )
+
+        // Normal valid session commits and passes
+        assertTrue(sessionManager.startSession(validSession, cfg, nowMillis = now))
+        assertTrue(sessionManager.isCurrentlyAuthorized(now + 1_000L))
+        assertEquals("tok_sec_212", sessionManager.currentTokenOrNull(now + 1_000L))
+
+        // Clock rollback behind issuance is rejected by the native-modeled guard
+        assertEquals(
+            com.example.security.NativeGateStatus.EXPIRED,
+            sessionManager.checkAccessGate(now - 120_000L)
+        )
+
+        // Simulated signature mismatch locks gate closed and refuses new commits
+        ops.simulateIntegrityFailure(com.example.security.NativeIntegrityStatus.SIGNATURE_MISMATCH)
+        assertEquals(
+            com.example.security.NativeGateStatus.TAMPERED,
+            sessionManager.checkAccessGate(now)
+        )
+        assertNull(sessionManager.currentTokenOrNull(now))
+        assertFalse(sessionManager.startSession(validSession, cfg))
+
+        var lockedReason: String? = null
+        assertFalse(authGuard.requireValidAccessOrLock { lockedReason = it })
+        assertEquals(com.example.auth.KeyVerifyMessages.INTEGRITY_FAILED, lockedReason)
+
+        // Formatter handles TAMPERED without crashing
+        val display = com.example.auth.SessionExpiryFormatter.format(
+            session = validSession,
+            gateStatus = com.example.security.NativeGateStatus.TAMPERED,
+            nowMillis = now
+        )
+        assertEquals(com.example.auth.SessionExpiryState.EXPIRED, display.state)
+        assertEquals("Integrity Failed", display.headline)
+    }
 }
+
 

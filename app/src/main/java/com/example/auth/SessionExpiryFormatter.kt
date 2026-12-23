@@ -53,6 +53,14 @@ object SessionExpiryFormatter {
             )
         }
 
+        if (gateStatus == NativeGateStatus.TAMPERED) {
+            return SessionExpiryDisplay(
+                state = SessionExpiryState.EXPIRED,
+                headline = "Integrity Failed",
+                detail = "Official build required"
+            )
+        }
+
         if (gateStatus != NativeGateStatus.GRANTED || session == null) {
             return SessionExpiryDisplay(
                 state = SessionExpiryState.FALLBACK,

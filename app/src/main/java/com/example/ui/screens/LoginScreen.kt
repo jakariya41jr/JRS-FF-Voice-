@@ -126,6 +126,8 @@ fun LoginScreen(
     dynamicLinks: DynamicLinks,
     isLoading: Boolean,
     errorMessage: String?,
+    integrityLocked: Boolean = false,
+    integrityStatusLabel: String? = null,
     onSyncDynamicLinks: () -> Unit,
     onVerifyKeySubmit: (String) -> Unit,
     onOpenExternalUrl: (String) -> Unit,
@@ -459,7 +461,7 @@ fun LoginScreen(
                                 label = { Text("Access Key") },
                                 placeholder = { Text("আপনার Key লিখুন বা পেস্ট করুন", color = MutedText) },
                                 singleLine = true,
-                                enabled = !isLoading,
+                                enabled = !isLoading && !integrityLocked,
                                 keyboardOptions = KeyboardOptions(
                                     capitalization = KeyboardCapitalization.Characters,
                                     keyboardType = KeyboardType.Ascii,
@@ -472,6 +474,7 @@ fun LoginScreen(
                                 ),
                                 trailingIcon = {
                                     IconButton(
+                                        enabled = !isLoading && !integrityLocked,
                                         onClick = {
                                             val clip = clipboardManager.getText()?.text?.trim().orEmpty()
                                             if (clip.isNotEmpty()) {
@@ -543,10 +546,51 @@ fun LoginScreen(
                                 }
                             }
 
+                            AnimatedVisibility(
+                                visible = integrityLocked,
+                                enter = fadeIn(tween(180)) + expandVertically(tween(200)),
+                                exit = fadeOut(tween(140)) + shrinkVertically(tween(160))
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = SoftRedStop.copy(alpha = 0.20f),
+                                    border = BorderStroke(1.5.dp, SoftRedStop),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("integrity_lock_banner")
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.ErrorOutline,
+                                            contentDescription = "Integrity verification failed",
+                                            tint = SoftRedStop,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            Text(
+                                                text = "Security Verification Failed${integrityStatusLabel?.let { " ($it)" }.orEmpty()}",
+                                                style = MaterialTheme.typography.labelLarge,
+                                                fontWeight = FontWeight.Bold,
+                                                color = SoftRedStop
+                                            )
+                                            Text(
+                                                text = "অ্যাপের পরিচয় বা সিগনেচার যাচাই ব্যর্থ হয়েছে। অফিসিয়াল JRS FF Voice ইনস্টল করুন।",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
                             Button(
                                 onClick = { onVerifyKeySubmit(accessKey) },
                                 interactionSource = submitInteraction,
-                                enabled = !isLoading,
+                                enabled = !isLoading && !integrityLocked,
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = CyanVoice,
                                     contentColor = Color(0xFF061318),

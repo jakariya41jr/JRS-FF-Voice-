@@ -90,6 +90,7 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
     val isAuthenticated by viewModel.isAuthenticated.collectAsStateWithLifecycle()
     val activeSessionVerified by viewModel.activeSessionVerified.collectAsStateWithLifecycle()
     val requireReauthOnNextOpen by viewModel.requireReauthOnNextOpen.collectAsStateWithLifecycle()
+    val integrityStatus by viewModel.integrityStatus.collectAsStateWithLifecycle()
     val activeSession by viewModel.activeSession.collectAsStateWithLifecycle()
     val forceUpdateInfo by viewModel.forceUpdateInfo.collectAsStateWithLifecycle()
     val savedAccessKey by viewModel.savedAccessKey.collectAsStateWithLifecycle()
@@ -173,8 +174,8 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    LaunchedEffect(isAuthenticated, activeSessionVerified, requireReauthOnNextOpen, forceUpdateInfo) {
-        if (!isAuthenticated || !activeSessionVerified || requireReauthOnNextOpen || forceUpdateInfo != null) {
+    LaunchedEffect(isAuthenticated, activeSessionVerified, requireReauthOnNextOpen, integrityStatus, forceUpdateInfo) {
+        if (!integrityStatus.isOk || !isAuthenticated || !activeSessionVerified || requireReauthOnNextOpen || forceUpdateInfo != null) {
             showSettings = false
             context.stopService(Intent(context, FloatingOverlayService::class.java))
             KeepAliveService.stop(context)
@@ -383,7 +384,7 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
             val currentForceUpdate = forceUpdateInfo
             val targetRoute = when {
                 currentForceUpdate != null -> "force_update"
-                !isAuthenticated || !activeSessionVerified || requireReauthOnNextOpen -> "login"
+                !integrityStatus.isOk || !isAuthenticated || !activeSessionVerified || requireReauthOnNextOpen -> "login"
                 showSettings -> "settings"
                 else -> "dashboard"
             }
@@ -421,6 +422,8 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
                             dynamicLinks = dynamicLinks,
                             isLoading = isVerifyingKey,
                             errorMessage = loginError,
+                            integrityLocked = !integrityStatus.isOk,
+                            integrityStatusLabel = if (!integrityStatus.isOk) integrityStatus.name else null,
                             onSyncDynamicLinks = viewModel::syncDynamicLinks,
                             onVerifyKeySubmit = viewModel::verifyKey,
                             onOpenExternalUrl = ::openExternalHttpsUrl,

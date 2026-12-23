@@ -70,6 +70,29 @@ class AppContainer(private val app: Application) {
     val repository = SoundboardRepository(app, database, prefs, soundEngine)
 
     init {
+        // Run native package, signing certificate & anti-tamper verification before opening any gate.
+        val integrity = sessionManager.verifyAppIntegrity(
+            context = app,
+            allowDebuggable = BuildConfig.DEBUG
+        )
+        val certPinned = sessionManager.coreOps.isSignaturePinned()
+        if (integrity.isOk) {
+            val pinNote = if (certPinned) {
+                "certPinned=true"
+            } else {
+                "certPinned=false (placeholder active — set JRS_EXPECTED_CERT_SHA256 for release pinning)"
+            }
+            DiagnosticLogger.ok(
+                "SECURITY",
+                "Native identity check: ${integrity.name}, v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}), $pinNote"
+            )
+        } else {
+            DiagnosticLogger.error(
+                "SECURITY",
+                "Native identity check FAILED (${integrity.name}) — failing closed; gated actions disabled."
+            )
+        }
+
         // Cold process start must always require fresh Login verification.
         prefs.requireReauthOnNextOpen = true
         sessionManager.invalidateForTaskRemoved()

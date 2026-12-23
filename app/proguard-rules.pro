@@ -1,52 +1,121 @@
-# Add project specific ProGuard rules here.
-# You can control the set of applied configuration files using the
-# proguardFiles setting in build.gradle.
-#
-# For more details, see
-#   http://developer.android.com/guide/developing/tools/proguard.html
+# ===========================================================================
+# JRS FF Voice v2.1.2 (Build 4) — R8 / ProGuard Hardening Rules
+# ===========================================================================
 
-# If your project uses WebView with JS, uncomment the following
-# and specify the fully qualified class name to the JavaScript interface
-# class:
-#-keepclassmembers class fqcn.of.javascript.interface.for.webview {
-#   public *;
-#}
+# Keep minimal line-number info only when needed; rename source filenames to prevent path leaks
+-renamesourcefileattribute SourceFile
+-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod,Exceptions
 
-# Uncomment this to preserve the line number information for
-# debugging stack traces.
-#-keepattributes SourceFile,LineNumberTable
+# ---------------------------------------------------------------------------
+# Strip verbose/debug Android log calls in release builds
+# ---------------------------------------------------------------------------
+-assumenosideeffects class android.util.Log {
+    public static boolean isLoggable(java.lang.String, int);
+    public static int v(...);
+    public static int d(...);
+}
 
-# If you keep the line number information, uncomment this to
-# hide the original source file name.
-#-renamesourcefileattribute SourceFile
-
+# ---------------------------------------------------------------------------
 # Native JNI Security Bridge (libjrs_core.so)
+# Preserve exact class, enum, method signatures, and native entry points.
+# ---------------------------------------------------------------------------
 -keep class com.example.security.NativeSecurityBridge {
     native <methods>;
-    *;
+    public <methods>;
+    public <fields>;
 }
--keep class com.example.security.** { *; }
+-keep class com.example.security.SecurityCoreOps { *; }
+-keep class com.example.security.NativeKeyStatus { *; }
+-keep class com.example.security.NativeGateStatus { *; }
+-keep class com.example.security.NativeEnforcementStatus { *; }
+-keep class com.example.security.NativeIntegrityStatus { *; }
+-keep class com.example.security.NativeKeyEval { *; }
+-keep class com.example.security.NativeProtectedConfigEval { *; }
+-keep enum com.example.security.** {
+    public static **[] values();
+    public static ** valueOf(java.lang.String);
+}
 
-# Auth & Session models
+# Keep Android APIs queried from C++ via JNI reflection (package name & signing certs)
+-keepclassmembers class android.content.Context {
+    public java.lang.String getPackageName();
+    public android.content.pm.PackageManager getPackageManager();
+}
+-keepclassmembers class android.content.pm.PackageManager {
+    public android.content.pm.PackageInfo getPackageInfo(java.lang.String, int);
+}
+-keepclassmembers class android.content.pm.PackageInfo {
+    public android.content.pm.SigningInfo signingInfo;
+    public android.content.pm.Signature[] signatures;
+}
+-keepclassmembers class android.content.pm.SigningInfo {
+    public android.content.pm.Signature[] getApkContentsSigners();
+    public android.content.pm.Signature[] getSigningCertificateHistory();
+    public boolean hasMultipleSigners();
+}
+-keepclassmembers class android.content.pm.Signature {
+    public byte[] toByteArray();
+}
+
+# ---------------------------------------------------------------------------
+# Jetpack Compose, Coroutines & AndroidX Lifecycle
+# ---------------------------------------------------------------------------
+-dontwarn androidx.compose.**
+-keep class androidx.compose.runtime.** { *; }
+-keepclassmembers class androidx.lifecycle.ViewModel {
+    <init>(...);
+}
+-keep class kotlinx.coroutines.android.AndroidDispatcherFactory { *; }
+-keep class kotlinx.coroutines.internal.MainDispatcherFactory { *; }
+
+# ---------------------------------------------------------------------------
+# Serialization, JSON & Auth/Session Models
+# ---------------------------------------------------------------------------
 -keep class com.example.auth.AuthSession { *; }
 -keep class com.example.auth.RemoteRuntimeConfig { *; }
 -keep class com.example.auth.DynamicLinks { *; }
 -keep class com.example.auth.ForceUpdateInfo { *; }
 -keep class com.example.auth.ForceUpdateController { *; }
+-keep class com.example.auth.SessionExpiryDisplay { *; }
+-keep class com.example.auth.SessionExpiryState { *; }
 
-# Room entities & DAOs (including custom folders)
+# Keep kotlinx.serialization companions/serializers if transitively referenced
+-keepattributes RuntimeVisibleAnnotations,AnnotationDefault
+-if @kotlinx.serialization.Serializable class **
+-keepclassmembers class <1> {
+    static <1>$Companion Companion;
+}
+-if @kotlinx.serialization.Serializable class ** {
+    static **$* *;
+}
+-keepclassmembers class <2>$<3> {
+    kotlinx.serialization.KSerializer serializer(...);
+}
+-dontwarn kotlinx.serialization.**
+
+# ---------------------------------------------------------------------------
+# Room Entities, CrossRefs & Database
+# ---------------------------------------------------------------------------
 -keep class com.example.data.db.SoundCardEntity { *; }
 -keep class com.example.data.db.SoundFolderEntity { *; }
 -keep class com.example.data.db.SoundCardFolderCrossRef { *; }
 -keep class * extends androidx.room.RoomDatabase { *; }
+-dontwarn androidx.room.paging.**
 
-# Shizuku / Root privileged processes
+# ---------------------------------------------------------------------------
+# Shizuku / Root Privileged Processes & Reflection Targets
+# ---------------------------------------------------------------------------
 -keep class com.example.system.** { *; }
 -keep class com.example.audio.RootAudioPolicyProcess { *; }
+-keep class com.example.audio.RootAudioPolicyProcess$* { *; }
 -keep class rikka.shizuku.** { *; }
 -keep class moe.shizuku.** { *; }
+-dontwarn rikka.shizuku.**
+-dontwarn moe.shizuku.**
 
-# Floating Overlay & Custom Folder helpers/models
+# ---------------------------------------------------------------------------
+# Floating Overlay, Voice Packs (.jrsff) & TTS Models
+# ---------------------------------------------------------------------------
 -keep class com.example.overlay.FloatingOverlayService { *; }
 -keep class com.example.data.repository.FolderTabOrderHelper { *; }
 -keep class com.example.data.repository.OverlayTabHelper { *; }
@@ -54,3 +123,13 @@
 -keep class com.example.backup.PackFolderSpec { *; }
 -keep class com.example.backup.PackImportSummary { *; }
 -keep class com.example.backup.DuplicateImportMode { *; }
+-keep class com.example.tts.TtsVoiceProfile { *; }
+-keep class com.example.tts.TtsKeyTestState { *; }
+-keep class com.example.tts.VoiceGender { *; }
+
+# Keep AndroidX Security Crypto / Tink reflection classes
+-dontwarn com.google.errorprone.annotations.**
+-dontwarn javax.annotation.**
+-keepclassmembers class * extends com.google.crypto.tink.shaded.protobuf.GeneratedMessageLite {
+    <fields>;
+}

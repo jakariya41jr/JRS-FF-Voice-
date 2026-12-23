@@ -23,11 +23,28 @@ enum class NativeGateStatus(val code: Int) {
     GRANTED(0),
     UNAUTHENTICATED(1),
     EXPIRED(2),
-    BANNED(3);
+    BANNED(3),
+    TAMPERED(4);
 
     companion object {
         fun fromCode(code: Int): NativeGateStatus {
-            return entries.firstOrNull { it.code == code } ?: UNAUTHENTICATED
+            return entries.firstOrNull { it.code == code } ?: TAMPERED
+        }
+    }
+}
+
+enum class NativeIntegrityStatus(val code: Int) {
+    VERIFIED(0),
+    PACKAGE_MISMATCH(1),
+    SIGNATURE_MISMATCH(2),
+    TAMPER_DETECTED(3),
+    UNAVAILABLE(4);
+
+    val isOk: Boolean get() = this == VERIFIED
+
+    companion object {
+        fun fromCode(code: Int): NativeIntegrityStatus {
+            return entries.firstOrNull { it.code == code } ?: UNAVAILABLE
         }
     }
 }
@@ -88,9 +105,14 @@ interface SecurityCoreOps {
         maxDevices: Int?,
         configValidated: Boolean,
         configBanned: Boolean
-    )
+    ): Boolean
     fun updateConfigState(validated: Boolean, banned: Boolean)
     fun clearSession()
+    fun lockForReauth()
+    fun isReauthRequired(): Boolean
+    fun verifyAppIdentity(context: Any?, allowDebuggable: Boolean): NativeIntegrityStatus
+    fun getIntegrityStatus(): NativeIntegrityStatus
+    fun isSignaturePinned(): Boolean
     fun isAuthorized(nowMillis: Long): Boolean
     fun checkAccessGate(nowMillis: Long): NativeGateStatus
     fun getActiveToken(nowMillis: Long): String?
@@ -223,9 +245,9 @@ object NativeSecurityBridge : SecurityCoreOps {
         maxDevices: Int?,
         configValidated: Boolean,
         configBanned: Boolean
-    ) {
-        if (!isLoaded) return
-        nativeCommitSession(
+    ): Boolean {
+        if (!isLoaded) return false
+        return nativeCommitSession(
             token = token,
             credentialCode = credentialCode,
             deviceId = deviceId,
@@ -248,13 +270,39 @@ object NativeSecurityBridge : SecurityCoreOps {
         nativeClearSession()
     }
 
+    override fun lockForReauth() {
+        if (!isLoaded) return
+        nativeLockForReauth()
+    }
+
+    override fun isReauthRequired(): Boolean {
+        if (!isLoaded) return true
+        return nativeIsReauthRequired()
+    }
+
+    override fun verifyAppIdentity(context: Any?, allowDebuggable: Boolean): NativeIntegrityStatus {
+        if (!isLoaded) return NativeIntegrityStatus.UNAVAILABLE
+        val androidContext = context as? android.content.Context ?: return NativeIntegrityStatus.UNAVAILABLE
+        return NativeIntegrityStatus.fromCode(nativeVerifyAppIdentity(androidContext, allowDebuggable))
+    }
+
+    override fun getIntegrityStatus(): NativeIntegrityStatus {
+        if (!isLoaded) return NativeIntegrityStatus.UNAVAILABLE
+        return NativeIntegrityStatus.fromCode(nativeGetIntegrityStatus())
+    }
+
+    override fun isSignaturePinned(): Boolean {
+        if (!isLoaded) return false
+        return nativeIsSignaturePinned()
+    }
+
     override fun isAuthorized(nowMillis: Long): Boolean {
         if (!isLoaded) return false
         return nativeIsAuthorized(nowMillis)
     }
 
     override fun checkAccessGate(nowMillis: Long): NativeGateStatus {
-        if (!isLoaded) return NativeGateStatus.UNAUTHENTICATED
+        if (!isLoaded) return NativeGateStatus.TAMPERED
         return NativeGateStatus.fromCode(nativeCheckAccessGate(nowMillis))
     }
 
@@ -332,13 +380,31 @@ object NativeSecurityBridge : SecurityCoreOps {
         maxDevices: Int,
         configValidated: Boolean,
         configBanned: Boolean
-    )
+    ): Boolean
 
     @JvmStatic
     private external fun nativeUpdateConfigState(validated: Boolean, banned: Boolean)
 
     @JvmStatic
     private external fun nativeClearSession()
+
+    @JvmStatic
+    private external fun nativeLockForReauth()
+
+    @JvmStatic
+    private external fun nativeIsReauthRequired(): Boolean
+
+    @JvmStatic
+    private external fun nativeVerifyAppIdentity(
+        context: android.content.Context,
+        allowDebuggable: Boolean
+    ): Int
+
+    @JvmStatic
+    private external fun nativeGetIntegrityStatus(): Int
+
+    @JvmStatic
+    private external fun nativeIsSignaturePinned(): Boolean
 
     @JvmStatic
     private external fun nativeIsAuthorized(nowMillis: Long): Boolean
