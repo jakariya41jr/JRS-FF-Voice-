@@ -1,9 +1,11 @@
 package com.example.audio
 
+import com.example.system.DiagnosticLogger
 import java.io.BufferedOutputStream
 import java.io.BufferedReader
 import java.io.DataOutputStream
 import java.io.InputStreamReader
+import java.lang.ref.WeakReference
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.CountDownLatch
@@ -75,7 +77,9 @@ sealed class InjectorStartResult {
     data class Failed(val reason: String) : InjectorStartResult()
 }
 
-class RootAudioInjectorClient {
+class RootAudioInjectorClient(context: android.content.Context? = null) {
+    private val contextRef: WeakReference<android.content.Context>? =
+        context?.applicationContext?.let { WeakReference(it) }
     private val writeLock = Any()
     private val running = AtomicBoolean(false)
     private val intentionalStop = AtomicBoolean(false)
@@ -91,6 +95,9 @@ class RootAudioInjectorClient {
 
     @Volatile
     private var lastPongAtMs: Long = 0L
+
+    @Volatile
+    private var lastFailureReason: String? = null
 
     @Volatile
     var onUnexpectedDrop: ((String) -> Unit)? = null
@@ -109,6 +116,20 @@ class RootAudioInjectorClient {
     val lastHeartbeatPongMs: Long
         get() = lastPongAtMs
 
+    val resolvedAppPackage: String
+        get() = contextRef?.get()?.packageName.orEmpty()
+
+    /**
+     * Clears any stale process, pipe, reader thread, and cached status before a retry/rebind.
+     */
+    fun resetStaleState() {
+        stop()
+        lastPongAtMs = 0L
+        lastFailureReason = null
+        excludeUidApplied = false
+        activeSampleRate = 48000
+    }
+
     fun start(
         suBinary: String,
         apkPath: String,
@@ -117,7 +138,7 @@ class RootAudioInjectorClient {
         appPackage: String = "",
         modeTag: String = "permanent"
     ): InjectorStartResult {
-        stop()
+        resetStaleState()
         intentionalStop.set(false)
 
         if (apkPath.isBlank()) {
@@ -220,8 +241,20 @@ class RootAudioInjectorClient {
                 outputStream = DataOutputStream(BufferedOutputStream(spawned.outputStream, 16384))
                 readerThread = reader
                 running.set(true)
+                lastFailureReason = null
             }
+            DiagnosticLogger.ok(
+                "AUDIO",
+                "Root app_process READY (su=$suBinary rate=${finalResult.sampleRate}Hz mode=$safeMode exclUid=${finalResult.excludeUidApplied})"
+            )
         } else {
+            val failReason = (finalResult as InjectorStartResult.Failed).reason
+            lastFailureReason = failReason
+            val npeNote = if (LooperFallbackPolicy.isLooperMQueueNpe(failReason)) " [Looper/mQueue guard]" else ""
+            DiagnosticLogger.warn(
+                "AUDIO",
+                "Root app_process failed (su=$suBinary mode=$safeMode)$npeNote: $failReason"
+            )
             runCatching { spawned.destroyForcibly() }
             running.set(false)
         }

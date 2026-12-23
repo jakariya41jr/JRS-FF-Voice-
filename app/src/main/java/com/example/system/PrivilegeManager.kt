@@ -304,7 +304,7 @@ class PrivilegeManager(
 
         val pref = _modePreference.value
         if (pref != PrivilegeModePreference.SHIZUKU) {
-            val rootState = rootChecker.checkRootAccess()
+            val rootState = rootChecker.checkRootAccessWithBackoff(reason = "startup")
             if (rootState == RootAccessState.GRANTED) {
                 prefs.hasSavedRootMode = true
                 if (pref == PrivilegeModePreference.AUTO) {
@@ -326,7 +326,7 @@ class PrivilegeManager(
     suspend fun retryRootAccess(): ActivePrivilegeBackend = withContext(Dispatchers.IO) {
         _isCheckingStartup.value = true
         recomputeActiveBackend()
-        val state = rootChecker.checkRootAccess()
+        val state = rootChecker.checkRootAccessWithBackoff(reason = "manual_retry")
         if (state == RootAccessState.GRANTED) {
             prefs.hasSavedRootMode = true
             if (_modePreference.value == PrivilegeModePreference.SHIZUKU) {
@@ -356,7 +356,7 @@ class PrivilegeManager(
                 if (!rootChecker.isRootGranted) {
                     _isCheckingStartup.value = true
                     recomputeActiveBackend()
-                    val state = rootChecker.checkRootAccess()
+                    val state = rootChecker.checkRootAccessWithBackoff(reason = "mode_switch")
                     if (state == RootAccessState.GRANTED) {
                         prefs.hasSavedRootMode = true
                     }

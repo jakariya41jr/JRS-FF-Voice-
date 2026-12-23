@@ -251,7 +251,7 @@ class TtsAudioCacheBridge(context: Context) {
             targetLang = locale.language.lowercase(Locale.ROOT),
             targetCountry = locale.country.uppercase(Locale.ROOT),
             expectedGender = profile.expectedGender,
-            variantIndex = profile.offlineMaleVariantIndex
+            variantIndex = profile.offlineVariantIndex
         ) ?: return null
 
         lockedOfflineVoiceCache[cacheKey] = chosen.name
@@ -312,8 +312,8 @@ class TtsAudioCacheBridge(context: Context) {
         /**
          * Deterministically picks a single offline Android TTS voice matching [expectedGender]
          * and [targetLang]. Strictly rejects opposite-gender voices (returns null if only
-         * opposite-gender voices exist). For male profiles, [variantIndex] picks distinct
-         * sorted male voices (0 -> Male A, 1 -> Male B when >= 2 male voices are available).
+         * opposite-gender voices exist). [variantIndex] picks distinct sorted same-gender
+         * voices (0 -> Profile A, 1 -> Profile B when >= 2 voices of that gender exist).
          */
         fun pickLockedOfflineVoiceCandidate(
             candidates: List<OfflineVoiceDescriptor>,
@@ -372,11 +372,7 @@ class TtsAudioCacheBridge(context: Context) {
                 )
 
             if (exactGenderMatches.isNotEmpty()) {
-                val idx = if (expectedGender == VoiceGender.MALE) {
-                    variantIndex.coerceIn(0, exactGenderMatches.lastIndex)
-                } else {
-                    0
-                }
+                val idx = variantIndex.coerceIn(0, exactGenderMatches.lastIndex)
                 return exactGenderMatches[idx]
             }
 
@@ -384,11 +380,7 @@ class TtsAudioCacheBridge(context: Context) {
                 compareByDescending<OfflineVoiceDescriptor> { score(it) }
                     .thenBy { it.name }
             )
-            val neutralIdx = if (expectedGender == VoiceGender.MALE) {
-                variantIndex.coerceIn(0, neutralSorted.lastIndex)
-            } else {
-                0
-            }
+            val neutralIdx = variantIndex.coerceIn(0, neutralSorted.lastIndex)
             return neutralSorted[neutralIdx]
         }
 

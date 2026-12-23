@@ -459,8 +459,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _isProbingShizuku.value = false
                 }
             } else {
+                if (!rootChecker.isRootGranted) {
+                    privilegeManager.retryRootAccess()
+                }
                 val caps = rootChecker.probeAudioRoutingCapabilities()
-                _uiMessages.tryEmit("Audio Route: ${caps.summaryLabel} (SELinux: ${caps.selinuxMode})")
+                val suInfo = caps.suBinaryPath ?: "unavailable"
+                _uiMessages.tryEmit("Audio Route: ${caps.summaryLabel} (su: $suInfo, SELinux: ${caps.selinuxMode})")
             }
         }
     }

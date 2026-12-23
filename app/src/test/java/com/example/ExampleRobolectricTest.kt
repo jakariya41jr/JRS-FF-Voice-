@@ -272,15 +272,15 @@ class ExampleRobolectricTest {
                     .getString("voiceName")
             )
 
-            val boyBPayload = com.example.tts.GeminiTtsClient.buildGeneratePayloadJson(
+            val girlBPayload = com.example.tts.GeminiTtsClient.buildGeneratePayloadJson(
                 modelId = "gemini-3.8-flash-tts",
-                sanitizedText = "আমি রাফি বলছি",
-                profile = com.example.tts.TtsVoiceProfile.BOY_RAFI_DEEP
+                sanitizedText = "আমি তিশা বলছি",
+                profile = com.example.tts.TtsVoiceProfile.GIRL_TISHA_SOFT
             )
-            val boyBJson = org.json.JSONObject(boyBPayload)
+            val girlBJson = org.json.JSONObject(girlBPayload)
             assertEquals(
-                "Fenrir",
-                boyBJson.getJSONObject("generationConfig")
+                "Aoede",
+                girlBJson.getJSONObject("generationConfig")
                     .getJSONObject("speechConfig")
                     .getJSONObject("voiceConfig")
                     .getJSONObject("prebuiltVoiceConfig")

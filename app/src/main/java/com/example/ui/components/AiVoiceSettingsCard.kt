@@ -63,6 +63,7 @@ import com.example.audio.InjectionMode
 import com.example.audio.InjectionStatus
 import com.example.tts.TtsKeyTestState
 import com.example.tts.TtsVoiceProfile
+import com.example.ui.theme.ClampedFontScale
 import com.example.ui.theme.AmberHighlight
 import com.example.ui.theme.CyanVoice
 import com.example.ui.theme.EmeraldActive
@@ -506,43 +507,45 @@ fun AiVoiceSettingsCard(
             }
         }
 
-        // Voice Profile Selector (1 Female: Kore | 2 Distinct Male: Charon, Fenrir)
+        // Voice Profile Selector (2 Female: Kore, Aoede | 1 Male: Charon)
         Text(
             text = "Voice Profile (Locked Binding)",
             style = MaterialTheme.typography.labelLarge,
             color = MaterialTheme.colorScheme.onSurface
         )
-        Column(
-            modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            VoiceProfileSelectorCard(
-                profile = TtsVoiceProfile.GIRL_PORI_MONI,
-                selected = selectedProfile == TtsVoiceProfile.GIRL_PORI_MONI,
-                accent = NeonRoseJannat,
-                onClick = { onSelectProfile(TtsVoiceProfile.GIRL_PORI_MONI) },
-                testTag = "settings_voice_profile_pori_moni",
-                modifier = Modifier.fillMaxWidth()
-            )
-            Row(
+        ClampedFontScale {
+            Column(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    VoiceProfileSelectorCard(
+                        profile = TtsVoiceProfile.GIRL_PORI_MONI,
+                        selected = selectedProfile == TtsVoiceProfile.GIRL_PORI_MONI,
+                        accent = NeonRoseJannat,
+                        onClick = { onSelectProfile(TtsVoiceProfile.GIRL_PORI_MONI) },
+                        testTag = "settings_voice_profile_pori_moni",
+                        modifier = Modifier.weight(1f)
+                    )
+                    VoiceProfileSelectorCard(
+                        profile = TtsVoiceProfile.GIRL_TISHA_SOFT,
+                        selected = selectedProfile == TtsVoiceProfile.GIRL_TISHA_SOFT,
+                        accent = VioletPlaying,
+                        onClick = { onSelectProfile(TtsVoiceProfile.GIRL_TISHA_SOFT) },
+                        testTag = "settings_voice_profile_tisha_soft",
+                        modifier = Modifier.weight(1f)
+                    )
+                }
                 VoiceProfileSelectorCard(
                     profile = TtsVoiceProfile.BOY_HERO_ALOM,
                     selected = selectedProfile == TtsVoiceProfile.BOY_HERO_ALOM,
                     accent = CyanVoice,
                     onClick = { onSelectProfile(TtsVoiceProfile.BOY_HERO_ALOM) },
                     testTag = "settings_voice_profile_hero_alom",
-                    modifier = Modifier.weight(1f)
-                )
-                VoiceProfileSelectorCard(
-                    profile = TtsVoiceProfile.BOY_RAFI_DEEP,
-                    selected = selectedProfile == TtsVoiceProfile.BOY_RAFI_DEEP,
-                    accent = VioletPlaying,
-                    onClick = { onSelectProfile(TtsVoiceProfile.BOY_RAFI_DEEP) },
-                    testTag = "settings_voice_profile_rafi_deep",
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.fillMaxWidth()
                 )
             }
         }
@@ -698,6 +701,7 @@ private fun VoiceProfileSelectorCard(
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.Bold,
                     color = if (selected) accent else MaterialTheme.colorScheme.onSurface,
+                    softWrap = false,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -705,6 +709,7 @@ private fun VoiceProfileSelectorCard(
                     text = profile.subtitle,
                     style = MaterialTheme.typography.labelSmall,
                     color = MutedText,
+                    softWrap = false,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )

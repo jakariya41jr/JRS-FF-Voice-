@@ -33,6 +33,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
@@ -123,6 +124,7 @@ import com.example.tts.TtsVoiceProfile
 import com.example.ui.components.AssignFoldersDialog
 import com.example.ui.components.DeleteFolderDialog
 import com.example.ui.components.FolderEditorDialog
+import com.example.ui.theme.ClampedFontScale
 import com.example.ui.components.InstantVoiceCard
 import com.example.ui.components.SoundGridCard
 import com.example.ui.components.pressScale
@@ -964,50 +966,54 @@ private fun ControlDeckCard(
             }
 
             // Dedicated Injection: OFF / ON / Fallback / Retry-Reset toggle button
-            Button(
-                onClick = onToggleInjection,
-                interactionSource = injectionInteraction,
-                enabled = injectionStatus.mode != InjectionMode.STARTING,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = injBtnBg,
-                    contentColor = injBtnContent,
-                    disabledContainerColor = MutedCard.copy(alpha = 0.5f),
-                    disabledContentColor = MutedText
-                ),
-                border = BorderStroke(
-                    1.dp,
-                    when (injectionStatus.mode) {
-                        InjectionMode.ACTIVE_AUDIOPOLICY, InjectionMode.ACTIVE_ALSA_LOOPBACK -> EmeraldActive
-                        InjectionMode.STARTING, InjectionMode.SPEAKER_FALLBACK -> AmberHighlight
-                        InjectionMode.FAILED -> SoftRedStop
-                        InjectionMode.OFF -> MutedBorder
-                    }
-                ),
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 50.dp)
-                    .pressScale(injectionInteraction)
-                    .testTag("injection_toggle_button")
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.GraphicEq,
-                    contentDescription = "Free Fire Voice Injection",
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = when (injectionStatus.mode) {
-                        InjectionMode.ACTIVE_AUDIOPOLICY, InjectionMode.ACTIVE_ALSA_LOOPBACK -> "Injection: ON"
-                        InjectionMode.STARTING -> "Injection: Starting..."
-                        InjectionMode.SPEAKER_FALLBACK -> "Fallback Active (Tap to Retry)"
-                        InjectionMode.FAILED -> "Injection: FAILED (Tap to Retry / Reset)"
-                        InjectionMode.OFF -> if (isRootGranted) "Injection: OFF" else "Check / Start Injection"
-                    },
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+            ClampedFontScale {
+                Button(
+                    onClick = onToggleInjection,
+                    interactionSource = injectionInteraction,
+                    enabled = injectionStatus.mode != InjectionMode.STARTING,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = injBtnBg,
+                        contentColor = injBtnContent,
+                        disabledContainerColor = MutedCard.copy(alpha = 0.5f),
+                        disabledContentColor = MutedText
+                    ),
+                    border = BorderStroke(
+                        1.dp,
+                        when (injectionStatus.mode) {
+                            InjectionMode.ACTIVE_AUDIOPOLICY, InjectionMode.ACTIVE_ALSA_LOOPBACK -> EmeraldActive
+                            InjectionMode.STARTING, InjectionMode.SPEAKER_FALLBACK -> AmberHighlight
+                            InjectionMode.FAILED -> SoftRedStop
+                            InjectionMode.OFF -> MutedBorder
+                        }
+                    ),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 50.dp)
+                        .pressScale(injectionInteraction)
+                        .testTag("injection_toggle_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.GraphicEq,
+                        contentDescription = "Free Fire Voice Injection",
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = when (injectionStatus.mode) {
+                            InjectionMode.ACTIVE_AUDIOPOLICY, InjectionMode.ACTIVE_ALSA_LOOPBACK -> "Injection: ON"
+                            InjectionMode.STARTING -> "Injection: Starting..."
+                            InjectionMode.SPEAKER_FALLBACK -> "Fallback Active (Tap to Retry)"
+                            InjectionMode.FAILED -> "Injection: FAILED (Tap to Retry / Reset)"
+                            InjectionMode.OFF -> if (isRootGranted) "Injection: OFF" else "Check / Start Injection"
+                        },
+                        fontWeight = FontWeight.Bold,
+                        softWrap = false,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
 
             Surface(
@@ -1065,62 +1071,73 @@ private fun ControlDeckCard(
                 }
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Button(
-                    onClick = onToggleOverlay,
-                    interactionSource = overlayInteraction,
-                    enabled = true,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = overlayBtnBg,
-                        contentColor = overlayBtnContent,
-                        disabledContainerColor = MutedCard.copy(alpha = 0.5f),
-                        disabledContentColor = MutedText
-                    ),
-                    border = BorderStroke(1.dp, if (isOverlayRunning) EmeraldActive else MutedBorder),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier
-                        .weight(1.35f)
-                        .heightIn(min = 50.dp)
-                        .pressScale(overlayInteraction)
-                        .testTag("floating_panel_button")
+            ClampedFontScale {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Filled.Layers,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = if (isOverlayRunning) "Stop Overlay" else "Start Floating Panel",
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
+                    Button(
+                        onClick = onToggleOverlay,
+                        interactionSource = overlayInteraction,
+                        enabled = true,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = overlayBtnBg,
+                            contentColor = overlayBtnContent,
+                            disabledContainerColor = MutedCard.copy(alpha = 0.5f),
+                            disabledContentColor = MutedText
+                        ),
+                        border = BorderStroke(1.dp, if (isOverlayRunning) EmeraldActive else MutedBorder),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .pressScale(overlayInteraction)
+                            .testTag("floating_panel_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Layers,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = if (isOverlayRunning) "Stop Overlay" else "Start Floating",
+                            softWrap = false,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
 
-                Button(
-                    onClick = onStopAll,
-                    interactionSource = stopInteraction,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = SoftRedStop,
-                        contentColor = Color.White
-                    ),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier
-                        .weight(0.95f)
-                        .heightIn(min = 50.dp)
-                        .pressScale(stopInteraction)
-                        .testTag("stop_all_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.Stop,
-                        contentDescription = "Stop All",
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("Stop All", fontWeight = FontWeight.Bold)
+                    Button(
+                        onClick = onStopAll,
+                        interactionSource = stopInteraction,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = SoftRedStop,
+                            contentColor = Color.White
+                        ),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .pressScale(stopInteraction)
+                            .testTag("stop_all_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Stop,
+                            contentDescription = "Stop All",
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = "Stop All",
+                            fontWeight = FontWeight.Bold,
+                            softWrap = false,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
         }
@@ -1264,79 +1281,99 @@ private fun SoundLibraryHeader(
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f, fill = true)
                 ) {
                     Text(
                         text = "Sound Library ($totalVisibleCount)",
-                        style = MaterialTheme.typography.titleMedium
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
                     )
                     AnimatedVisibility(
                         visible = normalizeVolume,
                         enter = fadeIn(tween(150)),
                         exit = fadeOut(tween(120))
                     ) {
-                        Surface(
-                            shape = RoundedCornerShape(6.dp),
-                            color = EmeraldActive.copy(alpha = 0.14f),
-                            border = BorderStroke(1.dp, EmeraldActive.copy(alpha = 0.55f))
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        ClampedFontScale {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = EmeraldActive.copy(alpha = 0.14f),
+                                border = BorderStroke(1.dp, EmeraldActive.copy(alpha = 0.55f))
                             ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Equalizer,
-                                    contentDescription = "Steady Volume",
-                                    tint = EmeraldActive,
-                                    modifier = Modifier.size(12.dp)
-                                )
-                                Spacer(modifier = Modifier.width(3.dp))
-                                Text(
-                                    text = "Steady",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = EmeraldActive
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Equalizer,
+                                        contentDescription = "Steady Volume",
+                                        tint = EmeraldActive,
+                                        modifier = Modifier.size(11.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(2.dp))
+                                    Text(
+                                        text = "Steady",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = EmeraldActive,
+                                        softWrap = false,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                             }
                         }
                     }
                 }
 
-                Button(
-                    onClick = onAddAudioClick,
-                    interactionSource = addAudioInteraction,
-                    enabled = !isImporting,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = VioletPlaying,
-                        contentColor = Color.White
-                    ),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier
-                        .heightIn(min = 48.dp)
-                        .pressScale(addAudioInteraction)
-                        .testTag("add_audio_button")
-                ) {
-                    if (isImporting) {
-                        CircularProgressIndicator(
-                            color = Color.White,
-                            strokeWidth = 2.dp,
-                            modifier = Modifier.size(16.dp)
-                        )
-                    } else {
-                        Icon(Icons.Filled.Add, contentDescription = "Add Audio", modifier = Modifier.size(18.dp))
-                    }
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text(
+                ClampedFontScale {
+                    Button(
+                        onClick = onAddAudioClick,
+                        interactionSource = addAudioInteraction,
+                        enabled = !isImporting,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = VioletPlaying,
+                            contentColor = Color.White
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .wrapContentWidth()
+                            .heightIn(min = 38.dp)
+                            .pressScale(addAudioInteraction)
+                            .testTag("add_audio_button")
+                    ) {
                         if (isImporting) {
-                            importProgressLabel ?: "Importing"
+                            CircularProgressIndicator(
+                                color = Color.White,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(15.dp)
+                            )
                         } else {
-                            "Add Audio"
+                            Icon(
+                                Icons.Filled.Add,
+                                contentDescription = "Add Audio",
+                                modifier = Modifier.size(16.dp)
+                            )
                         }
-                    )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = if (isImporting) {
+                                importProgressLabel ?: "Importing"
+                            } else {
+                                "Add Audio"
+                            },
+                            softWrap = false,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
 

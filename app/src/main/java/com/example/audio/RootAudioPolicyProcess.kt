@@ -8,17 +8,62 @@ import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
 import android.os.Process
 import java.io.BufferedInputStream
 import java.io.DataInputStream
 import java.io.EOFException
+import java.lang.ref.WeakReference
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.tanh
+
+/**
+ * Pure-Kotlin Looper initialization strategy helper (unit-testable on JVM).
+ * Prevents `Handler.<init>(Looper)` NullPointerException on `Looper.mQueue` when
+ * `ActivityThread.systemMain()` runs under `su` + `app_process` on Android 12+ (MIUI/POCO).
+ */
+enum class LooperInitStrategy {
+    REUSE_MAIN_LOOPER,
+    PREPARE_MAIN_LOOPER,
+    PREPARE_THREAD_LOOPER,
+    START_HANDLER_THREAD
+}
+
+object LooperFallbackPolicy {
+    fun chooseStrategy(hasMainLooper: Boolean, hasThreadLooper: Boolean): LooperInitStrategy {
+        return when {
+            hasMainLooper && hasThreadLooper -> LooperInitStrategy.REUSE_MAIN_LOOPER
+            !hasMainLooper -> LooperInitStrategy.PREPARE_MAIN_LOOPER
+            !hasThreadLooper -> LooperInitStrategy.PREPARE_THREAD_LOOPER
+            else -> LooperInitStrategy.START_HANDLER_THREAD
+        }
+    }
+
+    fun isLooperMQueueNpe(detail: String?): Boolean {
+        if (detail.isNullOrBlank()) return false
+        val lower = detail.lowercase()
+        return lower.contains("looper.mqueue") ||
+            (lower.contains("nullpointerexception") && lower.contains("handler.<init>")) ||
+            lower.contains("systemmain=nullpointerexception")
+    }
+
+    fun classifyContextFailure(detail: String?): String {
+        val text = detail.orEmpty()
+        return when {
+            isLooperMQueueNpe(text) -> "ROM/SDK Looper.mQueue uninitialized during systemMain()"
+            text.contains("SecurityException", ignoreCase = true) -> "SELinux/binder denied context access"
+            text.contains("returned null", ignoreCase = true) -> "ROM returned null system context"
+            text.contains("ActivityThread unavailable", ignoreCase = true) -> "Hidden ActivityThread class inaccessible"
+            else -> text.ifBlank { "No usable Context available" }
+        }
+    }
+}
 
 /**
  * Executed via `su` + `app_process` as uid=0:
@@ -72,19 +117,108 @@ object RootAudioPolicyProcess {
         }
     }
 
+    private val systemMainAttempted = AtomicBoolean(false)
+
+    @Volatile
+    private var cachedSystemMainFailure: String? = null
+
     private data class PolicySession(
         val audioManager: AudioManager,
         val policy: Any,
         val virtualMicTrack: AudioTrack,
         val sampleRate: Int,
-        val excludeUidApplied: Boolean
+        val excludeUidApplied: Boolean,
+        val handlerThread: HandlerThread? = null
     )
 
     data class ResolvedContext(
-        val context: Context?,
+        val contextRef: WeakReference<Context>?,
         val source: String,
         val errorDetail: String? = null
+    ) {
+        val context: Context?
+            get() = contextRef?.get()
+    }
+
+    private data class PreparedLooperHandle(
+        val looper: Looper?,
+        val handlerThread: HandlerThread?,
+        val strategyUsed: String
     )
+
+    /**
+     * Safely prepares a usable Main Looper (falling back to a dedicated HandlerThread if needed)
+     * so neither `ActivityThread.systemMain()` nor `Handler.<init>(Looper)` ever sees a null Looper.
+     */
+    private fun ensureSafeMainLooper(): PreparedLooperHandle {
+        val initialMain = runCatching { Looper.getMainLooper() }.getOrNull()
+        val initialMy = runCatching { Looper.myLooper() }.getOrNull()
+        val strategy = LooperFallbackPolicy.chooseStrategy(
+            hasMainLooper = initialMain != null,
+            hasThreadLooper = initialMy != null
+        )
+
+        var strategyLabel = strategy.name
+        if (initialMain == null) {
+            try {
+                @Suppress("DEPRECATION")
+                Looper.prepareMainLooper()
+                strategyLabel = "PREPARE_MAIN_LOOPER"
+            } catch (t: Throwable) {
+                emitLine("LOG:prepareMainLooper skipped (${formatThrowable(t)})")
+                if (runCatching { Looper.myLooper() }.getOrNull() == null) {
+                    runCatching { Looper.prepare() }
+                        .onFailure { err -> emitLine("LOG:Looper.prepare skipped (${formatThrowable(err)})") }
+                    strategyLabel = "PREPARE_THREAD_LOOPER"
+                }
+            }
+        } else if (initialMy == null) {
+            runCatching { Looper.prepare() }
+                .onFailure { err -> emitLine("LOG:Looper.prepare skipped (${formatThrowable(err)})") }
+            strategyLabel = "PREPARE_THREAD_LOOPER"
+        }
+
+        val resolved = runCatching { Looper.myLooper() }.getOrNull()
+            ?: runCatching { Looper.getMainLooper() }.getOrNull()
+
+        if (resolved != null) {
+            return PreparedLooperHandle(
+                looper = resolved,
+                handlerThread = null,
+                strategyUsed = strategyLabel
+            )
+        }
+
+        // Last-resort dedicated HandlerThread with a guaranteed prepared Looper
+        return try {
+            val ht = HandlerThread("JrsAudioPolicyLooper", Process.THREAD_PRIORITY_AUDIO).apply {
+                start()
+            }
+            PreparedLooperHandle(
+                looper = ht.looper,
+                handlerThread = ht,
+                strategyUsed = LooperInitStrategy.START_HANDLER_THREAD.name
+            )
+        } catch (t: Throwable) {
+            emitLine("LOG:HandlerThread fallback failed (${formatThrowable(t)})")
+            PreparedLooperHandle(
+                looper = null,
+                handlerThread = null,
+                strategyUsed = "NO_LOOPER"
+            )
+        }
+    }
+
+    /**
+     * Never constructs Handler(null) — returns null cleanly when no prepared Looper exists.
+     */
+    fun createSafeHandler(preferredLooper: Looper? = null): Handler? {
+        val looper = preferredLooper
+            ?: runCatching { Looper.myLooper() }.getOrNull()
+            ?: runCatching { Looper.getMainLooper() }.getOrNull()
+            ?: return null
+        return runCatching { Handler(looper) }.getOrNull()
+    }
 
     /**
      * Unwraps reflection wrappers like InvocationTargetException (whose outer message is often null)
@@ -126,7 +260,7 @@ object RootAudioPolicyProcess {
             Class.forName("android.app.ActivityThread")
         } catch (t: Throwable) {
             return ResolvedContext(
-                context = null,
+                contextRef = null,
                 source = "none",
                 errorDetail = "ActivityThread unavailable (${formatThrowable(t)})"
             )
@@ -139,7 +273,7 @@ object RootAudioPolicyProcess {
             val app = atClass.getMethod("currentApplication").invoke(null) as? Context
             val appCtx = app?.applicationContext ?: app
             if (appCtx != null) {
-                return ResolvedContext(context = appCtx, source = "applicationContext")
+                return ResolvedContext(contextRef = WeakReference(appCtx), source = "applicationContext")
             }
         } catch (t: Throwable) {
             val detail = formatThrowable(t)
@@ -156,7 +290,7 @@ object RootAudioPolicyProcess {
                 }.getOrNull()
                 val appCtx = app?.applicationContext ?: app
                 if (appCtx != null) {
-                    return ResolvedContext(context = appCtx, source = "activityThread.applicationContext")
+                    return ResolvedContext(contextRef = WeakReference(appCtx), source = "activityThread.applicationContext")
                 }
 
                 val existingSys = runCatching {
@@ -181,68 +315,94 @@ object RootAudioPolicyProcess {
                         Context.CONTEXT_IGNORE_SECURITY
                     )
                     val pkgAppCtx = pkgCtx.applicationContext ?: pkgCtx
-                    return ResolvedContext(context = pkgAppCtx, source = "packageContext:$preferredPackage")
+                    return ResolvedContext(contextRef = WeakReference(pkgAppCtx), source = "packageContext:$preferredPackage")
                 } catch (t: Throwable) {
                     val detail = formatThrowable(t)
                     errors.add("createPackageContext=$detail")
                     emitLine("LOG:createPackageContext skipped ($detail)")
                 }
             }
-            return ResolvedContext(context = candidateBase, source = "existingSystemContext")
+            return ResolvedContext(contextRef = WeakReference(candidateBase), source = "existingSystemContext")
         }
 
         // 4. Optional fallback: ActivityThread.systemMain().getSystemContext()
-        try {
-            val systemMain = atClass.getMethod("systemMain").invoke(null)
-            val sysCtx = atClass.getMethod("getSystemContext").invoke(systemMain) as? Context
-            if (sysCtx != null) {
-                if (!preferredPackage.isNullOrBlank()) {
-                    val pkgCtx = runCatching {
-                        sysCtx.createPackageContext(preferredPackage, Context.CONTEXT_IGNORE_SECURITY)
-                    }.getOrNull()
-                    if (pkgCtx != null) {
-                        return ResolvedContext(
-                            context = pkgCtx.applicationContext ?: pkgCtx,
-                            source = "systemMain.packageContext:$preferredPackage"
-                        )
+        // Guarded to run at most once and strictly require a prepared Main Looper so mQueue never NPEs.
+        val hasMainLooper = runCatching { Looper.getMainLooper() != null }.getOrDefault(false)
+        if (!hasMainLooper) {
+            val reason = "systemMain skipped (Main Looper is null)"
+            cachedSystemMainFailure = reason
+            errors.add(reason)
+            emitLine("LOG:$reason")
+        } else if (systemMainAttempted.compareAndSet(false, true)) {
+            try {
+                val systemMain = atClass.getMethod("systemMain").invoke(null)
+                if (systemMain == null) {
+                    val reason = "systemMain=returned null instance"
+                    cachedSystemMainFailure = reason
+                    errors.add(reason)
+                    emitLine("LOG:$reason")
+                } else {
+                    val sysCtx = atClass.getMethod("getSystemContext").invoke(systemMain) as? Context
+                    if (sysCtx != null) {
+                        if (!preferredPackage.isNullOrBlank()) {
+                            val pkgCtx = runCatching {
+                                sysCtx.createPackageContext(preferredPackage, Context.CONTEXT_IGNORE_SECURITY)
+                            }.getOrNull()
+                            if (pkgCtx != null) {
+                                return ResolvedContext(
+                                    contextRef = WeakReference(pkgCtx.applicationContext ?: pkgCtx),
+                                    source = "systemMain.packageContext:$preferredPackage"
+                                )
+                            }
+                        }
+                        return ResolvedContext(contextRef = WeakReference(sysCtx), source = "systemContext_fallback")
                     }
+                    val reason = "systemMain=returned null context"
+                    cachedSystemMainFailure = reason
+                    errors.add(reason)
+                    emitLine("LOG:$reason")
                 }
-                return ResolvedContext(context = sysCtx, source = "systemContext_fallback")
+            } catch (t: Throwable) {
+                val detail = formatThrowable(t)
+                val reason = "systemMain=$detail"
+                cachedSystemMainFailure = reason
+                errors.add(reason)
+                emitLine("LOG:systemContext fallback failed ($detail)")
             }
-            errors.add("systemMain=returned null context")
-        } catch (t: Throwable) {
-            val detail = formatThrowable(t)
-            errors.add("systemMain=$detail")
-            emitLine("LOG:systemContext fallback failed ($detail)")
+        } else {
+            cachedSystemMainFailure?.let { prev ->
+                errors.add(prev)
+            }
         }
 
+        val combinedError = errors.joinToString(" | ").ifBlank { "No usable Context available" }
+        val classified = LooperFallbackPolicy.classifyContextFailure(combinedError)
         return ResolvedContext(
-            context = null,
+            contextRef = null,
             source = "none",
-            errorDetail = errors.joinToString(" | ").ifBlank { "No usable Context available" }
+            errorDetail = "$classified [$combinedError]"
         )
     }
 
     @JvmStatic
     fun main(args: Array<String>) {
-        try {
-            if (Looper.myLooper() == null) {
-                Looper.prepare()
-            }
-        } catch (_: Throwable) {
-        }
-        val mainLooper = Looper.myLooper()
+        val looperHandle = ensureSafeMainLooper()
+        val mainLooper = looperHandle.looper
 
         val preferredRate = args.getOrNull(0)?.toIntOrNull() ?: 48000
         val preferredPackage = args.getOrNull(1)?.trim().takeIf { !it.isNullOrEmpty() }
         val modeTag = args.getOrNull(2)?.trim().orEmpty().ifEmpty { "permanent" }
 
-        emitLine("LOG:Init mode=$modeTag rate=$preferredRate pkg=${preferredPackage ?: "auto"}")
+        emitLine(
+            "LOG:Init mode=$modeTag rate=$preferredRate pkg=${preferredPackage ?: "auto"} " +
+                "looper=${looperHandle.strategyUsed} mainReady=${runCatching { Looper.getMainLooper() != null }.getOrDefault(false)}"
+        )
 
         val resolved = resolveAudioContext(preferredPackage)
         val context = resolved.context
         if (context == null) {
             emitLine("FAILED:Audio context unavailable (${resolved.errorDetail ?: "unknown error"})")
+            runCatching { looperHandle.handlerThread?.quitSafely() }
             System.exit(1)
             return
         }
@@ -261,10 +421,17 @@ object RootAudioPolicyProcess {
             return
         }
 
-        val sessionResult = createAndRegisterPolicy(context, audioManager, preferredRate)
+        val sessionResult = createAndRegisterPolicy(
+            context = context,
+            audioManager = audioManager,
+            preferredRate = preferredRate,
+            policyLooper = mainLooper,
+            handlerThread = looperHandle.handlerThread
+        )
         val session = sessionResult.first
         if (session == null) {
             emitLine("FAILED:${sessionResult.second}")
+            runCatching { looperHandle.handlerThread?.quitSafely() }
             System.exit(1)
             return
         }
@@ -339,11 +506,14 @@ object RootAudioPolicyProcess {
         pumpThread.name = "JrsRootAudioPump"
         pumpThread.start()
 
-        if (mainLooper != null) {
+        if (mainLooper != null && looperHandle.handlerThread == null) {
             try {
                 Looper.loop()
             } catch (_: Throwable) {
             }
+        } else {
+            // HandlerThread owns its own loop; wait until stdin reader or pump terminates.
+            runCatching { readerThread.join() }
         }
 
         running.set(false)
@@ -493,7 +663,9 @@ object RootAudioPolicyProcess {
     private fun createAndRegisterPolicy(
         context: Context,
         audioManager: AudioManager,
-        preferredRate: Int
+        preferredRate: Int,
+        policyLooper: Looper?,
+        handlerThread: HandlerThread?
     ): Pair<PolicySession?, String> {
         val sampleRates = listOf(preferredRate, 48000, 16000).distinct()
         val channelMasks = listOf(AudioFormat.CHANNEL_IN_MONO, AudioFormat.CHANNEL_OUT_MONO)
@@ -574,9 +746,14 @@ object RootAudioPolicyProcess {
                         .newInstance(context)
                     audioPolicyBuilderClass.getMethod("addMix", audioMixClass)
                         .invoke(policyBuilder, audioMix)
-                    runCatching {
-                        audioPolicyBuilderClass.getMethod("setLooper", Looper::class.java)
-                            .invoke(policyBuilder, Looper.myLooper())
+                    val safeLooper = policyLooper
+                        ?: runCatching { Looper.myLooper() }.getOrNull()
+                        ?: runCatching { Looper.getMainLooper() }.getOrNull()
+                    if (safeLooper != null) {
+                        runCatching {
+                            audioPolicyBuilderClass.getMethod("setLooper", Looper::class.java)
+                                .invoke(policyBuilder, safeLooper)
+                        }
                     }
                     val policy = audioPolicyBuilderClass.getMethod("build").invoke(policyBuilder)
 
@@ -608,7 +785,8 @@ object RootAudioPolicyProcess {
                         policy = policy,
                         virtualMicTrack = track,
                         sampleRate = rate,
-                        excludeUidApplied = excludeApplied
+                        excludeUidApplied = excludeApplied,
+                        handlerThread = handlerThread
                     ) to "OK"
                 } catch (t: Throwable) {
                     lastError = formatThrowable(t)
@@ -642,6 +820,10 @@ object RootAudioPolicyProcess {
             val audioPolicyClass = Class.forName("android.media.audiopolicy.AudioPolicy")
             AudioManager::class.java.getMethod("unregisterAudioPolicy", audioPolicyClass)
                 .invoke(session.audioManager, session.policy)
+        } catch (_: Throwable) {
+        }
+        try {
+            session.handlerThread?.quitSafely()
         } catch (_: Throwable) {
         }
     }

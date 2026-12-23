@@ -3,6 +3,7 @@ package com.example.system
 import android.content.Context
 import com.example.data.prefs.AppPreferences
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -12,6 +13,26 @@ import java.io.File
 import java.io.InputStreamReader
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+
+object SuReadinessBackoffPolicy {
+    const val MAX_ATTEMPTS = 3
+    private val delaysMs = longArrayOf(250L, 500L, 1_000L)
+
+    fun delayMsForAttempt(attemptOneBased: Int): Long {
+        if (attemptOneBased <= 0) return delaysMs.first()
+        val idx = (attemptOneBased - 1).coerceIn(0, delaysMs.lastIndex)
+        return delaysMs[idx]
+    }
+
+    fun shouldRetry(
+        attemptIndexZeroBased: Int,
+        maxAttempts: Int = MAX_ATTEMPTS,
+        granted: Boolean
+    ): Boolean {
+        if (granted) return false
+        return attemptIndexZeroBased >= 0 && attemptIndexZeroBased < maxAttempts - 1
+    }
+}
 
 enum class RootAccessState {
     CHECKING,
@@ -167,29 +188,70 @@ class RootChecker(
     var resolvedSuPath: String? = null
         private set
 
+    @Volatile
+    var lastSuRetryCount: Int = 0
+        private set
+
     val isRootGranted: Boolean
         get() = _rootState.value == RootAccessState.GRANTED
 
     val hasHardwareMicMuteControls: Boolean
         get() = _audioCapabilities.value.physicalMicControls.isNotEmpty()
 
-    suspend fun checkRootAccess(): RootAccessState = withContext(Dispatchers.IO) {
-        _rootState.value = RootAccessState.CHECKING
-        val suBinary = resolveSuBinary()
+    suspend fun checkRootAccess(): RootAccessState =
+        checkRootAccessWithBackoff(reason = "direct_check")
+
+    suspend fun checkRootAccessWithBackoff(
+        reason: String = "startup",
+        maxAttempts: Int = SuReadinessBackoffPolicy.MAX_ATTEMPTS
+    ): RootAccessState = withContext(Dispatchers.IO) {
+        val clampedMax = maxAttempts.coerceIn(1, SuReadinessBackoffPolicy.MAX_ATTEMPTS)
+        if (!isRootGranted) {
+            _rootState.value = RootAccessState.CHECKING
+        }
+
+        var suBinary: String? = null
+        var attemptUsed = 0
+        for (attemptIdx in 0 until clampedMax) {
+            attemptUsed = attemptIdx + 1
+            suBinary = resolveSuBinary()
+            if (suBinary != null) {
+                break
+            }
+            if (SuReadinessBackoffPolicy.shouldRetry(attemptIdx, clampedMax, granted = false)) {
+                val backoffMs = SuReadinessBackoffPolicy.delayMsForAttempt(attemptUsed)
+                DiagnosticLogger.info(
+                    "ROOT",
+                    "su not ready ($reason) attempt $attemptUsed/$clampedMax — retrying in ${backoffMs}ms"
+                )
+                delay(backoffMs)
+            }
+        }
+
+        lastSuRetryCount = attemptUsed
         resolvedSuPath = suBinary
         val granted = suBinary != null
         val state = if (granted) RootAccessState.GRANTED else RootAccessState.DENIED
         _rootState.value = state
         if (granted) {
-            DiagnosticLogger.ok("ROOT", "Superuser (su) granted via $suBinary")
+            DiagnosticLogger.ok(
+                "ROOT",
+                "Superuser (su) granted via $suBinary (reason=$reason, attempts=$attemptUsed/$clampedMax)"
+            )
             probeAudioRoutingCapabilitiesInternal()
         } else {
-            DiagnosticLogger.warn("ROOT", "Superuser (su) unavailable or denied across known paths")
+            val selinuxHint = _audioCapabilities.value.selinuxMode.takeIf { it != "Unknown" }
+                ?: "Enforcing/Unknown"
+            DiagnosticLogger.warn(
+                "ROOT",
+                "Superuser (su) unavailable after $attemptUsed/$clampedMax attempts (reason=$reason, selinux=$selinuxHint, fallback=non-latching speaker/retryable)"
+            )
             _audioCapabilities.value = RootAudioCapabilities(
                 routeMode = VoiceChatRouteMode.BLOCKED_NO_ROOT,
+                selinuxMode = selinuxHint,
                 lastProbeTimestampMs = System.currentTimeMillis(),
-                summaryLabel = "Root Required",
-                diagnosticDetail = "Superuser (su) permission denied or unavailable across Magisk/KernelSU/APatch."
+                summaryLabel = "Root Pending / Retryable",
+                diagnosticDetail = "su unavailable after $attemptUsed/$clampedMax attempts ($reason). Tap Re-probe or Test Injection to retry."
             )
         }
         state
@@ -236,20 +298,13 @@ class RootChecker(
         _isProbing.value = true
         try {
             if (!isRootGranted) {
-                val recheckSu = resolveSuBinary()
-                if (recheckSu != null) {
-                    resolvedSuPath = recheckSu
-                    _rootState.value = RootAccessState.GRANTED
-                    DiagnosticLogger.ok("ROOT", "Re-probe recovered su binary at $recheckSu")
-                } else {
-                    val blocked = RootAudioCapabilities(
-                        routeMode = VoiceChatRouteMode.BLOCKED_NO_ROOT,
-                        lastProbeTimestampMs = System.currentTimeMillis(),
-                        summaryLabel = "Root Required",
-                        diagnosticDetail = "Grant root access first."
+                val state = checkRootAccessWithBackoff(reason = "re-probe")
+                if (state != RootAccessState.GRANTED) {
+                    val blocked = _audioCapabilities.value
+                    DiagnosticLogger.warn(
+                        "ROOT",
+                        "Re-probe completed without su (attempts=$lastSuRetryCount, selinux=${blocked.selinuxMode})"
                     )
-                    _audioCapabilities.value = blocked
-                    DiagnosticLogger.warn("ROOT", "Re-probe skipped: su not granted")
                     return@withContext blocked
                 }
             }

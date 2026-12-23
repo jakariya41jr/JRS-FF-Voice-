@@ -62,14 +62,15 @@ data class InjectionStatus(
 }
 
 class SoundEngine(
-    private val context: Context,
+    context: Context,
     private val prefs: AppPreferences,
     private val rootChecker: RootChecker,
     private val accessGateCheck: () -> Boolean = { true }
 ) {
-    private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    private val appContext = context.applicationContext
+    private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val injectorClient = RootAudioInjectorClient()
+    private val injectorClient = RootAudioInjectorClient(appContext)
 
     private val playbackGeneration = AtomicLong(0L)
     private val injectionGeneration = AtomicLong(0L)
@@ -236,11 +237,12 @@ class SoundEngine(
                     val result = withContext(Dispatchers.IO) {
                         val suBinary = rootChecker.resolvedSuPath ?: "su"
                         val apkPath = rootChecker.getAppApkPath()
+                        injectorClient.resetStaleState()
                         injectorClient.start(
                             suBinary = suBinary,
                             apkPath = apkPath,
                             preferredSampleRate = 48000,
-                            appPackage = context.packageName,
+                            appPackage = appContext.packageName,
                             modeTag = "temp_shizuku"
                         )
                     }
@@ -313,56 +315,71 @@ class SoundEngine(
             return true
         }
 
-        // Auto-Detect non-root safe fallback when su is unavailable
-        if (!rootChecker.isRootGranted) {
-            if (modePref == PrivilegeModePreference.AUTO) {
-                val shizuku = shizukuStatusProvider()
-                val label = when {
-                    shizuku.isRunning && shizuku.isPermissionGranted -> "Shizuku Mode (Soundboard Fallback)"
-                    shizuku.isRunning -> "Soundboard Fallback (Perm Required)"
-                    else -> "Soundboard Fallback (Non-Root)"
-                }
-                val reason = when {
-                    shizuku.isRunning && shizuku.isPermissionGranted ->
-                        "Auto-Detect using Shizuku fallback — Soundboard & local controls ready."
-                    else ->
-                        "Root (su) unavailable — switched safely to Soundboard fallback. Tap Retry/Reset anytime."
-                }
-                _injectionStatus.value = InjectionStatus(
-                    mode = InjectionMode.SPEAKER_FALLBACK,
-                    label = label,
-                    diagnosticReason = reason
-                )
-                updateRouteState()
-                return true
-            }
-            _injectionStatus.value = InjectionStatus(
-                mode = InjectionMode.FAILED,
-                label = "Injection Failed / Unsupported",
-                diagnosticReason = "Permanent Root (su) is not granted. Retry Root or enable Temp Root / Shizuku Mode in Settings."
-            )
-            updateRouteState()
-            return false
-        }
-
-        // Existing Permanent Root flow (default, preserved intact)
+        // Permanent Root / Auto-Detect flow: re-attempt su readiness with backoff if not granted yet
+        // so transient startup races never permanently latch SPEAKER_FALLBACK or FAILED.
         val injGen = injectionGeneration.incrementAndGet()
         _injectionStatus.value = InjectionStatus(
             mode = InjectionMode.STARTING,
-            label = "Starting Root AudioPolicy...",
+            label = if (rootChecker.isRootGranted) "Starting Root AudioPolicy..." else "Waiting for Root (su)...",
             diagnosticReason = null
         )
         updateRouteState()
 
         engineScope.launch {
+            var suReady = rootChecker.isRootGranted
+            if (!suReady) {
+                val rechecked = rootChecker.checkRootAccessWithBackoff(
+                    reason = "Injection toggle/retry"
+                )
+                if (injectionGeneration.get() != injGen) return@launch
+                suReady = rechecked == com.example.system.RootAccessState.GRANTED
+            }
+
+            if (!suReady) {
+                val caps = rootChecker.audioCapabilities.value
+                if (modePref == PrivilegeModePreference.AUTO) {
+                    val shizuku = withContext(Dispatchers.IO) { shizukuStatusProvider() }
+                    val label = when {
+                        shizuku.isRunning && shizuku.isPermissionGranted -> "Shizuku Mode (Tap to Retry Root)"
+                        shizuku.isRunning -> "Soundboard Fallback (Tap to Retry)"
+                        else -> "Soundboard Fallback (Tap to Retry)"
+                    }
+                    val reason = "Root (su) not ready after retries (SELinux=${caps.selinuxMode}). Tap Retry/Re-probe anytime."
+                    DiagnosticLogger.warn("AUDIO", reason)
+                    _injectionStatus.value = InjectionStatus(
+                        mode = InjectionMode.SPEAKER_FALLBACK,
+                        label = label,
+                        diagnosticReason = reason
+                    )
+                } else {
+                    val reason = "Permanent Root (su) unavailable after retries (SELinux=${caps.selinuxMode}). Tap Retry/Re-probe."
+                    DiagnosticLogger.warn("AUDIO", reason)
+                    _injectionStatus.value = InjectionStatus(
+                        mode = InjectionMode.FAILED,
+                        label = "Root Unavailable (Tap to Retry)",
+                        diagnosticReason = reason
+                    )
+                }
+                updateRouteState()
+                return@launch
+            }
+
+            _injectionStatus.value = InjectionStatus(
+                mode = InjectionMode.STARTING,
+                label = "Starting Root AudioPolicy...",
+                diagnosticReason = null
+            )
+            updateRouteState()
+
+            val suBinary = rootChecker.resolvedSuPath ?: "su"
             val result = withContext(Dispatchers.IO) {
-                val suBinary = rootChecker.resolvedSuPath ?: "su"
                 val apkPath = rootChecker.getAppApkPath()
+                injectorClient.resetStaleState()
                 injectorClient.start(
                     suBinary = suBinary,
                     apkPath = apkPath,
                     preferredSampleRate = 48000,
-                    appPackage = context.packageName,
+                    appPackage = appContext.packageName,
                     modeTag = "permanent"
                 )
             }
@@ -382,9 +399,9 @@ class SoundEngine(
                     } catch (_: Throwable) {
                     }
                     val detail = if (result.excludeUidApplied) {
-                        "Dynamic AudioPolicy (${result.sampleRate} Hz, UID isolated)"
+                        "Dynamic AudioPolicy (${result.sampleRate} Hz, su=$suBinary, UID isolated)"
                     } else {
-                        "Dynamic AudioPolicy (${result.sampleRate} Hz)"
+                        "Dynamic AudioPolicy (${result.sampleRate} Hz, su=$suBinary)"
                     }
                     _injectionStatus.value = InjectionStatus(
                         mode = InjectionMode.ACTIVE_AUDIOPOLICY,
@@ -394,9 +411,9 @@ class SoundEngine(
                     DiagnosticLogger.ok("AUDIO", "Root AudioPolicy started cleanly ($detail)")
                 }
                 is InjectorStartResult.Failed -> {
-                    DiagnosticLogger.error("AUDIO", "Root AudioPolicy start failed: ${result.reason}")
-                    // Safely re-probe environment (SELinux / Binder / AudioService / ALSA) before falling back
                     val caps = withContext(Dispatchers.IO) { rootChecker.probeAudioRoutingCapabilities() }
+                    val envNote = "su=${caps.suBinaryPath ?: suBinary}, SELinux=${caps.selinuxMode}, Binder=${if (caps.binderReady) "OK" else "FAIL"}, Audio=${if (caps.audioServiceReady) "OK" else "FAIL"}"
+                    DiagnosticLogger.error("AUDIO", "Root AudioPolicy start failed: ${result.reason} • $envNote")
                     if (caps.loopbackCardIndex != null && caps.tinyplayPath != null) {
                         rootChecker.applyAlsaUplinkState(
                             injecting = _playingCardId.value != null,
@@ -405,18 +422,17 @@ class SoundEngine(
                         _injectionStatus.value = InjectionStatus(
                             mode = InjectionMode.ACTIVE_ALSA_LOOPBACK,
                             label = "Injection ON (ALSA Loopback)",
-                            diagnosticReason = "AudioPolicy failed (${result.reason}); using ALSA Card ${caps.loopbackCardIndex}"
+                            diagnosticReason = "AudioPolicy failed (${result.reason}); using ALSA Card ${caps.loopbackCardIndex} ($envNote)"
                         )
-                        DiagnosticLogger.warn("AUDIO", "Fell back to ALSA Loopback Card ${caps.loopbackCardIndex}")
+                        DiagnosticLogger.warn("AUDIO", "Fell back to ALSA Loopback Card ${caps.loopbackCardIndex} ($envNote)")
                     } else {
                         restoreNormalAudioState()
-                        val envNote = "SELinux=${caps.selinuxMode}, Binder=${if (caps.binderReady) "OK" else "FAIL"}, Audio=${if (caps.audioServiceReady) "OK" else "FAIL"}"
                         _injectionStatus.value = InjectionStatus(
                             mode = InjectionMode.SPEAKER_FALLBACK,
-                            label = "Fallback Active (Unsupported)",
-                            diagnosticReason = "Audio Injector Failed - Unsupported (${result.reason}) • $envNote • Soundboard ready (Tap to Retry/Re-probe)"
+                            label = "Fallback Active (Tap to Retry)",
+                            diagnosticReason = "AudioPolicy fallback: ${result.reason} • $envNote • Tap Retry/Re-probe anytime."
                         )
-                        DiagnosticLogger.warn("AUDIO", "Audio Injector Failed - Unsupported • Safe fallback active ($envNote)")
+                        DiagnosticLogger.warn("AUDIO", "Safe Speaker Fallback active (retryable) • $envNote")
                     }
                 }
             }
@@ -438,7 +454,7 @@ class SoundEngine(
         )
         updateRouteState()
         engineScope.launch(Dispatchers.IO) {
-            injectorClient.stop()
+            injectorClient.resetStaleState()
             stopLoopbackProcessOnly()
             rootChecker.restoreHardwareMicCleanly()
             restoreNormalAudioState()
@@ -706,7 +722,7 @@ class SoundEngine(
             caps.tinyplayPath != null &&
             !cancelled.get()
         ) {
-            val wavTarget = File(context.cacheDir, "jrs_loopback_${System.currentTimeMillis()}.wav")
+            val wavTarget = File(appContext.cacheDir, "jrs_loopback_${System.currentTimeMillis()}.wav")
             val loopbackLinear = (clipLinearGain * steadyVolumeScalar()).coerceIn(0f, 3.0f)
             if (PcmAudioDecoder.renderNormalizedWav(file, wavTarget, loopbackLinear) {
                     cancelled.get() || playbackGeneration.get() != generation

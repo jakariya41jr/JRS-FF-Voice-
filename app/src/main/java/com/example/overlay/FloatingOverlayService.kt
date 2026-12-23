@@ -85,8 +85,8 @@ class FloatingOverlayService : Service() {
     private var myVoiceBtn: TextView? = null
     private var ttsInputEt: EditText? = null
     private var ttsGirlPill: TextView? = null
+    private var ttsGirl2Pill: TextView? = null
     private var ttsBoyPill: TextView? = null
-    private var ttsBoy2Pill: TextView? = null
     private var ttsPlayBtn: TextView? = null
     private var ttsStatusMini: TextView? = null
     private var tabScroll: HorizontalScrollView? = null
@@ -1323,7 +1323,7 @@ class FloatingOverlayService : Service() {
             }
         }
 
-        // Top mini rows: 3 locked voice profile pills (পরি মনি / হিরো আলম / রাফি) + compact engine/voice badge
+        // Top mini rows: 3 locked voice profile pills (পরি মনি / তিশা / হিরো আলম) + compact engine/voice badge
         val pillsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1335,14 +1335,17 @@ class FloatingOverlayService : Service() {
             }
         }
 
+        val clampedPillSp = (10.5f * com.example.ui.theme.clampCompactFontScale(resources.configuration.fontScale))
+        val clampedStatusSp = (9.5f * com.example.ui.theme.clampCompactFontScale(resources.configuration.fontScale))
+
         val girlPill = TextView(this).apply {
             text = TtsVoiceProfile.GIRL_PORI_MONI.shortLabel
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_PX, clampedPillSp * resources.displayMetrics.density)
             paint.isFakeBoldText = true
             gravity = Gravity.CENTER
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            setPadding(dp(6), dp(5), dp(6), dp(5))
+            setPadding(dp(5), dp(5), dp(5), dp(5))
             minimumHeight = dp(28)
             layoutParams = LinearLayout.LayoutParams(
                 0,
@@ -1359,14 +1362,14 @@ class FloatingOverlayService : Service() {
         }
         ttsGirlPill = girlPill
 
-        val boyPill = TextView(this).apply {
-            text = TtsVoiceProfile.BOY_HERO_ALOM.shortLabel
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+        val girl2Pill = TextView(this).apply {
+            text = TtsVoiceProfile.GIRL_TISHA_SOFT.shortLabel
+            setTextSize(TypedValue.COMPLEX_UNIT_PX, clampedPillSp * resources.displayMetrics.density)
             paint.isFakeBoldText = true
             gravity = Gravity.CENTER
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            setPadding(dp(6), dp(5), dp(6), dp(5))
+            setPadding(dp(5), dp(5), dp(5), dp(5))
             minimumHeight = dp(28)
             layoutParams = LinearLayout.LayoutParams(
                 0,
@@ -1375,6 +1378,28 @@ class FloatingOverlayService : Service() {
             ).apply {
                 marginEnd = dp(4)
             }
+            contentDescription = TtsVoiceProfile.GIRL_TISHA_SOFT.displayName
+            attachPressScale(this, 0.93f)
+            setOnClickListener {
+                container.ttsController.selectVoiceProfile(TtsVoiceProfile.GIRL_TISHA_SOFT)
+            }
+        }
+        ttsGirl2Pill = girl2Pill
+
+        val boyPill = TextView(this).apply {
+            text = TtsVoiceProfile.BOY_HERO_ALOM.shortLabel
+            setTextSize(TypedValue.COMPLEX_UNIT_PX, clampedPillSp * resources.displayMetrics.density)
+            paint.isFakeBoldText = true
+            gravity = Gravity.CENTER
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(5), dp(5), dp(5), dp(5))
+            minimumHeight = dp(28)
+            layoutParams = LinearLayout.LayoutParams(
+                0,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                1f
+            )
             contentDescription = TtsVoiceProfile.BOY_HERO_ALOM.displayName
             attachPressScale(this, 0.93f)
             setOnClickListener {
@@ -1383,31 +1408,9 @@ class FloatingOverlayService : Service() {
         }
         ttsBoyPill = boyPill
 
-        val boy2Pill = TextView(this).apply {
-            text = TtsVoiceProfile.BOY_RAFI_DEEP.shortLabel
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-            paint.isFakeBoldText = true
-            gravity = Gravity.CENTER
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            setPadding(dp(6), dp(5), dp(6), dp(5))
-            minimumHeight = dp(28)
-            layoutParams = LinearLayout.LayoutParams(
-                0,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                1f
-            )
-            contentDescription = TtsVoiceProfile.BOY_RAFI_DEEP.displayName
-            attachPressScale(this, 0.93f)
-            setOnClickListener {
-                container.ttsController.selectVoiceProfile(TtsVoiceProfile.BOY_RAFI_DEEP)
-            }
-        }
-        ttsBoy2Pill = boy2Pill
-
         val statusMini = TextView(this).apply {
             text = "${container.ttsController.lastUsedEngineBadge.value} • ${container.ttsController.selectedProfile.value.geminiVoiceName}"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_PX, clampedStatusSp * resources.displayMetrics.density)
             setTextColor(Color.parseColor("#94A3B8"))
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
@@ -1422,8 +1425,8 @@ class FloatingOverlayService : Service() {
         ttsStatusMini = statusMini
 
         pillsRow.addView(girlPill)
+        pillsRow.addView(girl2Pill)
         pillsRow.addView(boyPill)
-        pillsRow.addView(boy2Pill)
 
         val topRow = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1580,8 +1583,8 @@ class FloatingOverlayService : Service() {
         engineBadge: String
     ) {
         val girlActive = profile == TtsVoiceProfile.GIRL_PORI_MONI
+        val girl2Active = profile == TtsVoiceProfile.GIRL_TISHA_SOFT
         val boyActive = profile == TtsVoiceProfile.BOY_HERO_ALOM
-        val boy2Active = profile == TtsVoiceProfile.BOY_RAFI_DEEP
 
         ttsGirlPill?.apply {
             setTextColor(if (girlActive) Color.parseColor("#0B0E12") else Color.parseColor("#CBD5E1"))
@@ -1591,6 +1594,18 @@ class FloatingOverlayService : Service() {
                 setStroke(
                     dp(1),
                     if (girlActive) Color.parseColor("#FF4D9D") else Color.parseColor("#334155")
+                )
+            }
+        }
+
+        ttsGirl2Pill?.apply {
+            setTextColor(if (girl2Active) Color.WHITE else Color.parseColor("#CBD5E1"))
+            background = GradientDrawable().apply {
+                setColor(if (girl2Active) Color.parseColor("#8B5CF6") else Color.parseColor("#1E2530"))
+                cornerRadius = dp(8).toFloat()
+                setStroke(
+                    dp(1),
+                    if (girl2Active) Color.parseColor("#8B5CF6") else Color.parseColor("#334155")
                 )
             }
         }
@@ -1607,18 +1622,6 @@ class FloatingOverlayService : Service() {
             }
         }
 
-        ttsBoy2Pill?.apply {
-            setTextColor(if (boy2Active) Color.WHITE else Color.parseColor("#CBD5E1"))
-            background = GradientDrawable().apply {
-                setColor(if (boy2Active) Color.parseColor("#8B5CF6") else Color.parseColor("#1E2530"))
-                cornerRadius = dp(8).toFloat()
-                setStroke(
-                    dp(1),
-                    if (boy2Active) Color.parseColor("#8B5CF6") else Color.parseColor("#334155")
-                )
-            }
-        }
-
         val isBusy = speakState is TtsSpeakState.Synthesizing || speakState is TtsSpeakState.Playing
         ttsPlayBtn?.apply {
             text = when (speakState) {
@@ -1626,7 +1629,7 @@ class FloatingOverlayService : Service() {
                 is TtsSpeakState.Playing -> "■"
                 else -> "▶"
             }
-            setTextColor(if (isBusy || boy2Active) Color.WHITE else Color.parseColor("#0B0E12"))
+            setTextColor(if (isBusy || girl2Active) Color.WHITE else Color.parseColor("#0B0E12"))
             background = GradientDrawable().apply {
                 setColor(
                     when (speakState) {
@@ -1634,7 +1637,7 @@ class FloatingOverlayService : Service() {
                         is TtsSpeakState.Synthesizing -> Color.parseColor("#8B5CF6")
                         else -> when {
                             girlActive -> Color.parseColor("#FF4D9D")
-                            boy2Active -> Color.parseColor("#8B5CF6")
+                            girl2Active -> Color.parseColor("#8B5CF6")
                             else -> Color.parseColor("#00E5FF")
                         }
                     }

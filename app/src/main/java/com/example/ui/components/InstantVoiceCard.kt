@@ -19,6 +19,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -60,6 +62,7 @@ import com.example.tts.TtsEngineType
 import com.example.tts.TtsSpeakState
 import com.example.tts.TtsVoiceProfile
 import com.example.ui.theme.AmberHighlight
+import com.example.ui.theme.ClampedFontScale
 import com.example.ui.theme.CyanVoice
 import com.example.ui.theme.EmeraldActive
 import com.example.ui.theme.GlassSurface
@@ -95,8 +98,8 @@ fun InstantVoiceCard(
     val profileAccent by animateColorAsState(
         targetValue = when (selectedProfile) {
             TtsVoiceProfile.GIRL_PORI_MONI -> NeonRoseJannat
+            TtsVoiceProfile.GIRL_TISHA_SOFT -> VioletPlaying
             TtsVoiceProfile.BOY_HERO_ALOM -> CyanVoice
-            TtsVoiceProfile.BOY_RAFI_DEEP -> VioletPlaying
         },
         animationSpec = tween(180),
         label = "instant_voice_accent"
@@ -151,7 +154,7 @@ fun InstantVoiceCard(
             // Header row + compact auto-detected engine badge (clickable to open Settings AI card)
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Row(
@@ -171,28 +174,33 @@ fun InstantVoiceCard(
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
+                        softWrap = false,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
 
-                Surface(
-                    shape = RoundedCornerShape(8.dp),
-                    color = badgeColor.copy(alpha = 0.14f),
-                    border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.55f)),
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable(onClick = onOpenAiSettings)
-                        .testTag("instant_voice_engine_badge")
-                ) {
-                    Text(
-                        text = badgeLabel,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = badgeColor,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                    )
+                ClampedFontScale {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = badgeColor.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.55f)),
+                        modifier = Modifier
+                            .widthIn(max = 172.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(onClick = onOpenAiSettings)
+                            .testTag("instant_voice_engine_badge")
+                    ) {
+                        Text(
+                            text = badgeLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = badgeColor,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
                 }
             }
 
@@ -250,88 +258,105 @@ fun InstantVoiceCard(
                         .testTag("instant_voice_input")
                 )
 
-                Button(
-                    onClick = {
-                        if (isBusy || isPlaying) {
-                            onStop()
-                        } else {
-                            onSpeakOrInject(inputText)
-                        }
-                    },
-                    interactionSource = playInteraction,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = when {
-                            isPlaying || isBusy -> SoftRedStop
-                            else -> profileAccent
+                ClampedFontScale {
+                    Button(
+                        onClick = {
+                            if (isBusy || isPlaying) {
+                                onStop()
+                            } else {
+                                onSpeakOrInject(inputText)
+                            }
                         },
-                        contentColor = if (isPlaying || isBusy || selectedProfile == TtsVoiceProfile.BOY_RAFI_DEEP) {
-                            Color.White
+                        interactionSource = playInteraction,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = when {
+                                isPlaying || isBusy -> SoftRedStop
+                                else -> profileAccent
+                            },
+                            contentColor = if (isPlaying || isBusy || selectedProfile == TtsVoiceProfile.GIRL_TISHA_SOFT) {
+                                Color.White
+                            } else {
+                                Color(0xFF0A1014)
+                            }
+                        ),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .wrapContentWidth()
+                            .heightIn(min = 52.dp)
+                            .pressScale(playInteraction)
+                            .testTag("instant_voice_play_button")
+                    ) {
+                        if (isBusy) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = Color.White
+                            )
+                        } else if (isPlaying) {
+                            Icon(
+                                imageVector = Icons.Filled.Stop,
+                                contentDescription = "Stop Voice",
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "Stop",
+                                fontWeight = FontWeight.Bold,
+                                softWrap = false,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         } else {
-                            Color(0xFF0A1014)
+                            Icon(
+                                imageVector = Icons.Filled.PlayArrow,
+                                contentDescription = "Play and Inject Voice",
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(2.dp))
+                            Text(
+                                text = "Inject",
+                                fontWeight = FontWeight.Bold,
+                                softWrap = false,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
-                    ),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier
-                        .heightIn(min = 52.dp)
-                        .pressScale(playInteraction)
-                        .testTag("instant_voice_play_button")
-                ) {
-                    if (isBusy) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(18.dp),
-                            strokeWidth = 2.dp,
-                            color = Color.White
-                        )
-                    } else if (isPlaying) {
-                        Icon(
-                            imageVector = Icons.Filled.Stop,
-                            contentDescription = "Stop Voice",
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Stop", fontWeight = FontWeight.Bold, maxLines = 1)
-                    } else {
-                        Icon(
-                            imageVector = Icons.Filled.PlayArrow,
-                            contentDescription = "Play and Inject Voice",
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(2.dp))
-                        Text("Inject", fontWeight = FontWeight.Bold, maxLines = 1)
                     }
                 }
             }
 
-            // Quick 3-profile locked switcher: Girl (Kore) | Boy 1 (Charon) | Boy 2 (Fenrir)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                QuickVoiceProfileChip(
-                    label = TtsVoiceProfile.GIRL_PORI_MONI.shortLabel,
-                    selected = selectedProfile == TtsVoiceProfile.GIRL_PORI_MONI,
-                    accent = NeonRoseJannat,
-                    onClick = { onSelectProfile(TtsVoiceProfile.GIRL_PORI_MONI) },
-                    testTag = "instant_voice_mode_pori_moni",
-                    modifier = Modifier.weight(1f)
-                )
-                QuickVoiceProfileChip(
-                    label = TtsVoiceProfile.BOY_HERO_ALOM.shortLabel,
-                    selected = selectedProfile == TtsVoiceProfile.BOY_HERO_ALOM,
-                    accent = CyanVoice,
-                    onClick = { onSelectProfile(TtsVoiceProfile.BOY_HERO_ALOM) },
-                    testTag = "instant_voice_mode_hero_alom",
-                    modifier = Modifier.weight(1f)
-                )
-                QuickVoiceProfileChip(
-                    label = TtsVoiceProfile.BOY_RAFI_DEEP.shortLabel,
-                    selected = selectedProfile == TtsVoiceProfile.BOY_RAFI_DEEP,
-                    accent = VioletPlaying,
-                    onClick = { onSelectProfile(TtsVoiceProfile.BOY_RAFI_DEEP) },
-                    testTag = "instant_voice_mode_rafi_deep",
-                    modifier = Modifier.weight(1f)
-                )
+            // Quick 3-profile locked switcher: 2 Female (Kore, Aoede) | 1 Male (Charon)
+            ClampedFontScale {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    QuickVoiceProfileChip(
+                        label = TtsVoiceProfile.GIRL_PORI_MONI.shortLabel,
+                        selected = selectedProfile == TtsVoiceProfile.GIRL_PORI_MONI,
+                        accent = NeonRoseJannat,
+                        onClick = { onSelectProfile(TtsVoiceProfile.GIRL_PORI_MONI) },
+                        testTag = "instant_voice_mode_pori_moni",
+                        modifier = Modifier.weight(1f)
+                    )
+                    QuickVoiceProfileChip(
+                        label = TtsVoiceProfile.GIRL_TISHA_SOFT.shortLabel,
+                        selected = selectedProfile == TtsVoiceProfile.GIRL_TISHA_SOFT,
+                        accent = VioletPlaying,
+                        onClick = { onSelectProfile(TtsVoiceProfile.GIRL_TISHA_SOFT) },
+                        testTag = "instant_voice_mode_tisha_soft",
+                        modifier = Modifier.weight(1f)
+                    )
+                    QuickVoiceProfileChip(
+                        label = TtsVoiceProfile.BOY_HERO_ALOM.shortLabel,
+                        selected = selectedProfile == TtsVoiceProfile.BOY_HERO_ALOM,
+                        accent = CyanVoice,
+                        onClick = { onSelectProfile(TtsVoiceProfile.BOY_HERO_ALOM) },
+                        testTag = "instant_voice_mode_hero_alom",
+                        modifier = Modifier.weight(1f)
+                    )
+                }
             }
 
             // Concise inline live status / error feedback
@@ -398,7 +423,7 @@ private fun QuickVoiceProfileChip(
             .testTag(testTag)
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.Center
         ) {
@@ -406,14 +431,15 @@ private fun QuickVoiceProfileChip(
                 imageVector = if (selected) Icons.Filled.CheckCircle else Icons.Filled.RadioButtonUnchecked,
                 contentDescription = label,
                 tint = if (selected) accent else MutedText,
-                modifier = Modifier.size(16.dp)
+                modifier = Modifier.size(14.dp)
             )
-            Spacer(modifier = Modifier.width(6.dp))
+            Spacer(modifier = Modifier.width(4.dp))
             Text(
                 text = label,
-                style = MaterialTheme.typography.labelLarge,
+                style = MaterialTheme.typography.labelMedium,
                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                 color = if (selected) accent else MutedText,
+                softWrap = false,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )

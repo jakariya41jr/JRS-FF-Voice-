@@ -527,9 +527,6 @@ fun SettingsScreen(
                             style = MaterialTheme.typography.bodySmall,
                             color = MutedText
                         )
-                        val canTestInjection = isRootGranted ||
-                            activeBackend == ActivePrivilegeBackend.SHIZUKU ||
-                            privilegeModePreference == PrivilegeModePreference.SHIZUKU
                         val testBtnLabel = when {
                             injectionStatus.mode == InjectionMode.STARTING -> "Starting..."
                             injectionStatus.mode == InjectionMode.ACTIVE_AUDIOPOLICY ||
@@ -544,11 +541,7 @@ fun SettingsScreen(
                         ) {
                             OutlinedButton(
                                 onClick = onReProbeAudioRoute,
-                                enabled = !isProbing && (
-                                    isRootGranted ||
-                                        activeBackend == ActivePrivilegeBackend.SHIZUKU ||
-                                        privilegeModePreference == PrivilegeModePreference.SHIZUKU
-                                    ),
+                                enabled = !isProbing,
                                 shape = RoundedCornerShape(10.dp),
                                 modifier = Modifier
                                     .weight(1f)
@@ -573,7 +566,7 @@ fun SettingsScreen(
                             }
                             Button(
                                 onClick = onToggleInjection,
-                                enabled = canTestInjection && injectionStatus.mode != InjectionMode.STARTING,
+                                enabled = injectionStatus.mode != InjectionMode.STARTING,
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = when {
                                         injectionStatus.mode == InjectionMode.ACTIVE_AUDIOPOLICY ||
@@ -722,9 +715,14 @@ fun SettingsScreen(
                 isKeepAliveRunning -> CyanVoice
                 else -> AmberHighlight
             }
+            val keepAliveSubtitle = if (!deviceSnapshot.batteryUnrestricted && deviceSnapshot.isAggressiveOemRom) {
+                "Battery: Optimized (OEM kill risk) • Ping #$keepAliveHeartbeatCount"
+            } else {
+                "Heartbeat #$keepAliveHeartbeatCount • Last: $lastHeartbeatText"
+            }
             CollapsibleSettingsCard(
                 title = "Background Keep-Alive",
-                subtitle = "Heartbeat #$keepAliveHeartbeatCount • Last: $lastHeartbeatText",
+                subtitle = keepAliveSubtitle,
                 icon = Icons.Filled.BatteryChargingFull,
                 iconTint = keepAliveColor,
                 badgeText = keepAliveBadge,
@@ -824,6 +822,33 @@ fun SettingsScreen(
                 }
 
                 if (!deviceSnapshot.batteryUnrestricted) {
+                    if (deviceSnapshot.isAggressiveOemRom) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = AmberHighlight.copy(alpha = 0.12f),
+                            border = BorderStroke(1.dp, AmberHighlight.copy(alpha = 0.55f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("settings_oem_battery_hint_banner")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = "Battery Optimization Exempt: NO (Optimized)",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.Bold,
+                                    color = AmberHighlight
+                                )
+                                Text(
+                                    text = "Xiaomi/POCO/MIUI: App Info → Battery saver → No restrictions + Autostart. iQOO/Vivo (Funtouch OS): Enable High background power usage so voice routing & su stay alive.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MutedText
+                                )
+                            }
+                        }
+                    }
                     Button(
                         onClick = onRequestBatteryExemption,
                         colors = ButtonDefaults.buttonColors(
@@ -841,11 +866,9 @@ fun SettingsScreen(
                             fontWeight = FontWeight.Bold
                         )
                     }
-                }
-
-                if (deviceSnapshot.isAggressiveOemRom) {
+                } else if (deviceSnapshot.isAggressiveOemRom) {
                     Text(
-                        text = "iQOO / Vivo (Funtouch OS) & similar ROMs: enable Autostart + High Background Power Usage for JRS FF Voice & Shizuku so voice routing stays alive.",
+                        text = "iQOO / Vivo (Funtouch OS) & similar ROMs: keep Autostart + High Background Power Usage enabled for JRS FF Voice & Shizuku.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MutedText
                     )

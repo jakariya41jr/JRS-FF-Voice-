@@ -128,8 +128,12 @@ class KeepAliveService : Service() {
         val timeText = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
         _lastHeartbeatText.value = timeText
 
-        val injectorAlive = container.soundEngine.sendHeartbeatCheck()
         val pref = container.privilegeManager.modePreference.value
+        if (pref != PrivilegeModePreference.SHIZUKU && !container.rootChecker.isRootGranted && count == 1L) {
+            container.rootChecker.checkRootAccessWithBackoff(reason = "KeepAlive.heartbeat#1")
+        }
+
+        val injectorAlive = container.soundEngine.sendHeartbeatCheck()
         val needShizukuCheck = pref == PrivilegeModePreference.SHIZUKU ||
             (pref == PrivilegeModePreference.AUTO && !container.rootChecker.isRootGranted)
 

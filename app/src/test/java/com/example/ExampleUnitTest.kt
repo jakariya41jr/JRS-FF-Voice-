@@ -1155,33 +1155,38 @@ class ExampleUnitTest {
 
         assertEquals("Gemini TTS (gemini-3.8-flash-tts)", com.example.tts.GeminiTtsClient.formatEngineLabel("models/gemini-3.8-flash-tts"))
 
-        // Deterministic voice bindings for all 3 profiles (zero drift/rotation)
-        val girl = com.example.tts.TtsVoiceProfile.GIRL_PORI_MONI
-        val boyA = com.example.tts.TtsVoiceProfile.BOY_HERO_ALOM
-        val boyB = com.example.tts.TtsVoiceProfile.BOY_RAFI_DEEP
-        assertEquals("পরি মনি (Girl)", girl.displayName)
-        assertEquals("হিরো আলম (Boy 1)", boyA.displayName)
-        assertEquals("রাফি (Boy 2)", boyB.displayName)
-        assertEquals("Kore", girl.geminiVoiceName)
-        assertEquals("Charon", boyA.geminiVoiceName)
-        assertEquals("Fenrir", boyB.geminiVoiceName)
-        assertEquals(3, setOf(girl.geminiVoiceName, boyA.geminiVoiceName, boyB.geminiVoiceName).size)
+        // Deterministic voice bindings for all 3 profiles: 2 Female (Kore, Aoede) + 1 Male (Charon)
+        val girlA = com.example.tts.TtsVoiceProfile.GIRL_PORI_MONI
+        val girlB = com.example.tts.TtsVoiceProfile.GIRL_TISHA_SOFT
+        val boy = com.example.tts.TtsVoiceProfile.BOY_HERO_ALOM
+        assertEquals(3, com.example.tts.TtsVoiceProfile.entries.size)
+        assertEquals(2, com.example.tts.TtsVoiceProfile.entries.count { it.expectedGender == com.example.tts.VoiceGender.FEMALE })
+        assertEquals(1, com.example.tts.TtsVoiceProfile.entries.count { it.expectedGender == com.example.tts.VoiceGender.MALE })
+        assertEquals("পরি মনি (Girl 1)", girlA.displayName)
+        assertEquals("তিশা (Girl 2)", girlB.displayName)
+        assertEquals("হিরো আলম (Boy)", boy.displayName)
+        assertEquals("Kore", girlA.geminiVoiceName)
+        assertEquals("Aoede", girlB.geminiVoiceName)
+        assertEquals("Charon", boy.geminiVoiceName)
+        assertEquals(3, setOf(girlA.geminiVoiceName, girlB.geminiVoiceName, boy.geminiVoiceName).size)
         repeat(5) {
-            assertEquals("Kore", com.example.tts.TtsVoiceProfile.boundVoiceNameFor(girl))
-            assertEquals("Charon", com.example.tts.TtsVoiceProfile.boundVoiceNameFor(boyA))
-            assertEquals("Fenrir", com.example.tts.TtsVoiceProfile.boundVoiceNameFor(boyB))
+            assertEquals("Kore", com.example.tts.TtsVoiceProfile.boundVoiceNameFor(girlA))
+            assertEquals("Aoede", com.example.tts.TtsVoiceProfile.boundVoiceNameFor(girlB))
+            assertEquals("Charon", com.example.tts.TtsVoiceProfile.boundVoiceNameFor(boy))
         }
-        // Legacy key migration remains deterministic
-        assertEquals(girl, com.example.tts.TtsVoiceProfile.fromKey("girl_jannat"))
-        assertEquals(boyA, com.example.tts.TtsVoiceProfile.fromKey("boy_jakariya"))
-        assertEquals(boyB, com.example.tts.TtsVoiceProfile.fromKey("boy_male_b"))
+        // Legacy key migration remains deterministic & never crosses gender
+        assertEquals(girlA, com.example.tts.TtsVoiceProfile.fromKey("girl_jannat"))
+        assertEquals(girlB, com.example.tts.TtsVoiceProfile.fromKey("girl_maya"))
+        assertEquals(girlB, com.example.tts.TtsVoiceProfile.fromKey("girl_tisha"))
+        assertEquals(boy, com.example.tts.TtsVoiceProfile.fromKey("boy_jakariya"))
+        assertEquals(boy, com.example.tts.TtsVoiceProfile.fromKey("boy_male_b"))
         // Offline TTS fallback pitch & rate remain fixed per profile
-        assertEquals(1.22f, girl.androidFallbackPitch, 0.0001f)
-        assertEquals(1.00f, girl.androidFallbackRate, 0.0001f)
-        assertEquals(0.88f, boyA.androidFallbackPitch, 0.0001f)
-        assertEquals(0.99f, boyA.androidFallbackRate, 0.0001f)
-        assertEquals(0.74f, boyB.androidFallbackPitch, 0.0001f)
-        assertEquals(0.95f, boyB.androidFallbackRate, 0.0001f)
+        assertEquals(1.22f, girlA.androidFallbackPitch, 0.0001f)
+        assertEquals(1.00f, girlA.androidFallbackRate, 0.0001f)
+        assertEquals(1.32f, girlB.androidFallbackPitch, 0.0001f)
+        assertEquals(0.96f, girlB.androidFallbackRate, 0.0001f)
+        assertEquals(0.88f, boy.androidFallbackPitch, 0.0001f)
+        assertEquals(0.99f, boy.androidFallbackRate, 0.0001f)
     }
 
     @Test
@@ -1205,28 +1210,30 @@ class ExampleUnitTest {
 
     @Test
     fun `strict single voice locking enforces gender canonical ids and binding validation`() {
-        val girl = com.example.tts.TtsVoiceProfile.GIRL_PORI_MONI
-        val boyA = com.example.tts.TtsVoiceProfile.BOY_HERO_ALOM
-        val boyB = com.example.tts.TtsVoiceProfile.BOY_RAFI_DEEP
+        val girlA = com.example.tts.TtsVoiceProfile.GIRL_PORI_MONI
+        val girlB = com.example.tts.TtsVoiceProfile.GIRL_TISHA_SOFT
+        val boy = com.example.tts.TtsVoiceProfile.BOY_HERO_ALOM
 
-        assertEquals(com.example.tts.VoiceGender.FEMALE, girl.expectedGender)
-        assertEquals(com.example.tts.VoiceGender.MALE, boyA.expectedGender)
-        assertEquals(com.example.tts.VoiceGender.MALE, boyB.expectedGender)
+        assertEquals(com.example.tts.VoiceGender.FEMALE, girlA.expectedGender)
+        assertEquals(com.example.tts.VoiceGender.FEMALE, girlB.expectedGender)
+        assertEquals(com.example.tts.VoiceGender.MALE, boy.expectedGender)
 
-        assertEquals(girl, com.example.tts.TtsVoiceProfile.canonicalProfileForId("girl_pori_moni"))
-        assertEquals(boyA, com.example.tts.TtsVoiceProfile.canonicalProfileForId("boy_hero_alom"))
-        assertEquals(boyB, com.example.tts.TtsVoiceProfile.canonicalProfileForId("boy_male_b"))
-        assertEquals(girl, com.example.tts.TtsVoiceProfile.canonicalProfileForId("পরি মনি (Girl)"))
+        assertEquals(girlA, com.example.tts.TtsVoiceProfile.canonicalProfileForId("girl_pori_moni"))
+        assertEquals(girlB, com.example.tts.TtsVoiceProfile.canonicalProfileForId("girl_tisha"))
+        assertEquals(girlB, com.example.tts.TtsVoiceProfile.canonicalProfileForId("girl_maya"))
+        assertEquals(boy, com.example.tts.TtsVoiceProfile.canonicalProfileForId("boy_hero_alom"))
+        assertEquals(boy, com.example.tts.TtsVoiceProfile.canonicalProfileForId("boy_male_b"))
+        assertEquals(girlA, com.example.tts.TtsVoiceProfile.canonicalProfileForId("পরি মনি (Girl 1)"))
 
-        assertTrue(com.example.tts.TtsVoiceProfile.isVoiceBindingValid(girl, "Kore"))
-        assertFalse(com.example.tts.TtsVoiceProfile.isVoiceBindingValid(girl, "Charon"))
-        assertFalse(com.example.tts.TtsVoiceProfile.isVoiceBindingValid(girl, "Fenrir"))
-        assertTrue(com.example.tts.TtsVoiceProfile.isVoiceBindingValid(boyA, "Charon"))
-        assertFalse(com.example.tts.TtsVoiceProfile.isVoiceBindingValid(boyA, "Kore"))
-        assertFalse(com.example.tts.TtsVoiceProfile.isVoiceBindingValid(boyA, "Fenrir"))
-        assertTrue(com.example.tts.TtsVoiceProfile.isVoiceBindingValid(boyB, "Fenrir"))
-        assertFalse(com.example.tts.TtsVoiceProfile.isVoiceBindingValid(boyB, "Kore"))
-        assertFalse(com.example.tts.TtsVoiceProfile.isVoiceBindingValid(boyB, "Charon"))
+        assertTrue(com.example.tts.TtsVoiceProfile.isVoiceBindingValid(girlA, "Kore"))
+        assertFalse(com.example.tts.TtsVoiceProfile.isVoiceBindingValid(girlA, "Aoede"))
+        assertFalse(com.example.tts.TtsVoiceProfile.isVoiceBindingValid(girlA, "Charon"))
+        assertTrue(com.example.tts.TtsVoiceProfile.isVoiceBindingValid(girlB, "Aoede"))
+        assertFalse(com.example.tts.TtsVoiceProfile.isVoiceBindingValid(girlB, "Kore"))
+        assertFalse(com.example.tts.TtsVoiceProfile.isVoiceBindingValid(girlB, "Charon"))
+        assertTrue(com.example.tts.TtsVoiceProfile.isVoiceBindingValid(boy, "Charon"))
+        assertFalse(com.example.tts.TtsVoiceProfile.isVoiceBindingValid(boy, "Kore"))
+        assertFalse(com.example.tts.TtsVoiceProfile.isVoiceBindingValid(boy, "Aoede"))
 
         val voices = listOf(
             com.example.tts.TtsAudioCacheBridge.OfflineVoiceDescriptor(
@@ -1238,15 +1245,15 @@ class ExampleUnitTest {
                 features = setOf("gender=male")
             ),
             com.example.tts.TtsAudioCacheBridge.OfflineVoiceDescriptor(
-                name = "bn-bd-x-iom-local",
+                name = "bn-bd-x-bnc-local",
                 language = "bn",
                 country = "BD",
                 isNetworkRequired = false,
                 quality = 450,
-                features = setOf("gender=male")
+                features = setOf("gender=female")
             ),
             com.example.tts.TtsAudioCacheBridge.OfflineVoiceDescriptor(
-                name = "bn-bd-x-bnc-local",
+                name = "bn-bd-x-bnd-local",
                 language = "bn",
                 country = "BD",
                 isNetworkRequired = false,
@@ -1256,30 +1263,30 @@ class ExampleUnitTest {
         )
 
         repeat(5) {
-            val pickedGirl = com.example.tts.TtsAudioCacheBridge.pickLockedOfflineVoiceCandidate(
+            val pickedGirlA = com.example.tts.TtsAudioCacheBridge.pickLockedOfflineVoiceCandidate(
                 candidates = voices,
                 targetLang = "bn",
                 targetCountry = "BD",
-                expectedGender = com.example.tts.VoiceGender.FEMALE
+                expectedGender = com.example.tts.VoiceGender.FEMALE,
+                variantIndex = girlA.offlineVariantIndex
             )
-            assertEquals("bn-bd-x-bnc-local", pickedGirl?.name)
-
-            val pickedBoyA = com.example.tts.TtsAudioCacheBridge.pickLockedOfflineVoiceCandidate(
+            val pickedGirlB = com.example.tts.TtsAudioCacheBridge.pickLockedOfflineVoiceCandidate(
+                candidates = voices,
+                targetLang = "bn",
+                targetCountry = "BD",
+                expectedGender = com.example.tts.VoiceGender.FEMALE,
+                variantIndex = girlB.offlineVariantIndex
+            )
+            val pickedBoy = com.example.tts.TtsAudioCacheBridge.pickLockedOfflineVoiceCandidate(
                 candidates = voices,
                 targetLang = "bn",
                 targetCountry = "BD",
                 expectedGender = com.example.tts.VoiceGender.MALE,
-                variantIndex = boyA.offlineMaleVariantIndex
+                variantIndex = boy.offlineVariantIndex
             )
-            val pickedBoyB = com.example.tts.TtsAudioCacheBridge.pickLockedOfflineVoiceCandidate(
-                candidates = voices,
-                targetLang = "bn",
-                targetCountry = "BD",
-                expectedGender = com.example.tts.VoiceGender.MALE,
-                variantIndex = boyB.offlineMaleVariantIndex
-            )
-            assertEquals("bn-bd-x-bnm-local", pickedBoyA?.name)
-            assertEquals("bn-bd-x-iom-local", pickedBoyB?.name)
+            assertEquals("bn-bd-x-bnc-local", pickedGirlA?.name)
+            assertEquals("bn-bd-x-bnd-local", pickedGirlB?.name)
+            assertEquals("bn-bd-x-bnm-local", pickedBoy?.name)
         }
 
         // Strict opposite-gender rejection: return null if only opposite-gender voices exist
@@ -1299,7 +1306,8 @@ class ExampleUnitTest {
                 candidates = maleOnly,
                 targetLang = "bn",
                 targetCountry = "BD",
-                expectedGender = com.example.tts.VoiceGender.FEMALE
+                expectedGender = com.example.tts.VoiceGender.FEMALE,
+                variantIndex = 0
             )
         )
     }
@@ -1428,5 +1436,75 @@ class ExampleUnitTest {
         assertTrue(com.example.system.DiagnosticLogger.isAggressiveOemRom("vivo", "iQOO", "PD2324F_Funtouch"))
         assertTrue(com.example.system.DiagnosticLogger.isAggressiveOemRom("Xiaomi", "Redmi", "HyperOS"))
         assertFalse(com.example.system.DiagnosticLogger.isAggressiveOemRom("Google", "google", "AP4A.250105.002"))
+    }
+
+    @Test
+    fun `looper fallback policy selects safe strategy and classifies mQueue NPE accurately`() {
+        assertEquals(
+            com.example.audio.LooperInitStrategy.REUSE_MAIN_LOOPER,
+            com.example.audio.LooperFallbackPolicy.chooseStrategy(
+                hasMainLooper = true,
+                hasThreadLooper = true
+            )
+        )
+        assertEquals(
+            com.example.audio.LooperInitStrategy.PREPARE_THREAD_LOOPER,
+            com.example.audio.LooperFallbackPolicy.chooseStrategy(
+                hasMainLooper = true,
+                hasThreadLooper = false
+            )
+        )
+        assertEquals(
+            com.example.audio.LooperInitStrategy.PREPARE_MAIN_LOOPER,
+            com.example.audio.LooperFallbackPolicy.chooseStrategy(
+                hasMainLooper = false,
+                hasThreadLooper = false
+            )
+        )
+        assertEquals(
+            com.example.audio.LooperInitStrategy.PREPARE_MAIN_LOOPER,
+            com.example.audio.LooperFallbackPolicy.chooseStrategy(
+                hasMainLooper = false,
+                hasThreadLooper = true
+            )
+        )
+
+        val pocoAndroid12Error =
+            "systemMain=NullPointerException: Attempt to read from field 'android.os.MessageQueue android.os.Looper.mQueue' on a null object reference in method 'void android.os.Handler.<init>(android.os.Looper, android.os.Handler\$Callback, boolean)'"
+        assertTrue(com.example.audio.LooperFallbackPolicy.isLooperMQueueNpe(pocoAndroid12Error))
+        assertFalse(com.example.audio.LooperFallbackPolicy.isLooperMQueueNpe("Permission denied"))
+
+        val classified = com.example.audio.LooperFallbackPolicy.classifyContextFailure(pocoAndroid12Error)
+        assertTrue(classified.contains("Looper", ignoreCase = true))
+        assertTrue(classified.contains("mQueue", ignoreCase = true))
+
+        val genericClassified = com.example.audio.LooperFallbackPolicy.classifyContextFailure("SecurityException: binder blocked")
+        assertEquals("SELinux/binder denied context access", genericClassified)
+    }
+
+    @Test
+    fun `su readiness backoff policy uses 250ms 500ms 1000ms delays and stops on grant or max attempts`() {
+        assertEquals(3, com.example.system.SuReadinessBackoffPolicy.MAX_ATTEMPTS)
+        assertEquals(250L, com.example.system.SuReadinessBackoffPolicy.delayMsForAttempt(0))
+        assertEquals(250L, com.example.system.SuReadinessBackoffPolicy.delayMsForAttempt(1))
+        assertEquals(500L, com.example.system.SuReadinessBackoffPolicy.delayMsForAttempt(2))
+        assertEquals(1_000L, com.example.system.SuReadinessBackoffPolicy.delayMsForAttempt(3))
+        assertEquals(1_000L, com.example.system.SuReadinessBackoffPolicy.delayMsForAttempt(99))
+
+        assertTrue(com.example.system.SuReadinessBackoffPolicy.shouldRetry(attemptIndexZeroBased = 0, maxAttempts = 3, granted = false))
+        assertTrue(com.example.system.SuReadinessBackoffPolicy.shouldRetry(attemptIndexZeroBased = 1, maxAttempts = 3, granted = false))
+        assertFalse(com.example.system.SuReadinessBackoffPolicy.shouldRetry(attemptIndexZeroBased = 2, maxAttempts = 3, granted = false))
+        assertFalse(com.example.system.SuReadinessBackoffPolicy.shouldRetry(attemptIndexZeroBased = 0, maxAttempts = 3, granted = true))
+        assertFalse(com.example.system.SuReadinessBackoffPolicy.shouldRetry(attemptIndexZeroBased = -1, maxAttempts = 3, granted = false))
+    }
+
+    @Test
+    fun `compact font scale guard clamps extreme accessibility scales while keeping readability`() {
+        assertEquals(1.0f, com.example.ui.theme.clampCompactFontScale(1.0f), 0.0001f)
+        assertEquals(1.15f, com.example.ui.theme.clampCompactFontScale(1.15f), 0.0001f)
+        assertEquals(1.15f, com.example.ui.theme.clampCompactFontScale(1.45f), 0.0001f)
+        assertEquals(1.15f, com.example.ui.theme.clampCompactFontScale(2.0f), 0.0001f)
+        assertEquals(0.85f, com.example.ui.theme.clampCompactFontScale(0.6f), 0.0001f)
+        assertEquals(1.0f, com.example.ui.theme.clampCompactFontScale(Float.NaN), 0.0001f)
     }
 }
