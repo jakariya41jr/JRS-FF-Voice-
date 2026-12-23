@@ -227,17 +227,41 @@ object AppVersionPayloadHelper {
         return "${url}${separator}versionCode=$versionCode&versionName=$safeName"
     }
 
-    fun injectVersionIntoJsonBody(rawBody: String?, versionCode: Int, versionName: String): String? {
+    fun injectVersionIntoJsonBody(
+        rawBody: String?,
+        versionCode: Int,
+        versionName: String,
+        packageName: String = ""
+    ): String? {
         val trimmed = rawBody?.trim().orEmpty()
         if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return rawBody
-        if (trimmed.contains("\"versionCode\"")) return rawBody
 
         val safeName = versionName.trim()
             .replace("\\", "")
             .replace("\"", "")
-        val versionSnippet =
-            "\"versionCode\":$versionCode,\"versionName\":\"$safeName\",\"appVersion\":\"$safeName\""
+        val safePkg = packageName.trim()
+            .replace("\\", "")
+            .replace("\"", "")
 
+        val fields = ArrayList<String>(5)
+        if (!trimmed.contains("\"versionCode\"")) {
+            fields.add("\"versionCode\":$versionCode")
+        }
+        if (!trimmed.contains("\"versionName\"")) {
+            fields.add("\"versionName\":\"$safeName\"")
+        }
+        if (!trimmed.contains("\"appVersion\"")) {
+            fields.add("\"appVersion\":\"$safeName\"")
+        }
+        if (!trimmed.contains("\"app_version\"")) {
+            fields.add("\"app_version\":\"$safeName\"")
+        }
+        if (safePkg.isNotEmpty() && !trimmed.contains("\"package\"")) {
+            fields.add("\"package\":\"$safePkg\"")
+        }
+        if (fields.isEmpty()) return rawBody
+
+        val versionSnippet = fields.joinToString(",")
         val inner = trimmed.substring(1, trimmed.length - 1).trim()
         return if (inner.isEmpty()) {
             "{$versionSnippet}"

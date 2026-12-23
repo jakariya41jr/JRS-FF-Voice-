@@ -604,12 +604,13 @@ Java_com_example_security_NativeSecurityBridge_nativeBuildVerifyPayload(
     const std::string key = jstrToStd(env, jKeyCode);
     const std::string dev = jstrToStd(env, jDeviceHash);
     std::string json;
-    json.reserve(key.size() + dev.size() + 96);
+    json.reserve(key.size() * 2 + dev.size() * 3 + 128);
     json += "{\"" + JRS_OBF("action", 0x22) + "\":\"" + JRS_OBF("verify_key", 0x47) + "\",";
     json += "\"" + JRS_OBF("key", 0x19) + "\":\"" + escapeJson(key) + "\",";
     json += "\"" + JRS_OBF("code", 0x63) + "\":\"" + escapeJson(key) + "\",";
     json += "\"" + JRS_OBF("device_hash", 0x71) + "\":\"" + escapeJson(dev) + "\",";
-    json += "\"" + JRS_OBF("deviceId", 0x2D) + "\":\"" + escapeJson(dev) + "\"}";
+    json += "\"" + JRS_OBF("deviceId", 0x2D) + "\":\"" + escapeJson(dev) + "\",";
+    json += "\"" + JRS_OBF("device_id", 0x39) + "\":\"" + escapeJson(dev) + "\"}";
     return env->NewStringUTF(json.c_str());
 }
 
@@ -621,10 +622,11 @@ Java_com_example_security_NativeSecurityBridge_nativeBuildPublicConfigPayload(
 ) {
     const std::string dev = jstrToStd(env, jDeviceHash);
     std::string json;
-    json.reserve(dev.size() + 96);
+    json.reserve(dev.size() * 3 + 112);
     json += "{\"" + JRS_OBF("action", 0x22) + "\":\"" + JRS_OBF("get_public_config", 0x5C) + "\",";
     json += "\"" + JRS_OBF("device_hash", 0x71) + "\":\"" + escapeJson(dev) + "\",";
-    json += "\"" + JRS_OBF("deviceId", 0x2D) + "\":\"" + escapeJson(dev) + "\"}";
+    json += "\"" + JRS_OBF("deviceId", 0x2D) + "\":\"" + escapeJson(dev) + "\",";
+    json += "\"" + JRS_OBF("device_id", 0x39) + "\":\"" + escapeJson(dev) + "\"}";
     return env->NewStringUTF(json.c_str());
 }
 

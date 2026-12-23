@@ -19,10 +19,9 @@
 # Native JNI Security Bridge (libjrs_core.so)
 # Preserve exact class, enum, method signatures, and native entry points.
 # ---------------------------------------------------------------------------
--keep class com.example.security.NativeSecurityBridge {
+-keep class com.example.security.NativeSecurityBridge { *; }
+-keepclasseswithmembernames,includedescriptorclasses class * {
     native <methods>;
-    public <methods>;
-    public <fields>;
 }
 -keep class com.example.security.SecurityCoreOps { *; }
 -keep class com.example.security.NativeKeyStatus { *; }
@@ -71,13 +70,41 @@
 # ---------------------------------------------------------------------------
 # Serialization, JSON & Auth/Session Models
 # ---------------------------------------------------------------------------
+-keep class com.example.auth.AuthGuard { *; }
+-keep class com.example.auth.SessionManager { *; }
+-keep class com.example.auth.AuthApiClient { *; }
+-keep class com.example.auth.KeyVerifyMapper { *; }
+-keep class com.example.auth.KeyVerifyResult { *; }
+-keep class com.example.auth.KeyVerifyResult$* { *; }
+-keep class com.example.auth.KeyVerifyMessages { *; }
 -keep class com.example.auth.AuthSession { *; }
 -keep class com.example.auth.RemoteRuntimeConfig { *; }
 -keep class com.example.auth.DynamicLinks { *; }
+-keep class com.example.auth.DynamicLinkParser { *; }
 -keep class com.example.auth.ForceUpdateInfo { *; }
+-keep class com.example.auth.ForceUpdateParser { *; }
 -keep class com.example.auth.ForceUpdateController { *; }
+-keep class com.example.auth.AppVersionPayloadHelper { *; }
+-keep class com.example.auth.AppVersionComparator { *; }
+-keep class com.example.auth.DeviceFingerprint { *; }
 -keep class com.example.auth.SessionExpiryDisplay { *; }
 -keep class com.example.auth.SessionExpiryState { *; }
+-keep class com.example.auth.** { *; }
+
+# App HTTP client models & interceptors (and defensive Retrofit/OkHttp rules if referenced)
+-keep class com.example.network.** { *; }
+-keepattributes *Annotation*,Signature,Exceptions
+-keep,allowobfuscation,allowshrinking interface retrofit2.Call
+-keep,allowobfuscation,allowshrinking class retrofit2.Response
+-keep,allowobfuscation,allowshrinking class kotlin.coroutines.Continuation
+-keepclasseswithmembers interface * {
+    @retrofit2.http.* <methods>;
+}
+-keep class retrofit2.** { *; }
+-keep class okhttp3.** { *; }
+-dontwarn retrofit2.**
+-dontwarn okhttp3.**
+-dontwarn okio.**
 
 # Keep kotlinx.serialization companions/serializers if transitively referenced
 -keepattributes RuntimeVisibleAnnotations,AnnotationDefault

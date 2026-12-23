@@ -206,9 +206,11 @@ class AuthApiClient(
             }
 
             val approved = verifyResult as KeyVerifyResult.Success
-            sessionManager.startSession(approved.session, approved.runtimeConfig.copy(validated = false))
-
-            val config = fetchProtectedRuntimeConfig(deviceHash, approved.runtimeConfig)
+            val config = fetchProtectedRuntimeConfig(
+                deviceHash = deviceHash,
+                fallbackDefaults = approved.runtimeConfig,
+                pendingAuthToken = approved.session.token
+            )
             if (config == null) {
                 sessionManager.clearSession(KeyVerifyMessages.NETWORK_ERROR)
                 return@withContext KeyVerifyResult.NetworkError(KeyVerifyMessages.NETWORK_ERROR)
@@ -219,7 +221,10 @@ class AuthApiClient(
                 return@withContext KeyVerifyResult.Rejected(reason, shouldClearSavedKey = true)
             }
 
-            sessionManager.startSession(approved.session, config)
+            if (!sessionManager.startSession(approved.session, config)) {
+                val reason = sessionManager.sessionNotice.value ?: KeyVerifyMessages.INVALID_KEY
+                return@withContext KeyVerifyResult.Rejected(reason, shouldClearSavedKey = true)
+            }
             KeyVerifyResult.Success(approved.session, config)
         }
 
@@ -268,15 +273,22 @@ class AuthApiClient(
             }
             is KeyVerifyResult.NetworkError -> verifyResult
             is KeyVerifyResult.Success -> {
-                val config = fetchProtectedRuntimeConfig(current.deviceId, verifyResult.runtimeConfig)
-                    ?: return@withContext KeyVerifyResult.NetworkError(KeyVerifyMessages.NETWORK_ERROR)
+                val config = fetchProtectedRuntimeConfig(
+                    deviceHash = current.deviceId,
+                    fallbackDefaults = verifyResult.runtimeConfig,
+                    pendingAuthToken = null
+                ) ?: return@withContext KeyVerifyResult.NetworkError(KeyVerifyMessages.NETWORK_ERROR)
                 if (!config.validated || config.banned) {
                     val reason = if (config.banned) KeyVerifyMessages.DEVICE_BANNED else KeyVerifyMessages.SESSION_EXPIRED_LOGIN_REQUIRED
                     sessionManager.clearSession(reason)
                     KeyVerifyResult.Rejected(reason, shouldClearSavedKey = true)
                 } else {
-                    sessionManager.startSession(verifyResult.session, config)
-                    KeyVerifyResult.Success(verifyResult.session, config)
+                    if (!sessionManager.startSession(verifyResult.session, config)) {
+                        val reason = sessionManager.sessionNotice.value ?: KeyVerifyMessages.SESSION_EXPIRED_LOGIN_REQUIRED
+                        KeyVerifyResult.Rejected(reason, shouldClearSavedKey = true)
+                    } else {
+                        KeyVerifyResult.Success(verifyResult.session, config)
+                    }
                 }
             }
         }
@@ -284,16 +296,26 @@ class AuthApiClient(
 
     private fun fetchProtectedRuntimeConfig(
         deviceHash: String,
-        fallbackDefaults: RemoteRuntimeConfig
+        fallbackDefaults: RemoteRuntimeConfig,
+        pendingAuthToken: String? = null
     ): RemoteRuntimeConfig? {
         return try {
             val payload = coreOps.buildPublicConfigPayload(deviceHash)
+            val preCommitHeaders = if (!pendingAuthToken.isNullOrBlank()) {
+                mapOf(
+                    "Authorization" to "Bearer $pendingAuthToken",
+                    "X-Auth-Token" to pendingAuthToken
+                )
+            } else {
+                emptyMap()
+            }
             val response = executor.execute(
                 ApiRequest(
                     url = BackendConfig.publicConfigEndpoint,
                     method = "POST",
+                    headers = preCommitHeaders,
                     body = payload,
-                    requiresAuthToken = true,
+                    requiresAuthToken = pendingAuthToken.isNullOrBlank(),
                     deviceId = deviceHash
                 )
             )

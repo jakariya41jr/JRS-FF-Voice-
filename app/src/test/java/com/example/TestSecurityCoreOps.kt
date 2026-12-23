@@ -38,11 +38,11 @@ internal class TestSecurityCoreOps : SecurityCoreOps {
     }
 
     override fun buildVerifyPayload(keyCode: String, deviceHash: String): String {
-        return """{"action":"verify_key","key":"$keyCode","deviceId":"$deviceHash"}"""
+        return """{"action":"verify_key","key":"$keyCode","code":"$keyCode","device_hash":"$deviceHash","deviceId":"$deviceHash","device_id":"$deviceHash"}"""
     }
 
     override fun buildPublicConfigPayload(deviceHash: String): String {
-        return """{"action":"get_public_config","deviceId":"$deviceHash"}"""
+        return """{"action":"get_public_config","device_hash":"$deviceHash","deviceId":"$deviceHash","device_id":"$deviceHash"}"""
     }
 
     override fun buildHeaders(deviceId: String, requiresAuth: Boolean, nowMillis: Long): Map<String, String>? {

@@ -43,15 +43,19 @@ interface NetworkChain {
  */
 class AppVersionInterceptor(
     private val versionCode: Int = BuildConfig.VERSION_CODE,
-    private val versionName: String = BuildConfig.VERSION_NAME
+    private val versionName: String = BuildConfig.VERSION_NAME,
+    private val packageName: String = BuildConfig.APPLICATION_ID
 ) : NetworkInterceptor {
     override fun intercept(chain: NetworkChain): ApiResponse {
         val original = chain.request()
-        val updatedHeaders = LinkedHashMap<String, String>(original.headers.size + 3)
+        val updatedHeaders = LinkedHashMap<String, String>(original.headers.size + 4)
         updatedHeaders.putAll(original.headers)
         updatedHeaders["X-App-Version-Code"] = versionCode.toString()
         updatedHeaders["X-App-Version-Name"] = versionName
         updatedHeaders["X-App-Platform"] = "android"
+        if (packageName.isNotBlank()) {
+            updatedHeaders["X-App-Package"] = packageName
+        }
 
         val updatedUrl = if (original.method.equals("GET", ignoreCase = true)) {
             AppVersionPayloadHelper.appendVersionQueryParams(original.url, versionCode, versionName)
@@ -60,7 +64,12 @@ class AppVersionInterceptor(
         }
 
         val updatedBody = if (!original.method.equals("GET", ignoreCase = true)) {
-            AppVersionPayloadHelper.injectVersionIntoJsonBody(original.body, versionCode, versionName)
+            AppVersionPayloadHelper.injectVersionIntoJsonBody(
+                rawBody = original.body,
+                versionCode = versionCode,
+                versionName = versionName,
+                packageName = packageName
+            )
         } else {
             original.body
         }

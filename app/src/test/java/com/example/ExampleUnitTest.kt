@@ -1692,6 +1692,84 @@ class ExampleUnitTest {
         assertEquals(com.example.auth.SessionExpiryState.EXPIRED, display.state)
         assertEquals("Integrity Failed", display.headline)
     }
+
+    @Test
+    fun `login payload keeps key device_id package app_version and auth routing works without signature pinning`() {
+        val ops = TestSecurityCoreOps()
+        assertFalse(ops.isSignaturePinned())
+        val sessionManager = com.example.auth.SessionManager(coreOps = ops)
+        assertTrue(sessionManager.verifyAppIntegrity(context = null, allowDebuggable = false).isOk)
+
+        val rawPayload = ops.buildVerifyPayload("JRS-KEY-1234", "dev_hash_xyz")
+        val req = com.example.network.ApiRequest(
+            url = "https://example.invalid/api/index",
+            method = "POST",
+            body = rawPayload,
+            requiresAuthToken = false,
+            deviceId = "dev_hash_xyz"
+        )
+        var forwardedBody = ""
+        var forwardedPackageHeader: String? = null
+        val chain = com.example.network.RealNetworkChain(
+            interceptors = listOf(
+                com.example.network.AppVersionInterceptor(
+                    versionCode = 4,
+                    versionName = "2.1.2",
+                    packageName = "com.jrs.ffvoice"
+                ),
+                com.example.network.AuthTokenInterceptor(sessionManager, ops)
+            ),
+            index = 0,
+            request = req
+        ) { forwarded ->
+            forwardedBody = forwarded.body.orEmpty()
+            forwardedPackageHeader = forwarded.headers["X-App-Package"]
+            com.example.network.ApiResponse(httpCode = 200, body = """{"ok":true,"valid":true,"token":"tok_ok"}""")
+        }
+
+        val resp = chain.proceed(req)
+        assertEquals(200, resp.httpCode)
+        assertEquals("com.jrs.ffvoice", forwardedPackageHeader)
+        assertTrue(forwardedBody.contains("\"action\":\"verify_key\""))
+        assertTrue(forwardedBody.contains("\"key\":\"JRS-KEY-1234\""))
+        assertTrue(forwardedBody.contains("\"code\":\"JRS-KEY-1234\""))
+        assertTrue(forwardedBody.contains("\"device_hash\":\"dev_hash_xyz\""))
+        assertTrue(forwardedBody.contains("\"deviceId\":\"dev_hash_xyz\""))
+        assertTrue(forwardedBody.contains("\"device_id\":\"dev_hash_xyz\""))
+        assertTrue(forwardedBody.contains("\"package\":\"com.jrs.ffvoice\""))
+        assertTrue(forwardedBody.contains("\"app_version\":\"2.1.2\""))
+        assertTrue(forwardedBody.contains("\"appVersion\":\"2.1.2\""))
+        assertTrue(forwardedBody.contains("\"versionName\":\"2.1.2\""))
+        assertTrue(forwardedBody.contains("\"versionCode\":4"))
+
+        // Second pass does not duplicate already-present fields
+        val idempotent = com.example.auth.AppVersionPayloadHelper.injectVersionIntoJsonBody(
+            rawBody = forwardedBody,
+            versionCode = 4,
+            versionName = "2.1.2",
+            packageName = "com.jrs.ffvoice"
+        )!!
+        assertEquals(forwardedBody, idempotent)
+
+        // Response parser preserves token, durationHours, maxDevices, and device hash
+        val now = System.currentTimeMillis()
+        val parsed = com.example.auth.KeyVerifyMapper.evaluateRawResponse(
+            httpCode = resp.httpCode,
+            rawBody = """{"ok":true,"valid":true,"token":"tok_ok","durationHours":12,"maxDevices":2}""",
+            fallbackCredential = "JRS-KEY-1234",
+            deviceHash = "dev_hash_xyz",
+            nowMillis = now,
+            ops = ops
+        )
+        assertTrue(parsed is com.example.auth.KeyVerifyResult.Success)
+        val ok = parsed as com.example.auth.KeyVerifyResult.Success
+        assertEquals("tok_ok", ok.session.token)
+        assertEquals("dev_hash_xyz", ok.session.deviceId)
+        assertEquals(12, ok.session.durationHours)
+        assertEquals(2, ok.session.maxDevices)
+        assertTrue(sessionManager.startSession(ok.session, ok.runtimeConfig, nowMillis = now))
+        assertTrue(com.example.auth.AuthGuard(sessionManager).hasValidAccess())
+    }
 }
 
 
