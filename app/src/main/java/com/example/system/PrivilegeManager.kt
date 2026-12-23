@@ -49,13 +49,19 @@ data class ShizukuServiceStatus(
     val isRunning: Boolean = false,
     val isPermissionGranted: Boolean = false,
     val isPermissionExplicitlyDenied: Boolean = false,
+    val isBinderDead: Boolean = false,
     val shizukuUid: Int? = null
 ) {
     val serviceStatusLabel: String
-        get() = if (isRunning) "Running" else "Not Running"
+        get() = when {
+            isRunning -> "Running"
+            isBinderDead -> "Binder Died"
+            else -> "Stopped"
+        }
 
     val permissionStatusLabel: String
         get() = when {
+            isBinderDead && !isRunning -> "Binder Died — Tap to Retry"
             !isRunning -> "Service Stopped"
             isPermissionGranted -> "Permission Granted"
             isPermissionExplicitlyDenied -> "Permission Denied"
@@ -246,8 +252,10 @@ class PrivilegeManager(
             isRunning = false,
             isPermissionGranted = false,
             isPermissionExplicitlyDenied = false,
+            isBinderDead = true,
             shizukuUid = null
         )
+        _shizukuRebindState.value = "Binder Died — Rebinding..."
         DiagnosticLogger.warn("SHIZUKU", "Shizuku binder died (possible OEM background kill)")
         recomputeActiveBackend()
         scheduleAutoRebind("Binder dead")
@@ -393,10 +401,12 @@ class PrivilegeManager(
         val running = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
         if (!running) {
             shellService = null
+            val wasBinderDead = _shizukuStatus.value.isBinderDead
             _shizukuStatus.value = ShizukuServiceStatus(
                 isRunning = false,
                 isPermissionGranted = false,
                 isPermissionExplicitlyDenied = false,
+                isBinderDead = wasBinderDead,
                 shizukuUid = null
             )
             return
@@ -412,8 +422,21 @@ class PrivilegeManager(
             isRunning = true,
             isPermissionGranted = granted,
             isPermissionExplicitlyDenied = if (granted) false else prevDenied,
+            isBinderDead = false,
             shizukuUid = uid
         )
+    }
+
+    /**
+     * Resets exhausted auto-rebind attempts when returning to the foreground so
+     * OEM background kills never leave Shizuku permanently stuck in a dead state.
+     */
+    fun onForegroundReturn() {
+        if (disposed.get()) return
+        if (rebindAttempts.get() >= ShizukuRebindBackoffPolicy.MAX_AUTO_REBIND_ATTEMPTS) {
+            rebindAttempts.set(0)
+        }
+        refreshShizukuStatusPassively()
     }
 
     fun requestShizukuPermission(): ShizukuPermissionTriggerResult {
@@ -589,11 +612,12 @@ class PrivilegeManager(
             val lines = out.lines().map { it.trim() }.filter { it.isNotEmpty() }
             val uid = lines.firstOrNull() ?: "2000"
             val selinux = lines.getOrNull(1)?.let { RootAudioParser.parseSelinuxMode(it) } ?: "Unknown"
-            val msg = "Shizuku Shell Active (uid=$uid, SELinux=$selinux)"
+            val vcNote = if (uid == "0") "Root IPC ready" else "OS blocks non-root VC mic injection"
+            val msg = "Shizuku IPC Active (uid=$uid, SELinux=$selinux • $vcNote)"
             DiagnosticLogger.ok("SHIZUKU", "Re-probe OK: $msg")
             true to msg
         } else {
-            val msg = "Shizuku Shell probe failed: ${out.trim().ifEmpty { "code=$code" }}"
+            val msg = "Shizuku IPC probe failed: ${out.trim().ifEmpty { "code=$code" }}"
             DiagnosticLogger.warn("SHIZUKU", msg)
             false to msg
         }
@@ -611,8 +635,12 @@ class PrivilegeManager(
         val attempt = rebindAttempts.incrementAndGet()
         if (attempt > ShizukuRebindBackoffPolicy.MAX_AUTO_REBIND_ATTEMPTS) {
             _isRebindingShizuku.value = false
-            _shizukuRebindState.value = "Disconnected — Tap to Retry"
-            DiagnosticLogger.warn("SHIZUKU", "Auto-rebind paused after $attempt attempts ($reason)")
+            _shizukuRebindState.value = if (_shizukuStatus.value.isBinderDead) {
+                "Binder Died — Tap to Retry"
+            } else {
+                "Stopped — Tap to Retry"
+            }
+            DiagnosticLogger.warn("SHIZUKU", "Auto-rebind paused after $attempt attempts ($reason) — will retry on foreground return")
             return
         }
 
@@ -643,8 +671,12 @@ class PrivilegeManager(
                 rebindJob = null
                 scheduleAutoRebind("Retry after $reason")
             } else {
-                _shizukuRebindState.value = "Disconnected — Tap to Retry"
-                DiagnosticLogger.warn("SHIZUKU", "Auto-rebind exhausted — awaiting manual Tap to Retry")
+                _shizukuRebindState.value = if (_shizukuStatus.value.isBinderDead) {
+                    "Binder Died — Tap to Retry"
+                } else {
+                    "Stopped — Tap to Retry"
+                }
+                DiagnosticLogger.warn("SHIZUKU", "Auto-rebind exhausted — awaiting manual Tap to Retry or foreground return")
             }
         }
     }

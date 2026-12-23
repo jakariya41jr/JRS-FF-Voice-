@@ -1507,4 +1507,100 @@ class ExampleUnitTest {
         assertEquals(0.85f, com.example.ui.theme.clampCompactFontScale(0.6f), 0.0001f)
         assertEquals(1.0f, com.example.ui.theme.clampCompactFontScale(Float.NaN), 0.0001f)
     }
+
+    @Test
+    fun `root audio parser resolveRouteMode prevents false positives when binder audioService apkPath or tinyplay missing`() {
+        // Complete requirements -> ROOT_AUDIOPOLICY
+        assertEquals(
+            com.example.system.VoiceChatRouteMode.ROOT_AUDIOPOLICY,
+            com.example.system.RootAudioParser.resolveRouteMode(
+                appProcessReady = true,
+                apkPathPresent = true,
+                binderReady = true,
+                audioServiceReady = true,
+                loopbackCardIndex = null,
+                tinyplayAvailable = false
+            )
+        )
+
+        // Missing binder -> must NOT report ROOT_AUDIOPOLICY
+        assertEquals(
+            com.example.system.VoiceChatRouteMode.SPEAKER_FALLBACK,
+            com.example.system.RootAudioParser.resolveRouteMode(
+                appProcessReady = true,
+                apkPathPresent = true,
+                binderReady = false,
+                audioServiceReady = true,
+                loopbackCardIndex = null,
+                tinyplayAvailable = false
+            )
+        )
+
+        // Missing AudioService -> must NOT report ROOT_AUDIOPOLICY
+        assertEquals(
+            com.example.system.VoiceChatRouteMode.SPEAKER_FALLBACK,
+            com.example.system.RootAudioParser.resolveRouteMode(
+                appProcessReady = true,
+                apkPathPresent = true,
+                binderReady = true,
+                audioServiceReady = false,
+                loopbackCardIndex = null,
+                tinyplayAvailable = false
+            )
+        )
+
+        // Missing apkPath -> falls back to ALSA_LOOPBACK only when both card and tinyplay exist
+        assertEquals(
+            com.example.system.VoiceChatRouteMode.ALSA_LOOPBACK,
+            com.example.system.RootAudioParser.resolveRouteMode(
+                appProcessReady = true,
+                apkPathPresent = false,
+                binderReady = true,
+                audioServiceReady = true,
+                loopbackCardIndex = 2,
+                tinyplayAvailable = true
+            )
+        )
+
+        // Loopback card present without tinyplay -> SPEAKER_FALLBACK (no false positive)
+        assertEquals(
+            com.example.system.VoiceChatRouteMode.SPEAKER_FALLBACK,
+            com.example.system.RootAudioParser.resolveRouteMode(
+                appProcessReady = false,
+                apkPathPresent = true,
+                binderReady = false,
+                audioServiceReady = false,
+                loopbackCardIndex = 2,
+                tinyplayAvailable = false
+            )
+        )
+    }
+
+    @Test
+    fun `shizuku service status exposes exact Running Binder Died and Stopped labels`() {
+        val running = com.example.system.ShizukuServiceStatus(
+            isRunning = true,
+            isPermissionGranted = true,
+            isBinderDead = false
+        )
+        assertEquals("Running", running.serviceStatusLabel)
+        assertEquals("Permission Granted", running.permissionStatusLabel)
+
+        val binderDied = com.example.system.ShizukuServiceStatus(
+            isRunning = false,
+            isPermissionGranted = false,
+            isBinderDead = true
+        )
+        assertEquals("Binder Died", binderDied.serviceStatusLabel)
+        assertEquals("Binder Died — Tap to Retry", binderDied.permissionStatusLabel)
+
+        val stopped = com.example.system.ShizukuServiceStatus(
+            isRunning = false,
+            isPermissionGranted = false,
+            isBinderDead = false
+        )
+        assertEquals("Stopped", stopped.serviceStatusLabel)
+        assertEquals("Service Stopped", stopped.permissionStatusLabel)
+    }
 }
+

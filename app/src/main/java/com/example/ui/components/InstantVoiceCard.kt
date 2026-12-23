@@ -148,8 +148,8 @@ fun InstantVoiceCard(
                         )
                     )
                 )
-                .padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+                .padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             // Header row + compact auto-detected engine badge (clickable to open Settings AI card)
             Row(
@@ -185,7 +185,7 @@ fun InstantVoiceCard(
                         color = badgeColor.copy(alpha = 0.14f),
                         border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.55f)),
                         modifier = Modifier
-                            .widthIn(max = 172.dp)
+                            .widthIn(max = 152.dp)
                             .clip(RoundedCornerShape(8.dp))
                             .clickable(onClick = onOpenAiSettings)
                             .testTag("instant_voice_engine_badge")
@@ -279,11 +279,11 @@ fun InstantVoiceCard(
                                 Color(0xFF0A1014)
                             }
                         ),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
                             .wrapContentWidth()
-                            .heightIn(min = 52.dp)
+                            .heightIn(min = 48.dp)
                             .pressScale(playInteraction)
                             .testTag("instant_voice_play_button")
                     ) {

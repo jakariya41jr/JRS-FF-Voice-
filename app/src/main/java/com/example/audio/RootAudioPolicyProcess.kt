@@ -181,7 +181,10 @@ object RootAudioPolicyProcess {
         val resolved = runCatching { Looper.myLooper() }.getOrNull()
             ?: runCatching { Looper.getMainLooper() }.getOrNull()
 
-        if (resolved != null) {
+        // On Android 12+ (S+), isolate AudioPolicy callbacks on a dedicated HandlerThread so
+        // they never collide with systemMain's Looper on OEM ROMs (MIUI/POCO/HyperOS).
+        val preferDedicatedWorker = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+        if (resolved != null && !preferDedicatedWorker) {
             return PreparedLooperHandle(
                 looper = resolved,
                 handlerThread = null,
@@ -189,22 +192,32 @@ object RootAudioPolicyProcess {
             )
         }
 
-        // Last-resort dedicated HandlerThread with a guaranteed prepared Looper
+        // Dedicated HandlerThread with a guaranteed prepared Looper
         return try {
             val ht = HandlerThread("JrsAudioPolicyLooper", Process.THREAD_PRIORITY_AUDIO).apply {
                 start()
             }
-            PreparedLooperHandle(
-                looper = ht.looper,
-                handlerThread = ht,
-                strategyUsed = LooperInitStrategy.START_HANDLER_THREAD.name
-            )
+            val workerLooper = ht.looper
+            if (workerLooper != null) {
+                PreparedLooperHandle(
+                    looper = workerLooper,
+                    handlerThread = ht,
+                    strategyUsed = "${LooperInitStrategy.START_HANDLER_THREAD.name}_$strategyLabel"
+                )
+            } else {
+                runCatching { ht.quitSafely() }
+                PreparedLooperHandle(
+                    looper = resolved,
+                    handlerThread = null,
+                    strategyUsed = strategyLabel
+                )
+            }
         } catch (t: Throwable) {
             emitLine("LOG:HandlerThread fallback failed (${formatThrowable(t)})")
             PreparedLooperHandle(
-                looper = null,
+                looper = resolved,
                 handlerThread = null,
-                strategyUsed = "NO_LOOPER"
+                strategyUsed = if (resolved != null) strategyLabel else "NO_LOOPER"
             )
         }
     }
@@ -412,11 +425,13 @@ object RootAudioPolicyProcess {
             context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         } catch (t: Throwable) {
             emitLine("FAILED:AudioManager unavailable (${formatThrowable(t)})")
+            runCatching { looperHandle.handlerThread?.quitSafely() }
             System.exit(1)
             return
         }
         if (audioManager == null) {
             emitLine("FAILED:AudioManager returned null (${resolved.source})")
+            runCatching { looperHandle.handlerThread?.quitSafely() }
             System.exit(1)
             return
         }

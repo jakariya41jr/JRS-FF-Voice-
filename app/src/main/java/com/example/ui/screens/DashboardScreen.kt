@@ -503,7 +503,7 @@ private fun TopBarSection(
         ActivePrivilegeBackend.ROOT -> "ROOT OK"
         ActivePrivilegeBackend.SHIZUKU -> "SHIZUKU"
         ActivePrivilegeBackend.CHECKING -> "CHECKING"
-        ActivePrivilegeBackend.NONE -> "NON-ROOT"
+        ActivePrivilegeBackend.NONE -> "FALLBACK"
     }
 
     Surface(
@@ -515,7 +515,7 @@ private fun TopBarSection(
             modifier = Modifier
                 .fillMaxWidth()
                 .statusBarsPadding()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
+                .padding(horizontal = 14.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
@@ -540,27 +540,32 @@ private fun TopBarSection(
                         overflow = TextOverflow.Ellipsis
                     )
 
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = badgeColor.copy(alpha = 0.16f),
-                        border = BorderStroke(1.dp, badgeColor),
-                        modifier = Modifier
-                            .pressScale(badgeInteraction, pressedScale = 0.93f)
-                            .clip(RoundedCornerShape(8.dp))
-                            .clickable(
-                                interactionSource = badgeInteraction,
-                                indication = androidx.compose.material3.ripple(),
-                                onClick = onRetryRoot
+                    ClampedFontScale {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = badgeColor.copy(alpha = 0.16f),
+                            border = BorderStroke(1.dp, badgeColor),
+                            modifier = Modifier
+                                .pressScale(badgeInteraction, pressedScale = 0.93f)
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable(
+                                    interactionSource = badgeInteraction,
+                                    indication = androidx.compose.material3.ripple(),
+                                    onClick = onRetryRoot
+                                )
+                                .testTag("root_status_badge")
+                        ) {
+                            Text(
+                                text = badgeText,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = badgeColor,
+                                softWrap = false,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                             )
-                            .testTag("root_status_badge")
-                    ) {
-                        Text(
-                            text = badgeText,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = badgeColor,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                        )
+                        }
                     }
                 }
             }
@@ -874,213 +879,298 @@ private fun ControlDeckCard(
         }
     }
 
-    Surface(
-        shape = RoundedCornerShape(20.dp),
-        color = MutedSurface,
-        border = BorderStroke(1.dp, MutedBorder),
+    val compactStatusLabel = when (routeState) {
+        AudioRouteState.PLAYING_SOUNDBOARD -> playingCardTitle ?: "Playing"
+        AudioRouteState.MY_VOICE_ON -> "Mic Live"
+        AudioRouteState.IDLE_MIC_BLOCKED -> "Idle"
+    }
+    val backendMiniLabel = when (activeBackend) {
+        ActivePrivilegeBackend.ROOT -> "ROOT OK"
+        ActivePrivilegeBackend.SHIZUKU -> "SHIZUKU"
+        ActivePrivilegeBackend.CHECKING -> "CHECK"
+        ActivePrivilegeBackend.NONE -> "FALLBACK"
+    }
+    val backendMiniColor = when (activeBackend) {
+        ActivePrivilegeBackend.ROOT -> EmeraldActive
+        ActivePrivilegeBackend.SHIZUKU -> VioletPlaying
+        ActivePrivilegeBackend.CHECKING -> AmberHighlight
+        ActivePrivilegeBackend.NONE -> CyanVoice
+    }
+    val injToggleBorder = when (injectionStatus.mode) {
+        InjectionMode.ACTIVE_AUDIOPOLICY, InjectionMode.ACTIVE_ALSA_LOOPBACK -> EmeraldActive
+        InjectionMode.STARTING, InjectionMode.SPEAKER_FALLBACK -> AmberHighlight
+        InjectionMode.FAILED -> SoftRedStop
+        InjectionMode.OFF -> MutedBorder
+    }
+    val injToggleTitle = when (injectionStatus.mode) {
+        InjectionMode.ACTIVE_AUDIOPOLICY, InjectionMode.ACTIVE_ALSA_LOOPBACK -> "Injection: ON"
+        InjectionMode.STARTING -> "Starting..."
+        InjectionMode.SPEAKER_FALLBACK -> "Fallback • Retry"
+        InjectionMode.FAILED -> "Retry Injection"
+        InjectionMode.OFF -> if (isRootGranted) "Injection: OFF" else "Start Injection"
+    }
+    val injToggleSub = when (injectionStatus.mode) {
+        InjectionMode.ACTIVE_AUDIOPOLICY -> "AudioPolicy"
+        InjectionMode.ACTIVE_ALSA_LOOPBACK -> "ALSA Loop"
+        InjectionMode.STARTING -> "Binding route"
+        InjectionMode.SPEAKER_FALLBACK -> "Speaker mode"
+        InjectionMode.FAILED -> "Tap to reset"
+        InjectionMode.OFF -> if (isRootGranted) "Tap to enable" else "Tap to probe"
+    }
+
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .animateContentSize(animationSpec = tween(180))
+            .animateContentSize(animationSpec = tween(160)),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+        // Cards 1 & 2: Idle/Mic Status + Injection Toggle side-by-side
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            // Card 1: Idle / Mic Status
             Surface(
-                shape = RoundedCornerShape(12.dp),
+                shape = RoundedCornerShape(14.dp),
                 color = statusBg,
                 border = BorderStroke(1.dp, statusBorder),
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 58.dp)
             ) {
-                Column(modifier = Modifier.padding(12.dp)) {
-                    AnimatedContent(
-                        targetState = routeState to statusText,
-                        transitionSpec = {
-                            fadeIn(tween(150)).togetherWith(fadeOut(tween(120)))
-                        },
-                        label = "route_status_content"
-                    ) { (state, labelText) ->
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                ClampedFontScale {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
                             Icon(
-                                imageVector = when (state) {
+                                imageVector = when (routeState) {
                                     AudioRouteState.PLAYING_SOUNDBOARD -> Icons.Filled.GraphicEq
                                     AudioRouteState.MY_VOICE_ON -> Icons.Filled.Mic
                                     AudioRouteState.IDLE_MIC_BLOCKED -> Icons.Filled.MicOff
                                 },
-                                contentDescription = labelText,
+                                contentDescription = statusText,
                                 tint = statusColor,
-                                modifier = Modifier.size(18.dp)
+                                modifier = Modifier.size(16.dp)
                             )
-                            Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = labelText,
+                                text = compactStatusLabel,
                                 style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
                                 color = statusColor,
+                                softWrap = false,
                                 maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
                             )
                         }
-                    }
 
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Text(
-                        text = injectionStatus.label,
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = injBadgeColor,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.testTag("injection_status_badge")
-                    )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(5.dp),
+                                color = backendMiniColor.copy(alpha = 0.16f),
+                                border = BorderStroke(0.75.dp, backendMiniColor.copy(alpha = 0.7f))
+                            ) {
+                                Text(
+                                    text = backendMiniLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = backendMiniColor,
+                                    softWrap = false,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                )
+                            }
+                            Text(
+                                text = injectionStatus.label,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = injBadgeColor,
+                                softWrap = false,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("injection_status_badge")
+                            )
+                        }
 
-                    if (!injectionStatus.diagnosticReason.isNullOrBlank()) {
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Text(
-                            text = injectionStatus.diagnosticReason,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (injectionStatus.mode == InjectionMode.FAILED) SoftRedStop else MutedText,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-
-                    AnimatedVisibility(
-                        visible = routeState == AudioRouteState.PLAYING_SOUNDBOARD,
-                        enter = fadeIn(tween(150)) + expandVertically(tween(160)),
-                        exit = fadeOut(tween(120)) + shrinkVertically(tween(140))
-                    ) {
-                        Column {
-                            Spacer(modifier = Modifier.height(8.dp))
+                        AnimatedVisibility(
+                            visible = routeState == AudioRouteState.PLAYING_SOUNDBOARD,
+                            enter = fadeIn(tween(150)) + expandVertically(tween(160)),
+                            exit = fadeOut(tween(120)) + shrinkVertically(tween(140))
+                        ) {
                             LinearProgressIndicator(
                                 progress = { playbackProgress },
                                 color = VioletPlaying,
                                 trackColor = MutedBorder,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(6.dp)
-                                    .clip(RoundedCornerShape(3.dp))
+                                    .height(4.dp)
+                                    .clip(RoundedCornerShape(2.dp))
                             )
                         }
                     }
                 }
             }
 
-            // Dedicated Injection: OFF / ON / Fallback / Retry-Reset toggle button
-            ClampedFontScale {
-                Button(
-                    onClick = onToggleInjection,
-                    interactionSource = injectionInteraction,
-                    enabled = injectionStatus.mode != InjectionMode.STARTING,
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = injBtnBg,
-                        contentColor = injBtnContent,
-                        disabledContainerColor = MutedCard.copy(alpha = 0.5f),
-                        disabledContentColor = MutedText
-                    ),
-                    border = BorderStroke(
-                        1.dp,
-                        when (injectionStatus.mode) {
-                            InjectionMode.ACTIVE_AUDIOPOLICY, InjectionMode.ACTIVE_ALSA_LOOPBACK -> EmeraldActive
-                            InjectionMode.STARTING, InjectionMode.SPEAKER_FALLBACK -> AmberHighlight
-                            InjectionMode.FAILED -> SoftRedStop
-                            InjectionMode.OFF -> MutedBorder
-                        }
-                    ),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 50.dp)
-                        .pressScale(injectionInteraction)
-                        .testTag("injection_toggle_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.GraphicEq,
-                        contentDescription = "Free Fire Voice Injection",
-                        modifier = Modifier.size(18.dp)
+            // Card 2: Injection Toggle
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = injBtnBg,
+                border = BorderStroke(1.dp, injToggleBorder),
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 58.dp)
+                    .pressScale(injectionInteraction)
+                    .clip(RoundedCornerShape(14.dp))
+                    .clickable(
+                        interactionSource = injectionInteraction,
+                        indication = androidx.compose.material3.ripple(),
+                        enabled = injectionStatus.mode != InjectionMode.STARTING,
+                        onClick = onToggleInjection
                     )
-                    Spacer(modifier = Modifier.width(6.dp))
+                    .testTag("injection_toggle_button")
+            ) {
+                ClampedFontScale {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(7.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.GraphicEq,
+                            contentDescription = "Free Fire Voice Injection",
+                            tint = injBtnContent,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(1.dp)
+                        ) {
+                            Text(
+                                text = injToggleTitle,
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = injBtnContent,
+                                softWrap = false,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = injToggleSub,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = injBtnContent.copy(alpha = 0.8f),
+                                softWrap = false,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!injectionStatus.diagnosticReason.isNullOrBlank()) {
+            Text(
+                text = injectionStatus.diagnosticReason,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (injectionStatus.mode == InjectionMode.FAILED) SoftRedStop else MutedText,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = 4.dp)
+            )
+        }
+
+        // Card 3: My Voice (Isolated)
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = myVoiceBg,
+            border = BorderStroke(1.dp, myVoiceBorder),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = if (myVoiceEnabled) Icons.Filled.Mic else Icons.Filled.MicOff,
+                    contentDescription = null,
+                    tint = if (myVoiceEnabled) CyanVoice else MutedText,
+                    modifier = Modifier.size(18.dp)
+                )
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = when (injectionStatus.mode) {
-                            InjectionMode.ACTIVE_AUDIOPOLICY, InjectionMode.ACTIVE_ALSA_LOOPBACK -> "Injection: ON"
-                            InjectionMode.STARTING -> "Injection: Starting..."
-                            InjectionMode.SPEAKER_FALLBACK -> "Fallback Active (Tap to Retry)"
-                            InjectionMode.FAILED -> "Injection: FAILED (Tap to Retry / Reset)"
-                            InjectionMode.OFF -> if (isRootGranted) "Injection: OFF" else "Check / Start Injection"
-                        },
+                        text = if (myVoiceEnabled) "My Voice (Live Mix)" else "My Voice (Isolated)",
+                        style = MaterialTheme.typography.labelLarge,
                         fontWeight = FontWeight.Bold,
+                        color = if (myVoiceEnabled) CyanVoice else MaterialTheme.colorScheme.onSurface,
+                        softWrap = false,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    val isDeepActive = injectionStatus.mode == InjectionMode.ACTIVE_AUDIOPOLICY ||
+                        injectionStatus.mode == InjectionMode.ACTIVE_ALSA_LOOPBACK
+                    val subtitle = when {
+                        myVoiceEnabled && isDeepActive -> "Mic mixed into Free Fire VC"
+                        myVoiceEnabled -> "Fallback — soundboard active"
+                        else -> "Only soundboard goes to VC"
+                    }
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (myVoiceEnabled) EmeraldActive else MutedText,
                         softWrap = false,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
+                Switch(
+                    checked = myVoiceEnabled,
+                    onCheckedChange = onMyVoiceChange,
+                    enabled = true,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color(0xFF061318),
+                        checkedTrackColor = CyanVoice,
+                        uncheckedThumbColor = MutedText,
+                        uncheckedTrackColor = MutedSurface,
+                        uncheckedBorderColor = MutedBorder
+                    ),
+                    modifier = Modifier.testTag("my_voice_switch")
+                )
             }
+        }
 
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = myVoiceBg,
-                border = BorderStroke(1.dp, myVoiceBorder),
-                modifier = Modifier.fillMaxWidth()
-            ) {
+        // Card 4: Floating Controls
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = MutedSurface,
+            border = BorderStroke(1.dp, MutedBorder),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            ClampedFontScale {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "My Voice",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = if (myVoiceEnabled) CyanVoice else MaterialTheme.colorScheme.onSurface
-                        )
-                        AnimatedContent(
-                            targetState = Pair(myVoiceEnabled, injectionStatus.mode),
-                            transitionSpec = { fadeIn(tween(140)).togetherWith(fadeOut(tween(100))) },
-                            label = "my_voice_subtitle"
-                        ) { (enabled, injMode) ->
-                            val isDeepActive = injMode == InjectionMode.ACTIVE_AUDIOPOLICY ||
-                                injMode == InjectionMode.ACTIVE_ALSA_LOOPBACK
-                            val subtitle = when {
-                                enabled && isDeepActive -> "Live microphone mixed into injected stream"
-                                enabled -> "Queued / Fallback — soundboard keeps playing normally"
-                                else -> "Isolated — only soundboard audio goes to Free Fire VC"
-                            }
-                            Text(
-                                text = subtitle,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = if (enabled) EmeraldActive else MutedText
-                            )
-                        }
-                    }
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Switch(
-                        checked = myVoiceEnabled,
-                        onCheckedChange = onMyVoiceChange,
-                        enabled = true,
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = Color(0xFF061318),
-                            checkedTrackColor = CyanVoice,
-                            uncheckedThumbColor = MutedText,
-                            uncheckedTrackColor = MutedSurface,
-                            uncheckedBorderColor = MutedBorder
-                        ),
-                        modifier = Modifier.testTag("my_voice_switch")
-                    )
-                }
-            }
-
-            ClampedFontScale {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
+                        .padding(8.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Button(
                         onClick = onToggleOverlay,
                         interactionSource = overlayInteraction,
                         enabled = true,
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = overlayBtnBg,
                             contentColor = overlayBtnContent,
@@ -1088,7 +1178,7 @@ private fun ControlDeckCard(
                             disabledContentColor = MutedText
                         ),
                         border = BorderStroke(1.dp, if (isOverlayRunning) EmeraldActive else MutedBorder),
-                        shape = RoundedCornerShape(14.dp),
+                        shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
                             .weight(1f)
                             .heightIn(min = 48.dp)
@@ -1112,12 +1202,12 @@ private fun ControlDeckCard(
                     Button(
                         onClick = onStopAll,
                         interactionSource = stopInteraction,
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = SoftRedStop,
                             contentColor = Color.White
                         ),
-                        shape = RoundedCornerShape(14.dp),
+                        shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
                             .weight(1f)
                             .heightIn(min = 48.dp)
@@ -1276,8 +1366,8 @@ private fun SoundLibraryHeader(
             .animateContentSize(tween(160))
     ) {
         Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1389,8 +1479,10 @@ private fun SoundLibraryHeader(
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
                     text = "${(volume * 100).roundToInt()}%",
-                    style = MaterialTheme.typography.labelLarge,
-                    modifier = Modifier.width(44.dp)
+                    style = MaterialTheme.typography.labelMedium,
+                    softWrap = false,
+                    maxLines = 1,
+                    modifier = Modifier.width(38.dp)
                 )
                 Slider(
                     value = volume,
@@ -1410,7 +1502,7 @@ private fun SoundLibraryHeader(
             OutlinedTextField(
                 value = searchQuery,
                 onValueChange = onSearchChange,
-                placeholder = { Text("Search MP3 / OGG / WAV clips...", color = MutedText) },
+                placeholder = { Text("Search clips...", color = MutedText, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 leadingIcon = {
                     Icon(Icons.Filled.Search, contentDescription = "Search", tint = MutedText)
                 },

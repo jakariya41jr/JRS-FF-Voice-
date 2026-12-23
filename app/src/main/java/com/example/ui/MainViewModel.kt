@@ -496,7 +496,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onAppResumedRecovery() {
-        privilegeManager.refreshShizukuStatusPassively()
+        privilegeManager.onForegroundReturn()
         if (!authGuard.hasValidAccess() || forceUpdateController.isBlocked()) return
         viewModelScope.launch {
             if (prefs.keepAliveEnabled.value && !KeepAliveService.isRunning.value) {

@@ -1034,6 +1034,7 @@ class SoundEngine(
         updateRouteState()
         engineScope.launch(Dispatchers.IO) {
             injectorClient.stop()
+            injectorClient.resetStaleState()
             stopLoopbackProcessOnly()
             rootChecker.restoreHardwareMicCleanly()
             restoreNormalAudioState()

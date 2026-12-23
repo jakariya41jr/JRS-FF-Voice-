@@ -167,6 +167,27 @@ object RootAudioParser {
         val lower = serviceCheckOutput.lowercase()
         return lower.contains(": found") && !lower.contains("not found")
     }
+
+    /**
+     * Pure-Kotlin route resolution avoiding false-positive ROOT_AUDIOPOLICY or ALSA_LOOPBACK
+     * reports when binder, AudioService, APK path, or tinyplay are missing.
+     */
+    fun resolveRouteMode(
+        appProcessReady: Boolean,
+        apkPathPresent: Boolean,
+        binderReady: Boolean,
+        audioServiceReady: Boolean,
+        loopbackCardIndex: Int?,
+        tinyplayAvailable: Boolean
+    ): VoiceChatRouteMode {
+        return when {
+            appProcessReady && apkPathPresent && binderReady && audioServiceReady ->
+                VoiceChatRouteMode.ROOT_AUDIOPOLICY
+            loopbackCardIndex != null && tinyplayAvailable ->
+                VoiceChatRouteMode.ALSA_LOOPBACK
+            else -> VoiceChatRouteMode.SPEAKER_FALLBACK
+        }
+    }
 }
 
 class RootChecker(
@@ -328,12 +349,14 @@ class RootChecker(
         }
         val binderReady = executeSuCommand("test -c /dev/binder || test -c /dev/vndbinder || test -e /dev/binderfs/binder").first == 0
         val audioServiceOut = executeSuCommand("service check audio 2>/dev/null").second
-        val audioServiceReady = RootAudioParser.parseAudioServiceFound(audioServiceOut) ||
-            executeSuCommand("pidof audioserver 2>/dev/null").first == 0
+        val audioServiceFound = RootAudioParser.parseAudioServiceFound(audioServiceOut)
+        val audioServerRunning = executeSuCommand("pidof audioserver 2>/dev/null").first == 0
+        val audioServiceReady = audioServiceFound
 
         val appProcessCheck = executeSuCommand("test -x /system/bin/app_process || test -x /system/bin/app_process64 || command -v app_process")
         val apkPath = getAppApkPath()
-        val appProcessAvailable = appProcessCheck.first == 0 && apkPath.isNotBlank() && binderReady && audioServiceReady
+        val appProcessReady = appProcessCheck.first == 0
+        val appProcessAvailable = appProcessReady && apkPath.isNotBlank() && binderReady && audioServiceReady
 
         val isTempRootShizuku = prefs?.privilegeMode?.value == PrivilegeModePreference.SHIZUKU
         var cardsOutput = executeSuCommand("cat /proc/asound/cards 2>/dev/null").second
@@ -369,11 +392,14 @@ class RootChecker(
             }
         }
 
-        val mode = when {
-            appProcessAvailable -> VoiceChatRouteMode.ROOT_AUDIOPOLICY
-            loopbackIdx != null && tinyplayPath != null -> VoiceChatRouteMode.ALSA_LOOPBACK
-            else -> VoiceChatRouteMode.SPEAKER_FALLBACK
-        }
+        val mode = RootAudioParser.resolveRouteMode(
+            appProcessReady = appProcessReady,
+            apkPathPresent = apkPath.isNotBlank(),
+            binderReady = binderReady,
+            audioServiceReady = audioServiceReady,
+            loopbackCardIndex = loopbackIdx,
+            tinyplayAvailable = !tinyplayPath.isNullOrBlank()
+        )
 
         val summary = when (mode) {
             VoiceChatRouteMode.ROOT_AUDIOPOLICY -> "Root AudioPolicy (su + app_process)"
@@ -383,10 +409,20 @@ class RootChecker(
         }
 
         val envWarnings = buildList {
-            if (!binderReady) add("binder node missing")
-            if (!audioServiceReady) add("audioserver/service check failed")
+            if (!binderReady) add("binder node missing (/dev/binder)")
+            if (!audioServiceFound) {
+                add(
+                    if (audioServerRunning) {
+                        "AudioService unregistered (SELinux/binder blocked)"
+                    } else {
+                        "audioserver not running"
+                    }
+                )
+            }
             if (selinuxMode == "Enforcing") add("SELinux Enforcing (AudioPolicy may be restricted)")
             if (apkPath.isBlank()) add("APK sourceDir unavailable")
+            if (loopbackIdx == null) add("ALSA snd-aloop card missing")
+            if (tinyplayPath == null) add("tinyplay binary missing")
         }
 
         val detail = buildString {
