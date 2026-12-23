@@ -13,50 +13,12 @@ android {
     applicationId = "com.jrs.ffvoice"
     minSdk = 24
     targetSdk = 36
-    versionCode = 4
-    versionName = "2.1.2"
+    versionCode = 3
+    versionName = "2.1.1"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     val authBaseUrl = System.getenv("JRS_AUTH_BASE_URL") ?: "https://jrs-ff-voice-server.vercel.app"
     buildConfigField("String", "AUTH_BASE_URL", "\"$authBaseUrl\"")
-
-    // Release signing certificate SHA-256 pinning (64 lowercase/uppercase hex chars, no colons).
-    // Supply via CI env JRS_EXPECTED_CERT_SHA256 or Gradle property -PjrsExpectedCertSha256=<hex>.
-    // When left as the placeholder, package-name verification still runs strictly and a safe
-    // non-lockout diagnostic note is emitted so initial debug/test builds keep working.
-    val rawExpectedCert = (
-      (project.findProperty("jrsExpectedCertSha256") as? String)
-        ?: System.getenv("JRS_EXPECTED_CERT_SHA256")
-        ?: ""
-      ).trim().replace(":", "").lowercase()
-    val validExpectedCertHex = rawExpectedCert.matches(Regex("^[0-9a-f]{64}$"))
-    val expectedCertForNative = if (validExpectedCertHex) {
-      rawExpectedCert
-    } else {
-      "UNSET_CONFIGURE_RELEASE_CERT_SHA256"
-    }
-    val rawEnforceSig = (
-      (project.findProperty("jrsEnforceSignatureCheck") as? String)
-        ?: System.getenv("JRS_ENFORCE_SIGNATURE_CHECK")
-        ?: ""
-      ).trim().lowercase()
-    val enforceSignatureCheck = when (rawEnforceSig) {
-      "true", "1", "yes" -> true
-      "false", "0", "no" -> false
-      else -> validExpectedCertHex
-    }
-    buildConfigField("boolean", "SIGNATURE_PIN_CONFIGURED", validExpectedCertHex.toString())
-    buildConfigField("boolean", "SIGNATURE_PIN_ENFORCED", enforceSignatureCheck.toString())
-
-    externalNativeBuild {
-      cmake {
-        arguments += listOf(
-          "-DJRS_EXPECTED_PACKAGE_NAME=com.jrs.ffvoice",
-          "-DJRS_EXPECTED_CERT_SHA256=$expectedCertForNative",
-          "-DJRS_ENFORCE_SIGNATURE_CHECK=${if (enforceSignatureCheck) "ON" else "OFF"}"
-        )
-      }
-    }
 
     ndk {
       abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
@@ -84,12 +46,8 @@ android {
   buildTypes {
     release {
       isCrunchPngs = false
-      isMinifyEnabled = true
-      isShrinkResources = true
+      isMinifyEnabled = false
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-      ndk {
-        debugSymbolLevel = "NONE"
-      }
       // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
       // AI Studio.
       signingConfig = signingConfigs.getByName("release")

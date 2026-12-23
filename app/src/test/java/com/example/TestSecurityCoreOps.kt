@@ -2,7 +2,6 @@ package com.example
 
 import com.example.security.NativeEnforcementStatus
 import com.example.security.NativeGateStatus
-import com.example.security.NativeIntegrityStatus
 import com.example.security.NativeKeyEval
 import com.example.security.NativeKeyStatus
 import com.example.security.NativeProtectedConfigEval
@@ -20,13 +19,6 @@ internal class TestSecurityCoreOps : SecurityCoreOps {
     private var configValidated = false
     private var configBanned = false
     private var requireReauth = true
-    private var integrityStatus: NativeIntegrityStatus = NativeIntegrityStatus.VERIFIED
-    private var signaturePinned = false
-
-    fun simulateIntegrityFailure(status: NativeIntegrityStatus) {
-        integrityStatus = status
-        clearSession()
-    }
 
     override fun buildEndpoint(baseUrl: String, kind: Int): String {
         val base = baseUrl.trimEnd('/')
@@ -38,11 +30,11 @@ internal class TestSecurityCoreOps : SecurityCoreOps {
     }
 
     override fun buildVerifyPayload(keyCode: String, deviceHash: String): String {
-        return """{"action":"verify_key","key":"$keyCode","code":"$keyCode","device_hash":"$deviceHash","deviceId":"$deviceHash","device_id":"$deviceHash"}"""
+        return """{"action":"verify_key","key":"$keyCode","deviceId":"$deviceHash"}"""
     }
 
     override fun buildPublicConfigPayload(deviceHash: String): String {
-        return """{"action":"get_public_config","device_hash":"$deviceHash","deviceId":"$deviceHash","device_id":"$deviceHash"}"""
+        return """{"action":"get_public_config","deviceId":"$deviceHash"}"""
     }
 
     override fun buildHeaders(deviceId: String, requiresAuth: Boolean, nowMillis: Long): Map<String, String>? {
@@ -129,7 +121,7 @@ internal class TestSecurityCoreOps : SecurityCoreOps {
         configValidated: Boolean,
         configBanned: Boolean
     ): Boolean {
-        if (!integrityStatus.isOk || token.isBlank() || credentialCode.isBlank() || !configValidated) {
+        if (token.isBlank() || credentialCode.isBlank() || !configValidated) {
             clearSession()
             return false
         }
@@ -162,26 +154,16 @@ internal class TestSecurityCoreOps : SecurityCoreOps {
     }
 
     override fun isReauthRequired(): Boolean {
-        return requireReauth || activeToken.isNullOrBlank() || !integrityStatus.isOk
+        return requireReauth || activeToken.isNullOrBlank()
     }
-
-    override fun verifyAppIdentity(context: Any?, allowDebuggable: Boolean): NativeIntegrityStatus {
-        return integrityStatus
-    }
-
-    override fun getIntegrityStatus(): NativeIntegrityStatus = integrityStatus
-
-    override fun isSignaturePinned(): Boolean = signaturePinned
 
     override fun isAuthorized(nowMillis: Long): Boolean {
         return checkAccessGate(nowMillis) == NativeGateStatus.GRANTED
     }
 
     override fun checkAccessGate(nowMillis: Long): NativeGateStatus {
-        if (!integrityStatus.isOk) return NativeGateStatus.TAMPERED
         if (!activeToken.isNullOrBlank() && configBanned) return NativeGateStatus.BANNED
         if (requireReauth || activeToken.isNullOrBlank() || !configValidated) return NativeGateStatus.UNAUTHENTICATED
-        if (activeIssuedMs > 0L && nowMillis + 60_000L < activeIssuedMs) return NativeGateStatus.EXPIRED
         val exp = activeExpiryMs
         if (exp != null && nowMillis >= exp) return NativeGateStatus.EXPIRED
         return NativeGateStatus.GRANTED

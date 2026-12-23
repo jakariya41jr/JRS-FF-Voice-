@@ -17,7 +17,6 @@ import com.example.data.db.SoundCardEntity
 import com.example.data.db.SoundFolderEntity
 import com.example.data.repository.LibraryFilterHelper
 import com.example.security.NativeGateStatus
-import com.example.security.NativeIntegrityStatus
 import com.example.system.ActivePrivilegeBackend
 import com.example.system.DiagnosticDeviceSnapshot
 import com.example.system.DiagnosticLogEntry
@@ -71,7 +70,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val isAuthenticated: StateFlow<Boolean> = sessionManager.isAuthorizedFlow
     val activeSessionVerified: StateFlow<Boolean> = sessionManager.activeSessionVerified
     val requireReauthOnNextOpen: StateFlow<Boolean> = sessionManager.requireReauthOnNextOpen
-    val integrityStatus: StateFlow<NativeIntegrityStatus> = sessionManager.integrityStatus
     val activeSession: StateFlow<AuthSession?> = sessionManager.session
     val forceUpdateInfo: StateFlow<ForceUpdateInfo?> = forceUpdateController.forceUpdateState
 
@@ -286,15 +284,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun verifyKey(rawKey: String) {
         if (forceUpdateController.isBlocked()) return
-        val integrity = sessionManager.integrityStatus.value
-        if (!integrity.isOk) {
-            DiagnosticLogger.error(
-                "SECURITY",
-                "Blocked login attempt — integrity status=${integrity.name}"
-            )
-            _loginError.value = KeyVerifyMessages.INTEGRITY_FAILED
-            return
-        }
         val cleaned = rawKey.trim()
         if (cleaned.isEmpty()) {
             _loginError.value = KeyVerifyMessages.EMPTY_KEY

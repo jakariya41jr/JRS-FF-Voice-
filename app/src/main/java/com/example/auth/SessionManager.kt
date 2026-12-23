@@ -1,7 +1,6 @@
 package com.example.auth
 
 import com.example.security.NativeGateStatus
-import com.example.security.NativeIntegrityStatus
 import com.example.security.NativeSecurityBridge
 import com.example.security.SecurityCoreOps
 import kotlinx.coroutines.CoroutineScope
@@ -58,9 +57,6 @@ class SessionManager(
     private val _sessionNotice = MutableStateFlow<String?>(null)
     val sessionNotice: StateFlow<String?> = _sessionNotice.asStateFlow()
 
-    private val _integrityStatus = MutableStateFlow(coreOps.getIntegrityStatus())
-    val integrityStatus: StateFlow<NativeIntegrityStatus> = _integrityStatus.asStateFlow()
-
     // Read-only mirrors updated strictly from native C++ responses (never authoritative on their own)
     private val _activeSessionVerified = MutableStateFlow(false)
     val activeSessionVerified: StateFlow<Boolean> = _activeSessionVerified.asStateFlow()
@@ -70,9 +66,8 @@ class SessionManager(
 
     val isAuthorizedFlow: StateFlow<Boolean> = combine(
         _session,
-        _runtimeConfig,
-        _integrityStatus
-    ) { active, cfg, _ ->
+        _runtimeConfig
+    ) { active, cfg ->
         syncMirrorsFromNative()
         isAuthorizedInternal(active, cfg, System.currentTimeMillis())
     }.stateIn(
@@ -80,20 +75,6 @@ class SessionManager(
         started = SharingStarted.Eagerly,
         initialValue = false
     )
-
-    fun verifyAppIntegrity(context: Any?, allowDebuggable: Boolean): NativeIntegrityStatus {
-        val status = coreOps.verifyAppIdentity(context, allowDebuggable)
-        _integrityStatus.value = status
-        if (!status.isOk) {
-            coreOps.lockForReauth()
-            _session.value = null
-            _runtimeConfig.value = null
-            _sessionNotice.value = KeyVerifyMessages.INTEGRITY_FAILED
-            onRequireReauthChanged?.invoke(true)
-        }
-        syncMirrorsFromNative()
-        return status
-    }
 
     fun startSession(
         session: AuthSession,
@@ -113,12 +94,9 @@ class SessionManager(
         )
         if (!committed || !coreOps.isAuthorized(nowMillis)) {
             val gate = coreOps.checkAccessGate(nowMillis)
-            _integrityStatus.value = coreOps.getIntegrityStatus()
             _session.value = null
             _runtimeConfig.value = null
             val notice = when {
-                gate == NativeGateStatus.TAMPERED || !_integrityStatus.value.isOk ->
-                    KeyVerifyMessages.INTEGRITY_FAILED
                 gate == NativeGateStatus.BANNED || config.banned ->
                     KeyVerifyMessages.DEVICE_BANNED
                 gate == NativeGateStatus.EXPIRED ->
@@ -179,9 +157,6 @@ class SessionManager(
 
     fun checkAccessGate(nowMillis: Long = System.currentTimeMillis()): NativeGateStatus {
         val gate = coreOps.checkAccessGate(nowMillis)
-        if (gate == NativeGateStatus.TAMPERED) {
-            _integrityStatus.value = coreOps.getIntegrityStatus()
-        }
         syncMirrorsFromNative(nowMillis)
         return gate
     }

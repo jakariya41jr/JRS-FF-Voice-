@@ -2,22 +2,18 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
-#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fcntl.h>
 #include <mutex>
 #include <string>
-#include <unistd.h>
 #include <vector>
 
 namespace {
 
 // ---------------------------------------------------------------------------
-// Compile-time XOR string wrapper so sensitive paths, header names, and JSON
-// field names do not appear as plaintext literals in the binary .rodata.
+// Compile-time XOR string wrapper for endpoint paths, header keys, and JSON fields
 // ---------------------------------------------------------------------------
 template <std::size_t N, uint8_t K>
 struct ObfStr {
@@ -45,7 +41,7 @@ struct ObfStr {
 }())
 
 // ---------------------------------------------------------------------------
-// Self-contained FIPS 180-4 SHA-256 (zero external crypto dependency)
+// Self-contained FIPS 180-4 SHA-256 (for persistent device hash)
 // ---------------------------------------------------------------------------
 static inline uint32_t rotr(uint32_t x, uint32_t n) {
     return (x >> n) | (x << (32U - n));
@@ -124,75 +120,8 @@ std::string sha256Hex(const std::string& input) {
     return sha256BytesHex(reinterpret_cast<const uint8_t*>(input.data()), input.size());
 }
 
-bool constantTimeEquals(const std::string& a, const std::string& b) {
-    if (a.size() != b.size()) return false;
-    uint8_t diff = 0;
-    for (std::size_t i = 0; i < a.size(); ++i) {
-        diff |= static_cast<uint8_t>(a[i] ^ b[i]);
-    }
-    return diff == 0;
-}
-
-void secureZero(std::string& s) {
-    if (!s.empty()) {
-        volatile char* p = &s[0];
-        for (std::size_t i = 0; i < s.size(); ++i) {
-            p[i] = 0;
-        }
-        s.clear();
-        s.shrink_to_fit();
-    }
-}
-
-// Integrity status codes mirrored in Kotlin NativeIntegrityStatus
-enum IntegrityCode : int32_t {
-    INTEGRITY_VERIFIED = 0,
-    INTEGRITY_PACKAGE_MISMATCH = 1,
-    INTEGRITY_SIGNATURE_MISMATCH = 2,
-    INTEGRITY_TAMPER_DETECTED = 3,
-    INTEGRITY_UNAVAILABLE = 4
-};
-
 // ---------------------------------------------------------------------------
-// Runtime ephemeral nonce (generated per process launch from /dev/urandom)
-// — zero hardcoded secrets.
-// ---------------------------------------------------------------------------
-std::mutex g_mutex;
-std::string g_runtime_nonce;
-
-void ensureRuntimeNonceLocked() {
-    if (!g_runtime_nonce.empty()) return;
-    uint8_t buf[32]{};
-    int fd = open("/dev/urandom", O_RDONLY);
-    if (fd >= 0) {
-        (void)read(fd, buf, sizeof(buf));
-        close(fd);
-    } else {
-        auto now = std::chrono::steady_clock::now().time_since_epoch().count();
-        std::memcpy(buf, &now, std::min<std::size_t>(sizeof(now), sizeof(buf)));
-    }
-    char hex[65];
-    for (std::size_t i = 0; i < 32; ++i) {
-        std::snprintf(hex + i * 2, 3, "%02x", buf[i]);
-    }
-    hex[64] = '\0';
-    g_runtime_nonce.assign(hex, 64);
-}
-
-int64_t monotonicMillis() {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()
-    ).count();
-}
-
-int64_t wallEpochMillis() {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::system_clock::now().time_since_epoch()
-    ).count();
-}
-
-// ---------------------------------------------------------------------------
-// Native in-memory session state & integrity tag
+// In-memory session state (v2.1.1)
 // ---------------------------------------------------------------------------
 struct NativeSessionState {
     bool committed = false;
@@ -202,98 +131,45 @@ struct NativeSessionState {
     std::string credentialCode;
     std::string deviceId;
     int64_t issuedAtMs = 0;
-    int64_t expiresAtMs = 0;       // 0 = no explicit expiry
-    int64_t monotonicExpiryMs = 0; // 0 = no explicit expiry
+    int64_t expiresAtMs = 0; // 0 = no explicit expiry
     int32_t durationHours = 0;
     int32_t maxDevices = 0;
-    std::string integrityTag;
 
     void wipe() {
         committed = false;
         configValidated = false;
         configBanned = false;
-        secureZero(token);
-        secureZero(credentialCode);
-        secureZero(deviceId);
+        token.clear();
+        credentialCode.clear();
+        deviceId.clear();
         issuedAtMs = 0;
         expiresAtMs = 0;
-        monotonicExpiryMs = 0;
         durationHours = 0;
         maxDevices = 0;
-        secureZero(integrityTag);
     }
 };
 
+std::mutex g_mutex;
 NativeSessionState g_session;
 bool g_requireReauth = true;
-bool g_identityChecked = false;
-int32_t g_integrityStatus = INTEGRITY_UNAVAILABLE;
-
-std::string computeIntegrityTagLocked(const NativeSessionState& s) {
-    ensureRuntimeNonceLocked();
-    std::string material;
-    material.reserve(300);
-    material += g_runtime_nonce;
-    material.push_back('|');
-    material += (s.committed ? "1" : "0");
-    material += (s.configValidated ? "1" : "0");
-    material += (s.configBanned ? "1" : "0");
-    material += (g_requireReauth ? "1" : "0");
-    material.push_back('|');
-    material += std::to_string(g_integrityStatus);
-    material.push_back('|');
-    material += s.token;
-    material.push_back('|');
-    material += s.credentialCode;
-    material.push_back('|');
-    material += s.deviceId;
-    material.push_back('|');
-    material += std::to_string(s.issuedAtMs);
-    material.push_back('|');
-    material += std::to_string(s.expiresAtMs);
-    material.push_back('|');
-    material += std::to_string(s.monotonicExpiryMs);
-    return sha256Hex(material);
-}
 
 bool isTokenTimeValidLocked(const NativeSessionState& s, int64_t nowMs) {
     if (!s.committed || s.token.empty() || s.credentialCode.empty()) {
         return false;
     }
-    // Clock rollback / offline bypass guard: reject wall clock jumped significantly behind issuance
-    if (s.issuedAtMs > 0 && nowMs + 60000LL < s.issuedAtMs) {
+    if (s.expiresAtMs > 0 && nowMs >= s.expiresAtMs) {
         return false;
-    }
-    if (s.expiresAtMs > 0) {
-        if (nowMs >= s.expiresAtMs) return false;
-        if (s.monotonicExpiryMs > 0 && monotonicMillis() >= s.monotonicExpiryMs) {
-            return false;
-        }
     }
     return true;
 }
 
 int32_t evaluateGateLocked(int64_t nowMs) {
-    // 0 = GRANTED, 1 = UNAUTHENTICATED, 2 = EXPIRED, 3 = BANNED, 4 = TAMPERED
-    if (g_identityChecked && g_integrityStatus != INTEGRITY_VERIFIED) {
-        return 4;
-    }
+    // 0 = GRANTED, 1 = UNAUTHENTICATED, 2 = EXPIRED, 3 = BANNED
     if (g_session.committed && g_session.configBanned) {
         return 3;
     }
     if (g_requireReauth || !g_session.committed || !g_session.configValidated) {
         return 1;
-    }
-    if (g_session.integrityTag.empty() ||
-        !constantTimeEquals(g_session.integrityTag, computeIntegrityTagLocked(g_session))) {
-        g_integrityStatus = INTEGRITY_TAMPER_DETECTED;
-        g_identityChecked = true;
-        g_requireReauth = true;
-        g_session.wipe();
-        return 4;
-    }
-    if (g_session.configBanned) {
-        return 3;
     }
     if (!isTokenTimeValidLocked(g_session, nowMs)) {
         return 2;
@@ -406,7 +282,6 @@ std::string unescapeJson(const std::string& in) {
     return out;
 }
 
-// Finds the value token position after `"key" : ` inside a JSON object string.
 bool findJsonKeyValuePos(const std::string& json, const std::string& key, std::size_t& outPos) {
     const std::string needle = "\"" + key + "\"";
     std::size_t searchFrom = 0;
@@ -452,7 +327,6 @@ bool extractJsonString(const std::string& json, const std::string& key, std::str
     return false;
 }
 
-// Returns: -1 = missing/null, 0 = false, 1 = true
 int extractJsonBool(const std::string& json, const std::string& key) {
     std::size_t pos = 0;
     if (!findJsonKeyValuePos(json, key, pos) || pos >= json.size()) return -1;
@@ -565,7 +439,7 @@ std::string normalizeSegment(const std::string& raw, const std::string& label) {
 } // namespace
 
 // ---------------------------------------------------------------------------
-// JNI exports for com.example.security.NativeSecurityBridge
+// JNI exports for com.example.security.NativeSecurityBridge (v2.1.1)
 // ---------------------------------------------------------------------------
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_example_security_NativeSecurityBridge_nativeBuildEndpoint(
@@ -580,13 +454,13 @@ Java_com_example_security_NativeSecurityBridge_nativeBuildEndpoint(
     }
     std::string result;
     switch (kind) {
-        case 0: // config endpoint
+        case 0:
             result = base + JRS_OBF("/config", 0x3A);
             break;
-        case 1: // verify & public config endpoint
+        case 1:
             result = base + JRS_OBF("/api/index", 0x51);
             break;
-        case 2: // key portal url
+        case 2:
         default:
             result = base;
             break;
@@ -604,13 +478,12 @@ Java_com_example_security_NativeSecurityBridge_nativeBuildVerifyPayload(
     const std::string key = jstrToStd(env, jKeyCode);
     const std::string dev = jstrToStd(env, jDeviceHash);
     std::string json;
-    json.reserve(key.size() * 2 + dev.size() * 3 + 128);
+    json.reserve(key.size() + dev.size() + 96);
     json += "{\"" + JRS_OBF("action", 0x22) + "\":\"" + JRS_OBF("verify_key", 0x47) + "\",";
     json += "\"" + JRS_OBF("key", 0x19) + "\":\"" + escapeJson(key) + "\",";
     json += "\"" + JRS_OBF("code", 0x63) + "\":\"" + escapeJson(key) + "\",";
     json += "\"" + JRS_OBF("device_hash", 0x71) + "\":\"" + escapeJson(dev) + "\",";
-    json += "\"" + JRS_OBF("deviceId", 0x2D) + "\":\"" + escapeJson(dev) + "\",";
-    json += "\"" + JRS_OBF("device_id", 0x39) + "\":\"" + escapeJson(dev) + "\"}";
+    json += "\"" + JRS_OBF("deviceId", 0x2D) + "\":\"" + escapeJson(dev) + "\"}";
     return env->NewStringUTF(json.c_str());
 }
 
@@ -622,11 +495,10 @@ Java_com_example_security_NativeSecurityBridge_nativeBuildPublicConfigPayload(
 ) {
     const std::string dev = jstrToStd(env, jDeviceHash);
     std::string json;
-    json.reserve(dev.size() * 3 + 112);
+    json.reserve(dev.size() + 96);
     json += "{\"" + JRS_OBF("action", 0x22) + "\":\"" + JRS_OBF("get_public_config", 0x5C) + "\",";
     json += "\"" + JRS_OBF("device_hash", 0x71) + "\":\"" + escapeJson(dev) + "\",";
-    json += "\"" + JRS_OBF("deviceId", 0x2D) + "\":\"" + escapeJson(dev) + "\",";
-    json += "\"" + JRS_OBF("device_id", 0x39) + "\":\"" + escapeJson(dev) + "\"}";
+    json += "\"" + JRS_OBF("deviceId", 0x2D) + "\":\"" + escapeJson(dev) + "\"}";
     return env->NewStringUTF(json.c_str());
 }
 
@@ -640,7 +512,7 @@ Java_com_example_security_NativeSecurityBridge_nativeBuildHeaders(
 ) {
     const std::string dev = trimAscii(jstrToStd(env, jDeviceId));
     std::vector<std::string> kv;
-    kv.reserve(16);
+    kv.reserve(12);
 
     kv.push_back(JRS_OBF("Accept", 0x14));
     kv.push_back(JRS_OBF("application/json", 0x33));
@@ -654,26 +526,14 @@ Java_com_example_security_NativeSecurityBridge_nativeBuildHeaders(
         kv.push_back(dev);
     }
 
-    const int64_t ts = nowMillis > 0 ? static_cast<int64_t>(nowMillis) : wallEpochMillis();
-    const std::string tsStr = std::to_string(ts);
-    kv.push_back(JRS_OBF("X-Client-Ts", 0x3E));
-    kv.push_back(tsStr);
-
     std::lock_guard<std::mutex> lock(g_mutex);
-    ensureRuntimeNonceLocked();
-    const std::string proof = sha256Hex(g_runtime_nonce + "|" + tsStr + "|" + dev).substr(0, 16);
-    kv.push_back(JRS_OBF("X-Client-Integrity", 0x6A));
-    kv.push_back(proof);
-
-    if (evaluateGateLocked(ts) == 0) {
+    if (evaluateGateLocked(static_cast<int64_t>(nowMillis)) == 0) {
         kv.push_back(JRS_OBF("Authorization", 0x1F));
         kv.push_back(JRS_OBF("Bearer ", 0x4C) + g_session.token);
         kv.push_back(JRS_OBF("X-Auth-Token", 0x29));
         kv.push_back(g_session.token);
     } else if (requiresAuth == JNI_TRUE) {
-        if (g_integrityStatus == INTEGRITY_VERIFIED || !g_identityChecked) {
-            g_session.wipe();
-        }
+        g_session.wipe();
         return nullptr;
     }
 
@@ -740,8 +600,6 @@ Java_com_example_security_NativeSecurityBridge_nativeEvaluateKeyResponse(
 
     const std::string rawMsg = toLowerAscii(trimAscii(message));
 
-    // Returns: [code, resolvedToken, resolvedExpiryMs, durationHours, maxDevices, deviceHash]
-    // code: "0"=OK, "1"=INVALID, "2"=EXPIRED, "3"=DEVICE_LOCKED, "4"=BANNED, "5"=NETWORK_ERROR
     if (bannedFlag == 1 ||
         containsStr(rawMsg, JRS_OBF("banned", 0x41)) ||
         containsStr(rawMsg, JRS_OBF("block", 0x2F)) ||
@@ -871,18 +729,18 @@ Java_com_example_security_NativeSecurityBridge_nativeEvaluateEnforcement(
                                   expiredFlag == 1 || bannedFlag == 1);
 
     if (!unauthorizedStatus && !rejectedPayload) {
-        return 0; // OK
+        return 0;
     }
 
     if (bannedFlag == 1 ||
         containsStr(lowerBody, JRS_OBF("banned", 0x41)) ||
         containsStr(lowerBody, JRS_OBF("blocked", 0x6B))) {
-        return 3; // BANNED
+        return 3;
     }
     if (expiredFlag == 1 || containsStr(lowerBody, JRS_OBF("expired", 0x55))) {
-        return 2; // EXPIRED
+        return 2;
     }
-    return 1; // INVALID / SESSION EXPIRED
+    return 1;
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
@@ -901,12 +759,6 @@ Java_com_example_security_NativeSecurityBridge_nativeCommitSession(
 ) {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_session.wipe();
-
-    // Fail closed if identity/integrity verification has already latched a failure.
-    if (g_identityChecked && g_integrityStatus != INTEGRITY_VERIFIED) {
-        g_requireReauth = true;
-        return JNI_FALSE;
-    }
 
     const std::string token = jstrToStd(env, jToken);
     const std::string cred = jstrToStd(env, jCredentialCode);
@@ -927,16 +779,7 @@ Java_com_example_security_NativeSecurityBridge_nativeCommitSession(
     g_session.configBanned = (configBanned == JNI_TRUE);
     g_session.committed = true;
 
-    if (g_session.expiresAtMs > 0) {
-        const int64_t nowMs = wallEpochMillis();
-        const int64_t remainingMs = g_session.expiresAtMs - nowMs;
-        g_session.monotonicExpiryMs = monotonicMillis() + (remainingMs > 0 ? remainingMs : 0);
-    } else {
-        g_session.monotonicExpiryMs = 0;
-    }
-
     g_requireReauth = g_session.configBanned;
-    g_session.integrityTag = computeIntegrityTagLocked(g_session);
     return g_session.configBanned ? JNI_FALSE : JNI_TRUE;
 }
 
@@ -954,7 +797,6 @@ Java_com_example_security_NativeSecurityBridge_nativeUpdateConfigState(
     if (!g_session.configValidated || g_session.configBanned) {
         g_requireReauth = true;
     }
-    g_session.integrityTag = computeIntegrityTagLocked(g_session);
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -983,48 +825,7 @@ Java_com_example_security_NativeSecurityBridge_nativeIsReauthRequired(
     jobject /*thiz*/
 ) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    return (g_requireReauth || !g_session.committed ||
-            (g_identityChecked && g_integrityStatus != INTEGRITY_VERIFIED))
-        ? JNI_TRUE
-        : JNI_FALSE;
-}
-
-extern "C" JNIEXPORT jint JNICALL
-Java_com_example_security_NativeSecurityBridge_nativeVerifyAppIdentity(
-    JNIEnv* /*env*/,
-    jobject /*thiz*/,
-    jobject /*context*/,
-    jboolean /*allowDebuggable*/
-) {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    // Preserve latch only if an in-memory session integrityTag mismatch already fired.
-    if (g_identityChecked && g_integrityStatus == INTEGRITY_TAMPER_DETECTED) {
-        g_requireReauth = true;
-        g_session.wipe();
-        return g_integrityStatus;
-    }
-
-    ensureRuntimeNonceLocked();
-    g_identityChecked = true;
-    g_integrityStatus = INTEGRITY_VERIFIED;
-    return g_integrityStatus;
-}
-
-extern "C" JNIEXPORT jint JNICALL
-Java_com_example_security_NativeSecurityBridge_nativeGetIntegrityStatus(
-    JNIEnv* /*env*/,
-    jobject /*thiz*/
-) {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    return g_integrityStatus;
-}
-
-extern "C" JNIEXPORT jboolean JNICALL
-Java_com_example_security_NativeSecurityBridge_nativeIsSignaturePinned(
-    JNIEnv* /*env*/,
-    jobject /*thiz*/
-) {
-    return JNI_FALSE;
+    return (g_requireReauth || !g_session.committed) ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
