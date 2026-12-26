@@ -6,6 +6,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.JrsVoiceApp
 import com.example.auth.AuthSession
+import com.example.auth.DynamicLinkResolver
 import com.example.auth.DynamicLinks
 import com.example.auth.ForceUpdateInfo
 import com.example.auth.KeyVerifyMessages
@@ -76,7 +77,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _savedAccessKey = MutableStateFlow(secureKeyStore.getSavedKey())
     val savedAccessKey: StateFlow<String> = _savedAccessKey.asStateFlow()
 
-    private val _dynamicLinks = MutableStateFlow(DynamicLinks())
+    private val _dynamicLinks = MutableStateFlow(prefs.getCachedDynamicLinks())
     val dynamicLinks: StateFlow<DynamicLinks> = _dynamicLinks.asStateFlow()
 
     private val _isVerifyingKey = MutableStateFlow(false)
@@ -275,9 +276,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun syncDynamicLinks() {
         viewModelScope.launch {
-            val links = authApiClient.fetchDynamicLinks(deviceHash)
-            if (links != null) {
-                _dynamicLinks.value = links
+            val cached = DynamicLinkResolver.mergeWithCache(
+                cached = prefs.getCachedDynamicLinks(),
+                fresh = _dynamicLinks.value
+            )
+            if (_dynamicLinks.value != cached) {
+                _dynamicLinks.value = cached
+            }
+            val fresh = authApiClient.fetchDynamicLinks(deviceHash)
+            if (fresh != null) {
+                val merged = DynamicLinkResolver.mergeWithCache(cached = cached, fresh = fresh)
+                prefs.saveCachedDynamicLinks(merged)
+                _dynamicLinks.value = merged
             }
         }
     }

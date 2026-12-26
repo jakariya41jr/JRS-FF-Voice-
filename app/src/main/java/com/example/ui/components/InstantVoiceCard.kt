@@ -425,7 +425,7 @@ private fun QuickVoiceProfileChip(
             .testTag(testTag)
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 6.dp, vertical = 8.dp),
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.Center
         ) {

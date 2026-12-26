@@ -60,6 +60,30 @@ class ExampleRobolectricTest {
     }
 
     @Test
+    fun `preferences persist cached dynamic links and fall back when get key url is empty`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val prefs1 = AppPreferences(context)
+        prefs1.saveCachedDynamicLinks(
+            com.example.auth.DynamicLinks(
+                youtubeUrl = "https://youtube.com/@jrsff",
+                telegramUrl = "https://t.me/jrsff",
+                websiteUrl = "https://example.com/admin-site",
+                getKeyUrl = ""
+            )
+        )
+
+        val prefs2 = AppPreferences(context)
+        val cached = prefs2.getCachedDynamicLinks()
+        assertEquals("https://youtube.com/@jrsff", cached.youtubeUrl)
+        assertEquals("https://t.me/jrsff", cached.telegramUrl)
+        assertEquals("https://example.com/admin-site", cached.websiteUrl)
+        assertEquals(
+            com.example.auth.DynamicLinkParser.sanitizeHttpsUrl(com.example.network.BackendConfig.getKeyPortalUrl),
+            cached.getKeyUrl
+        )
+    }
+
+    @Test
     fun `export import roundtrip restores folders and repeated imports skip duplicates safely`() = runTest {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val prefs = AppPreferences(context)

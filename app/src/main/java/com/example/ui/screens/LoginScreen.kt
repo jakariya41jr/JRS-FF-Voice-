@@ -95,8 +95,11 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.auth.AuthSocialButton
 import com.example.auth.DynamicLinkParser
+import com.example.auth.DynamicLinkResolver
 import com.example.auth.DynamicLinks
+import com.example.auth.LinkTapOutcome
 import com.example.ui.components.pressScale
 import com.example.ui.theme.CyanVoice
 import com.example.ui.theme.DeepBg
@@ -129,6 +132,7 @@ fun LoginScreen(
     onSyncDynamicLinks: () -> Unit,
     onVerifyKeySubmit: (String) -> Unit,
     onOpenExternalUrl: (String) -> Unit,
+    onLinkUnavailable: (String) -> Unit = {},
     onClearError: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -147,9 +151,16 @@ fun LoginScreen(
     }
 
     val websiteUrl = DynamicLinkParser.sanitizeHttpsUrl(dynamicLinks.websiteUrl)
-    val getKeyUrl = DynamicLinkParser.sanitizeHttpsUrl(dynamicLinks.getKeyUrl)
-    val youtubeUrl = DynamicLinkParser.sanitizeHttpsUrl(dynamicLinks.youtubeUrl)
-    val telegramUrl = DynamicLinkParser.sanitizeHttpsUrl(dynamicLinks.telegramUrl)
+
+    fun handleSocialButtonTap(button: AuthSocialButton) {
+        when (val outcome = DynamicLinkResolver.resolveTap(button, dynamicLinks)) {
+            is LinkTapOutcome.OpenUrl -> onOpenExternalUrl(outcome.httpsUrl)
+            is LinkTapOutcome.Unavailable -> {
+                onLinkUnavailable(outcome.message)
+                onSyncDynamicLinks()
+            }
+        }
+    }
 
     val clipboardManager = LocalClipboardManager.current
     val submitInteraction = remember { MutableInteractionSource() }
@@ -597,39 +608,38 @@ fun LoginScreen(
                                 }
                             }
 
-                            if (getKeyUrl != null) {
-                                OutlinedButton(
-                                    onClick = { onOpenExternalUrl(getKeyUrl) },
-                                    interactionSource = getKeyInteraction,
-                                    enabled = !isLoading,
-                                    border = BorderStroke(1.dp, VioletPlaying.copy(alpha = 0.75f)),
-                                    shape = RoundedCornerShape(14.dp),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(min = 48.dp)
-                                        .pressScale(getKeyInteraction)
-                                        .testTag("get_key_button")
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Filled.Key,
-                                        contentDescription = "Get Key",
-                                        tint = VioletPlaying,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Text(
-                                        text = "Get Key",
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = MaterialTheme.colorScheme.onSurface
-                                    )
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Icon(
-                                        imageVector = Icons.AutoMirrored.Filled.OpenInNew,
-                                        contentDescription = null,
-                                        tint = VioletPlaying,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                }
+                            // Permanently visible Get Key button (uses cached/live URL or non-blocking message)
+                            OutlinedButton(
+                                onClick = { handleSocialButtonTap(AuthSocialButton.GET_KEY) },
+                                interactionSource = getKeyInteraction,
+                                enabled = !isLoading,
+                                border = BorderStroke(1.dp, VioletPlaying.copy(alpha = 0.75f)),
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .pressScale(getKeyInteraction)
+                                    .testTag("get_key_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Key,
+                                    contentDescription = "Get Key",
+                                    tint = VioletPlaying,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "Get Key",
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                                    contentDescription = null,
+                                    tint = VioletPlaying,
+                                    modifier = Modifier.size(16.dp)
+                                )
                             }
                         }
                     }
@@ -670,38 +680,32 @@ fun LoginScreen(
                         }
                     }
 
-                    // Bottom / Footer: YouTube & Telegram channel buttons (links & handlers unchanged)
-                    if (youtubeUrl != null || telegramUrl != null) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            if (youtubeUrl != null) {
-                                ChannelFooterButton(
-                                    label = "YouTube চ্যানেল",
-                                    accentColor = YouTubeBrandRed,
-                                    interactionSource = youtubeInteraction,
-                                    onClick = { onOpenExternalUrl(youtubeUrl) },
-                                    icon = { YouTubeBadgeIcon() },
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .testTag("login_youtube_button")
-                                )
-                            }
-                            if (telegramUrl != null) {
-                                ChannelFooterButton(
-                                    label = "Telegram চ্যানেল",
-                                    accentColor = TelegramBrandBlue,
-                                    interactionSource = telegramInteraction,
-                                    onClick = { onOpenExternalUrl(telegramUrl) },
-                                    icon = { TelegramBadgeIcon() },
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .testTag("login_telegram_button")
-                                )
-                            }
-                        }
+                    // Bottom / Footer: YouTube & Telegram channel buttons (permanently visible at all times)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        ChannelFooterButton(
+                            label = "YouTube চ্যানেল",
+                            accentColor = YouTubeBrandRed,
+                            interactionSource = youtubeInteraction,
+                            onClick = { handleSocialButtonTap(AuthSocialButton.YOUTUBE) },
+                            icon = { YouTubeBadgeIcon() },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("login_youtube_button")
+                        )
+                        ChannelFooterButton(
+                            label = "Telegram চ্যানেল",
+                            accentColor = TelegramBrandBlue,
+                            interactionSource = telegramInteraction,
+                            onClick = { handleSocialButtonTap(AuthSocialButton.TELEGRAM) },
+                            icon = { TelegramBadgeIcon() },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("login_telegram_button")
+                        )
                     }
                 }
             }

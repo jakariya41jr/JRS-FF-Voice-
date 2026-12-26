@@ -424,6 +424,7 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
                             onSyncDynamicLinks = viewModel::syncDynamicLinks,
                             onVerifyKeySubmit = viewModel::verifyKey,
                             onOpenExternalUrl = ::openExternalHttpsUrl,
+                            onLinkUnavailable = viewModel::emitUiMessage,
                             onClearError = viewModel::clearLoginError
                         )
                     }

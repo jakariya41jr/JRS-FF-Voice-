@@ -381,7 +381,7 @@ fun SoundGridCard(
             Text(
                 text = card.title,
                 fontSize = 11.sp,
-                lineHeight = 13.sp,
+                lineHeight = 12.5.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = if (isPlaying) Color.White else MaterialTheme.colorScheme.onSurface,
                 maxLines = 2,
@@ -389,7 +389,7 @@ fun SoundGridCard(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 6.dp, end = 6.dp, top = 4.dp)
+                    .padding(start = 6.dp, end = 6.dp, top = 3.dp)
             )
 
             // Compact bottom controls row keeping full 48.dp touch targets for Pin & More menu

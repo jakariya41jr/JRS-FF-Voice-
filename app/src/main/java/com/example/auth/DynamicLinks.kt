@@ -4,8 +4,9 @@ import java.net.URI
 
 /**
  * Holds dynamically synced external links for LoginScreen.
- * Null means the link is unavailable, blank, or failed strict https:// validation,
- * in which case the corresponding UI button is hidden/disabled.
+ * Null means the link is currently unavailable, blank, or failed strict https:// validation.
+ * The primary Get Key, YouTube, and Telegram buttons remain permanently visible and fall back
+ * to cached last-known-good URLs or a non-blocking message on tap.
  */
 data class DynamicLinks(
     val youtubeUrl: String? = null,
@@ -157,3 +158,72 @@ object DynamicLinkParser {
         return sb.toString()
     }
 }
+
+enum class AuthSocialButton {
+    GET_KEY,
+    YOUTUBE,
+    TELEGRAM
+}
+
+sealed interface LinkTapOutcome {
+    data class OpenUrl(val httpsUrl: String) : LinkTapOutcome
+    data class Unavailable(val message: String) : LinkTapOutcome
+}
+
+/**
+ * Pure-Kotlin policy helper keeping Get Key, YouTube, and Telegram buttons permanently visible
+ * with cached last-known-good HTTPS fallback and non-blocking unavailable feedback.
+ */
+object DynamicLinkResolver {
+    const val UNAVAILABLE_GET_KEY_MESSAGE =
+        "Get Key লিংক এখন পাওয়া যায়নি। ইন্টারনেট সংযোগ চেক করে আবার চেষ্টা করুন।"
+    const val UNAVAILABLE_YOUTUBE_MESSAGE =
+        "YouTube লিংক এখন পাওয়া যায়নি। ইন্টারনেট সংযোগ চেক করে আবার চেষ্টা করুন।"
+    const val UNAVAILABLE_TELEGRAM_MESSAGE =
+        "Telegram লিংক এখন পাওয়া যায়নি। ইন্টারনেট সংযোগ চেক করে আবার চেষ্টা করুন।"
+
+    val permanentlyVisibleButtons: List<AuthSocialButton> = listOf(
+        AuthSocialButton.GET_KEY,
+        AuthSocialButton.YOUTUBE,
+        AuthSocialButton.TELEGRAM
+    )
+
+    fun isButtonAlwaysVisible(button: AuthSocialButton): Boolean =
+        button in permanentlyVisibleButtons
+
+    fun mergeWithCache(cached: DynamicLinks, fresh: DynamicLinks?): DynamicLinks {
+        val safeCached = DynamicLinks(
+            youtubeUrl = DynamicLinkParser.sanitizeHttpsUrl(cached.youtubeUrl),
+            telegramUrl = DynamicLinkParser.sanitizeHttpsUrl(cached.telegramUrl),
+            websiteUrl = DynamicLinkParser.sanitizeHttpsUrl(cached.websiteUrl),
+            getKeyUrl = DynamicLinkParser.sanitizeHttpsUrl(cached.getKeyUrl)
+        )
+        if (fresh == null) return safeCached
+        return DynamicLinks(
+            youtubeUrl = DynamicLinkParser.sanitizeHttpsUrl(fresh.youtubeUrl) ?: safeCached.youtubeUrl,
+            telegramUrl = DynamicLinkParser.sanitizeHttpsUrl(fresh.telegramUrl) ?: safeCached.telegramUrl,
+            websiteUrl = DynamicLinkParser.sanitizeHttpsUrl(fresh.websiteUrl) ?: safeCached.websiteUrl,
+            getKeyUrl = DynamicLinkParser.sanitizeHttpsUrl(fresh.getKeyUrl) ?: safeCached.getKeyUrl
+        )
+    }
+
+    fun resolveTap(button: AuthSocialButton, links: DynamicLinks): LinkTapOutcome {
+        val rawUrl = when (button) {
+            AuthSocialButton.GET_KEY -> links.getKeyUrl
+            AuthSocialButton.YOUTUBE -> links.youtubeUrl
+            AuthSocialButton.TELEGRAM -> links.telegramUrl
+        }
+        val safeUrl = DynamicLinkParser.sanitizeHttpsUrl(rawUrl)
+        return if (safeUrl != null) {
+            LinkTapOutcome.OpenUrl(safeUrl)
+        } else {
+            val message = when (button) {
+                AuthSocialButton.GET_KEY -> UNAVAILABLE_GET_KEY_MESSAGE
+                AuthSocialButton.YOUTUBE -> UNAVAILABLE_YOUTUBE_MESSAGE
+                AuthSocialButton.TELEGRAM -> UNAVAILABLE_TELEGRAM_MESSAGE
+            }
+            LinkTapOutcome.Unavailable(message)
+        }
+    }
+}
+

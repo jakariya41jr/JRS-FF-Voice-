@@ -73,16 +73,14 @@ class AppPreferences(context: Context) {
         }
 
     fun getCachedDynamicLinks(): DynamicLinks {
-        val getKeyStored = prefs.getString(KEY_CACHED_GET_KEY_URL, null)
+        val sanitizedGetKeyStored = DynamicLinkParser.sanitizeHttpsUrl(
+            prefs.getString(KEY_CACHED_GET_KEY_URL, null)
+        )
         return DynamicLinks(
             youtubeUrl = DynamicLinkParser.sanitizeHttpsUrl(prefs.getString(KEY_CACHED_YOUTUBE_URL, null)),
             telegramUrl = DynamicLinkParser.sanitizeHttpsUrl(prefs.getString(KEY_CACHED_TELEGRAM_URL, null)),
             websiteUrl = DynamicLinkParser.sanitizeHttpsUrl(prefs.getString(KEY_CACHED_WEBSITE_URL, null)),
-            getKeyUrl = if (getKeyStored != null) {
-                DynamicLinkParser.sanitizeHttpsUrl(getKeyStored)
-            } else {
-                DynamicLinkParser.sanitizeHttpsUrl(BackendConfig.getKeyPortalUrl)
-            }
+            getKeyUrl = sanitizedGetKeyStored ?: DynamicLinkParser.sanitizeHttpsUrl(BackendConfig.getKeyPortalUrl)
         )
     }
 

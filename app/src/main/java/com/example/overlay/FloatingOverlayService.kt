@@ -29,6 +29,7 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
+import android.view.ViewGroup
 import android.view.ViewOutlineProvider
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
@@ -82,16 +83,30 @@ class FloatingOverlayService : Service() {
     private var isExpanded = false
     private var activeTabKey: String = FolderTabOrderHelper.KEY_PINNED
 
+    private var headerRowView: LinearLayout? = null
+    private var statusColumnView: LinearLayout? = null
     private var statusLabel: TextView? = null
     private var engineBadgeLabel: TextView? = null
+    private var minimizeBtnView: TextView? = null
+    private var closeBtnView: TextView? = null
     private var injectionBtn: TextView? = null
     private var myVoiceBtn: TextView? = null
+    private var stopBtnView: TextView? = null
+    private var voiceStopRowView: LinearLayout? = null
+    private var voiceStopGapView: View? = null
+    private var mergedControlRowView: LinearLayout? = null
+    private var miniTtsWrapperView: LinearLayout? = null
+    private var miniTtsToggleHeader: TextView? = null
+    private var miniTtsBodyView: LinearLayout? = null
     private var ttsInputEt: EditText? = null
     private var ttsGirlPill: TextView? = null
     private var ttsGirl2Pill: TextView? = null
     private var ttsBoyPill: TextView? = null
     private var ttsPlayBtn: TextView? = null
     private var ttsStatusMini: TextView? = null
+    private var isMiniTtsExpanded: Boolean = true
+    private var isMiniTtsUserOverridden: Boolean = false
+    private var lastCompactLayoutMode: Boolean? = null
     private var tabScroll: HorizontalScrollView? = null
     private var tabContainer: LinearLayout? = null
     private val tabViewMap = LinkedHashMap<String, View>()
@@ -212,6 +227,12 @@ class FloatingOverlayService : Service() {
         val sectionGap = resources.getDimensionPixelSize(R.dimen.overlay_section_gap)
         val bubbleSize = resources.getDimensionPixelSize(R.dimen.overlay_bubble_size)
 
+        if (lastCompactLayoutMode != dims.useSingleCompactControlRow) {
+            isMiniTtsUserOverridden = false
+            isMiniTtsExpanded = !dims.collapseMiniTtsByDefault
+            lastCompactLayoutMode = dims.useSingleCompactControlRow
+        }
+
         bubbleView?.let { b ->
             val lp = (b.layoutParams as? FrameLayout.LayoutParams) ?: FrameLayout.LayoutParams(bubbleSize, bubbleSize)
             lp.width = bubbleSize
@@ -228,6 +249,8 @@ class FloatingOverlayService : Service() {
             p.layoutParams = lp
         }
 
+        applyControlLayoutForDims(dims, sectionGap)
+
         gridScrollView?.let { gs ->
             val lp = (gs.layoutParams as? LinearLayout.LayoutParams)
                 ?: LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
@@ -241,7 +264,7 @@ class FloatingOverlayService : Service() {
         tabScroll?.let { ts ->
             val lp = ts.layoutParams as? LinearLayout.LayoutParams
             if (lp != null) {
-                lp.bottomMargin = sectionGap
+                lp.bottomMargin = if (dims.useSingleCompactControlRow) dp(3) else sectionGap
                 ts.layoutParams = lp
             }
         }
@@ -270,11 +293,228 @@ class FloatingOverlayService : Service() {
             }
         }
 
-        // Re-render grid cards so art height stays synced to portrait/landscape/low-DPI changes.
+        // Re-render tabs & grid cards so compact heights stay synced to portrait/landscape/low-DPI changes.
+        if (tabContainer != null) {
+            renderTabStrip(forceUpdate = true)
+        }
         if (soundGrid != null) {
             lastRenderedKey = ""
             renderSoundGrid(animateSwap = false)
         }
+    }
+
+    private fun reparentIfNeeded(
+        view: View,
+        targetParent: ViewGroup,
+        params: ViewGroup.LayoutParams,
+        index: Int = -1
+    ) {
+        val currentParent = view.parent as? ViewGroup
+        if (currentParent === targetParent) {
+            view.layoutParams = params
+            return
+        }
+        currentParent?.removeView(view)
+        if (index in 0..targetParent.childCount) {
+            targetParent.addView(view, index, params)
+        } else {
+            targetParent.addView(view, params)
+        }
+    }
+
+    private fun applyControlLayoutForDims(dims: OverlayWindowDimensions, sectionGap: Int) {
+        val panel = expandedPanel ?: return
+        val injBtn = injectionBtn ?: return
+        val voiceBtn = myVoiceBtn ?: return
+        val stopBtn = stopBtnView ?: return
+        val voiceRow = voiceStopRowView ?: return
+        val voiceGap = voiceStopGapView ?: return
+        val mergedRow = mergedControlRowView ?: return
+        val statusCol = statusColumnView ?: return
+        val statusTv = statusLabel ?: return
+        val badgeTv = engineBadgeLabel ?: return
+        val headerRow = headerRowView ?: return
+        val minBtn = minimizeBtnView ?: return
+        val closeBtn = closeBtnView ?: return
+
+        val compact = dims.useSingleCompactControlRow
+        val ctrlPadV = if (compact) dp(5) else resources.getDimensionPixelSize(R.dimen.overlay_control_padding_v)
+        val ctrlTextSp = if (compact) 10f else if (dims.isCompactHeight) 11f else 12f
+        val rowGapPx = if (compact) dp(4) else sectionGap
+
+        headerRow.setPadding(dp(2), 0, dp(2), if (compact) dp(3) else sectionGap)
+        minBtn.minimumWidth = dp(if (compact) 30 else 36)
+        minBtn.minimumHeight = dp(if (compact) 28 else 36)
+        minBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (compact) 12.5f else 14f)
+        closeBtn.minimumWidth = dp(if (compact) 30 else 36)
+        closeBtn.minimumHeight = dp(if (compact) 28 else 36)
+        closeBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (compact) 12f else 13f)
+
+        if (compact) {
+            statusCol.orientation = LinearLayout.HORIZONTAL
+            statusCol.gravity = Gravity.CENTER_VERTICAL
+            statusTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            statusTv.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(4)
+            }
+            badgeTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 8f)
+            badgeTv.layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = 0
+                marginStart = dp(2)
+            }
+
+            voiceRow.visibility = View.GONE
+            mergedRow.visibility = View.VISIBLE
+            mergedRow.setPadding(0, 0, 0, rowGapPx)
+
+            injBtn.setPadding(dp(5), ctrlPadV, dp(5), ctrlPadV)
+            injBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, ctrlTextSp)
+            injBtn.maxLines = 1
+            injBtn.ellipsize = TextUtils.TruncateAt.END
+            voiceBtn.setPadding(dp(5), ctrlPadV, dp(5), ctrlPadV)
+            voiceBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, ctrlTextSp)
+            voiceBtn.maxLines = 1
+            voiceBtn.ellipsize = TextUtils.TruncateAt.END
+            stopBtn.setPadding(dp(5), ctrlPadV, dp(5), ctrlPadV)
+            stopBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, ctrlTextSp)
+            stopBtn.maxLines = 1
+
+            reparentIfNeeded(
+                injBtn,
+                mergedRow,
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.25f).apply {
+                    marginEnd = dp(4)
+                }
+            )
+            reparentIfNeeded(
+                voiceBtn,
+                mergedRow,
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.05f).apply {
+                    marginEnd = dp(4)
+                }
+            )
+            reparentIfNeeded(
+                stopBtn,
+                mergedRow,
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.70f)
+            )
+        } else {
+            statusCol.orientation = LinearLayout.VERTICAL
+            statusCol.gravity = Gravity.NO_GRAVITY
+            statusTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (dims.isCompactHeight) 10.5f else 11.5f)
+            statusTv.layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            badgeTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 8.5f)
+            badgeTv.layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(2)
+                marginStart = 0
+            }
+
+            mergedRow.visibility = View.GONE
+            voiceRow.visibility = View.VISIBLE
+            voiceRow.setPadding(0, 0, 0, sectionGap)
+
+            injBtn.setPadding(dp(8), ctrlPadV, dp(8), ctrlPadV)
+            injBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, ctrlTextSp)
+            voiceBtn.setPadding(dp(8), ctrlPadV, dp(8), ctrlPadV)
+            voiceBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, ctrlTextSp)
+            stopBtn.setPadding(dp(8), ctrlPadV, dp(8), ctrlPadV)
+            stopBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, ctrlTextSp)
+
+            reparentIfNeeded(
+                injBtn,
+                panel,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    bottomMargin = sectionGap
+                },
+                index = 1
+            )
+            reparentIfNeeded(
+                voiceBtn,
+                voiceRow,
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.35f)
+            )
+            reparentIfNeeded(
+                voiceGap,
+                voiceRow,
+                LinearLayout.LayoutParams(dp(6), dp(1))
+            )
+            reparentIfNeeded(
+                stopBtn,
+                voiceRow,
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.85f)
+            )
+        }
+
+        applyMiniTtsCollapseState(dims)
+    }
+
+    private fun applyMiniTtsCollapseState(dims: OverlayWindowDimensions) {
+        val wrapper = miniTtsWrapperView ?: return
+        val toggleHeader = miniTtsToggleHeader ?: return
+        val body = miniTtsBodyView ?: return
+        val compact = dims.useSingleCompactControlRow
+        if (!isMiniTtsUserOverridden) {
+            isMiniTtsExpanded = !dims.collapseMiniTtsByDefault
+        }
+        val expanded = if (compact) isMiniTtsExpanded else true
+        toggleHeader.visibility = if (compact) View.VISIBLE else View.GONE
+        body.visibility = if (expanded) View.VISIBLE else View.GONE
+        wrapper.setPadding(
+            dp(if (compact) 6 else 8),
+            dp(if (compact) 3 else 7),
+            dp(if (compact) 6 else 8),
+            dp(if (compact) 3 else 7)
+        )
+        (wrapper.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+            lp.bottomMargin = if (compact) dp(3) else dp(6)
+            wrapper.layoutParams = lp
+        }
+        val container = (application as JrsVoiceApp).container
+        refreshMiniTtsToggleLabel(
+            profile = container.ttsController.selectedProfile.value,
+            speakState = container.ttsController.speakState.value,
+            engineBadge = container.ttsController.lastUsedEngineBadge.value
+        )
+    }
+
+    private fun refreshMiniTtsToggleLabel(
+        profile: TtsVoiceProfile,
+        speakState: TtsSpeakState,
+        engineBadge: String
+    ) {
+        val toggle = miniTtsToggleHeader ?: return
+        val arrow = if (isMiniTtsExpanded) "▾" else "▸"
+        val statusSnippet = when (speakState) {
+            is TtsSpeakState.Synthesizing -> "Generating..."
+            is TtsSpeakState.Playing -> "Playing • ${speakState.boundVoiceName}"
+            is TtsSpeakState.Error -> "Error"
+            is TtsSpeakState.Idle -> "${profile.shortLabel} • ${profile.geminiVoiceName}"
+        }
+        toggle.text = "$arrow Instant Voice • $statusSnippet"
+        toggle.setTextColor(
+            when (speakState) {
+                is TtsSpeakState.Error -> Color.parseColor("#FB7185")
+                is TtsSpeakState.Playing -> Color.parseColor("#34D399")
+                is TtsSpeakState.Synthesizing -> Color.parseColor("#C084FC")
+                is TtsSpeakState.Idle -> if (engineBadge.contains("Gemini", ignoreCase = true)) {
+                    Color.parseColor("#00E5FF")
+                } else {
+                    Color.parseColor("#CBD5E1")
+                }
+            }
+        )
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -348,6 +588,7 @@ class FloatingOverlayService : Service() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(2), 0, dp(2), sectionGap)
         }
+        headerRowView = headerRow
 
         val dragHandle = TextView(this).apply {
             text = "⋮⋮"
@@ -363,6 +604,7 @@ class FloatingOverlayService : Service() {
                 marginEnd = dp(4)
             }
         }
+        statusColumnView = statusColumn
 
         val statusTv = TextView(this).apply {
             text = "Mic Blocked"
@@ -424,9 +666,10 @@ class FloatingOverlayService : Service() {
                 setExpandedMode(false)
             }
         }
+        minimizeBtnView = minimizeBtn
 
         val closeSpacer = View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(6), dp(1))
+            layoutParams = LinearLayout.LayoutParams(dp(5), dp(1))
         }
 
         val closeBtn = TextView(this).apply {
@@ -446,6 +689,7 @@ class FloatingOverlayService : Service() {
                 stopSelf()
             }
         }
+        closeBtnView = closeBtn
 
         headerRow.addView(dragHandle)
         headerRow.addView(statusColumn)
@@ -485,12 +729,21 @@ class FloatingOverlayService : Service() {
         }
         injectionBtn = injectionToggle
 
-        // Voice & Stop row: Prominent "My Voice" toggle button + "Stop" button
+        // Voice & Stop row (Portrait): Prominent "My Voice" toggle button + "Stop" button
         val voiceStopRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, 0, 0, sectionGap)
         }
+        voiceStopRowView = voiceStopRow
+
+        val mergedControlRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            setPadding(0, 0, 0, dp(3))
+        }
+        mergedControlRowView = mergedControlRow
 
         val voiceToggle = TextView(this).apply {
             text = "My Voice: OFF"
@@ -516,6 +769,7 @@ class FloatingOverlayService : Service() {
         val rowGap = View(this).apply {
             layoutParams = LinearLayout.LayoutParams(dp(6), dp(1))
         }
+        voiceStopGapView = rowGap
 
         val stopBtn = TextView(this).apply {
             text = "STOP"
@@ -534,6 +788,7 @@ class FloatingOverlayService : Service() {
                 (application as JrsVoiceApp).container.soundEngine.stopAll()
             }
         }
+        stopBtnView = stopBtn
 
         voiceStopRow.addView(voiceToggle)
         voiceStopRow.addView(rowGap)
@@ -588,6 +843,7 @@ class FloatingOverlayService : Service() {
         panel.addView(headerRow)
         panel.addView(injectionToggle)
         panel.addView(voiceStopRow)
+        panel.addView(mergedControlRow)
         panel.addView(buildMiniTtsSection())
         panel.addView(horizontalTabs)
         panel.addView(gridScroll)
@@ -1204,19 +1460,20 @@ class FloatingOverlayService : Service() {
         val activeText = Color.parseColor("#061318")
         val inactiveText = Color.parseColor("#CBD5E1")
 
+        val compact = currentDims?.useSingleCompactControlRow == true
         return TextView(this).apply {
             text = label
             gravity = Gravity.CENTER
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (compact) 10f else 11f)
             paint.isFakeBoldText = isSelected
             setTextColor(if (isSelected) activeText else inactiveText)
-            setPadding(dp(11), dp(7), dp(11), dp(7))
-            minimumHeight = dp(32)
+            setPadding(dp(if (compact) 8 else 11), dp(if (compact) 4 else 7), dp(if (compact) 8 else 11), dp(if (compact) 4 else 7))
+            minimumHeight = dp(if (compact) 26 else 32)
             background = GradientDrawable().apply {
                 setColor(if (isSelected) activeColor else inactiveBg)
-                cornerRadius = dp(10).toFloat()
+                cornerRadius = dp(if (compact) 8 else 10).toFloat()
                 setStroke(dp(1), if (isSelected) activeColor else inactiveBorder)
             }
             attachPressScale(this, 0.95f)
@@ -1230,6 +1487,7 @@ class FloatingOverlayService : Service() {
         isSelected: Boolean,
         onClick: () -> Unit
     ): View {
+        val compact = currentDims?.useSingleCompactControlRow == true
         val inactiveBg = Color.parseColor("#262B33")
         val activeText = Color.parseColor("#0A1014")
         val inactiveText = Color.parseColor("#F8FAFC")
@@ -1242,17 +1500,17 @@ class FloatingOverlayService : Service() {
         return LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = dp(32)
-            setPadding(dp(10), dp(7), dp(11), dp(7))
+            minimumHeight = dp(if (compact) 26 else 32)
+            setPadding(dp(if (compact) 8 else 10), dp(if (compact) 4 else 7), dp(if (compact) 8 else 11), dp(if (compact) 4 else 7))
             background = GradientDrawable().apply {
                 setColor(if (isSelected) accentColor else inactiveBg)
-                cornerRadius = dp(10).toFloat()
+                cornerRadius = dp(if (compact) 8 else 10).toFloat()
                 setStroke(dp(1), strokeColor)
             }
 
             val dot = View(context).apply {
-                layoutParams = LinearLayout.LayoutParams(dp(7), dp(7)).apply {
-                    marginEnd = dp(5)
+                layoutParams = LinearLayout.LayoutParams(dp(6), dp(6)).apply {
+                    marginEnd = dp(4)
                 }
                 background = GradientDrawable().apply {
                     shape = GradientDrawable.OVAL
@@ -1264,7 +1522,7 @@ class FloatingOverlayService : Service() {
                 text = label
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, if (compact) 10f else 11f)
                 paint.isFakeBoldText = isSelected
                 setTextColor(if (isSelected) activeText else inactiveText)
             }
@@ -1479,16 +1737,17 @@ class FloatingOverlayService : Service() {
             artBox.addView(pinBtn)
 
             // Bottom 2-line title strip
+            val compactCards = currentDims?.useSingleCompactControlRow == true
             val titleTv = TextView(this).apply {
                 text = card.title
                 maxLines = 2
                 minLines = 2
                 ellipsize = TextUtils.TruncateAt.END
                 gravity = Gravity.CENTER
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, if (compactCards) 9.5f else 10.5f)
                 paint.isFakeBoldText = true
                 setTextColor(if (isPlaying) Color.WHITE else Color.parseColor("#F8FAFC"))
-                setPadding(dp(4), dp(4), dp(4), dp(5))
+                setPadding(dp(3), dp(if (compactCards) 2 else 4), dp(3), dp(if (compactCards) 3 else 5))
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
@@ -1515,12 +1774,12 @@ class FloatingOverlayService : Service() {
         val container = (application as JrsVoiceApp).container
         val wrapper = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(8), dp(7), dp(8), dp(7))
+            setPadding(dp(8), dp(6), dp(8), dp(6))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
-                bottomMargin = dp(8)
+                bottomMargin = dp(6)
             }
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#CC141A23"))
@@ -1528,6 +1787,42 @@ class FloatingOverlayService : Service() {
                 setStroke(dp(1), Color.parseColor("#4D00E5FF"))
             }
         }
+        miniTtsWrapperView = wrapper
+
+        // Compact collapsible header shown only on landscape / screenHeightDp <= 420
+        val toggleHeader = TextView(this).apply {
+            text = "▸ Instant Voice"
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            paint.isFakeBoldText = true
+            setTextColor(Color.parseColor("#00E5FF"))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(2), dp(2), dp(2), dp(2))
+            minimumHeight = dp(22)
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            attachPressScale(this, 0.96f)
+            setOnClickListener {
+                isMiniTtsUserOverridden = true
+                isMiniTtsExpanded = !isMiniTtsExpanded
+                val activeDims = currentDims ?: computeCurrentOverlayDims()
+                applyMiniTtsCollapseState(activeDims)
+            }
+        }
+        miniTtsToggleHeader = toggleHeader
+
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        miniTtsBodyView = body
 
         // Top mini rows: 3 locked voice profile pills (পরি মনি / তিশা / হিরো আলম) + compact engine/voice badge
         val pillsRow = LinearLayout(this).apply {
@@ -1736,8 +2031,10 @@ class FloatingOverlayService : Service() {
         inputRow.addView(inputEt)
         inputRow.addView(playBtn)
 
-        wrapper.addView(topRow)
-        wrapper.addView(inputRow)
+        body.addView(topRow)
+        body.addView(inputRow)
+        wrapper.addView(toggleHeader)
+        wrapper.addView(body)
 
         updateMiniTtsUi(
             profile = container.ttsController.selectedProfile.value,
@@ -1868,6 +2165,7 @@ class FloatingOverlayService : Service() {
                 }
             )
         }
+        refreshMiniTtsToggleLabel(profile = profile, speakState = speakState, engineBadge = engineBadge)
     }
 
     private fun decodeSmallThumb(path: String, maxDim: Int): Bitmap? {

@@ -79,7 +79,7 @@ class OverlaySizingPolicyTest {
     }
 
     @Test
-    fun calculateOverlayLayout_landscape800x360_switchesToCompactLandscapeProfile() {
+    fun calculateOverlayLayout_landscape800x360_allocatesSufficientGridHeightAndCompactControls() {
         val density = 2.0f
         val widthPx = (800 * density).toInt()
         val heightPx = (360 * density).toInt()
@@ -95,10 +95,42 @@ class OverlaySizingPolicyTest {
 
         assertTrue(layout.isLandscape)
         assertTrue(layout.isCompactHeight)
+        assertTrue(layout.isUltraCompactLandscape)
+        assertTrue(layout.useSingleCompactControlRow)
+        assertTrue(layout.collapseMiniTtsByDefault)
         assertTrue(layout.panelWidthPx <= widthPx - layout.edgeMarginPx * 2)
         assertTrue(layout.panelHeightPx <= heightPx - layout.edgeMarginPx * 2)
-        assertTrue(layout.minGridHeightPx > 0)
-        assertEquals((34f * density).toInt(), layout.artHeightPx)
+        // ~0.88f of 360dp = 316.8dp -> ~634px
+        assertEquals(Math.round(heightPx * 0.88f), layout.panelHeightPx)
+        // Remaining height for 3-column grid must comfortably clear a thin strip (>= 160dp)
+        assertTrue(
+            "Expected >= 160dp for landscape grid, got ${layout.estimatedGridHeightPx / density}dp",
+            layout.estimatedGridHeightPx >= (160f * density).toInt()
+        )
+        assertTrue(layout.minGridHeightPx >= (120f * density).toInt())
+        assertEquals((32f * density).toInt(), layout.artHeightPx)
+    }
+
+    @Test
+    fun calculateOverlayLayout_heightAt420dpWithoutLandscapeFlag_stillUsesUltraCompactControls() {
+        val density = 2.0f
+        val widthPx = (360 * density).toInt()
+        val heightPx = (420 * density).toInt()
+
+        val layout = OverlaySizingPolicy.calculateOverlayLayout(
+            screenWidthPx = widthPx,
+            screenHeightPx = heightPx,
+            screenWidthDp = 360,
+            screenHeightDp = 420,
+            density = density,
+            isLandscape = false
+        )
+
+        assertTrue(layout.isUltraCompactLandscape)
+        assertTrue(layout.useSingleCompactControlRow)
+        assertTrue(layout.collapseMiniTtsByDefault)
+        assertTrue(layout.panelHeightPx <= heightPx - layout.edgeMarginPx * 2)
+        assertTrue(layout.estimatedGridHeightPx >= (200f * density).toInt())
     }
 
     @Test

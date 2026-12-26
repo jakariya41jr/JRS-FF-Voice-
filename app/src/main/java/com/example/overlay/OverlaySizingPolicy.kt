@@ -11,7 +11,12 @@ data class OverlayWindowDimensions(
     val artHeightPx: Int,
     val edgeMarginPx: Int,
     val isCompactHeight: Boolean,
-    val isLandscape: Boolean
+    val isLandscape: Boolean,
+    val isUltraCompactLandscape: Boolean = false,
+    val useSingleCompactControlRow: Boolean = false,
+    val collapseMiniTtsByDefault: Boolean = false,
+    val estimatedChromeHeightDp: Int = 240,
+    val estimatedGridHeightPx: Int = 0
 )
 
 data class EngineBadgeState(
@@ -25,8 +30,6 @@ data class EngineBadgeState(
  * (unit-testable on JVM across portrait, landscape, and low-DPI phone profiles).
  */
 object OverlaySizingPolicy {
-
-    const val DEVELOPER_WEBSITE_URL = "https://jakariya41jr.xyz/"
 
     fun calculateOverlayLayout(
         screenWidthPx: Int,
@@ -42,17 +45,26 @@ object OverlaySizingPolicy {
         val safeWidthDp = screenWidthDp.coerceAtLeast(240)
         val safeHeightDp = screenHeightDp.coerceAtLeast(240)
 
-        val isCompactHeight = isLandscape || safeHeightDp < 620
-        val edgeMarginPx = ((if (isCompactHeight || safeWidthDp <= 340) 6f else 10f) * safeDensity).roundToInt()
+        val isUltraCompactLandscape = isLandscape || safeHeightDp <= 420
+        val isCompactHeight = isUltraCompactLandscape || safeHeightDp < 620
+        val edgeMarginPx = when {
+            isUltraCompactLandscape -> (4f * safeDensity).roundToInt()
+            isCompactHeight || safeWidthDp <= 340 -> (6f * safeDensity).roundToInt()
+            else -> (10f * safeDensity).roundToInt()
+        }
 
         val widthFraction = when {
-            isLandscape -> 0.56f
+            isUltraCompactLandscape -> 0.62f
             safeWidthDp <= 340 -> 0.94f
             safeWidthDp <= 380 -> 0.92f
             else -> 0.88f
         }
-        val maxWidthDp = if (isLandscape) 420f else 336f
-        val minWidthDp = if (safeWidthDp <= 320) 256f else 276f
+        val maxWidthDp = if (isUltraCompactLandscape) 440f else 336f
+        val minWidthDp = when {
+            isUltraCompactLandscape -> 290f
+            safeWidthDp <= 320 -> 256f
+            else -> 276f
+        }
         val rawWidthPx = (safeWidthPx * widthFraction).roundToInt()
         val maxAllowedWidthPx = (safeWidthPx - edgeMarginPx * 2).coerceAtLeast((200f * safeDensity).roundToInt())
         val panelWidthPx = rawWidthPx
@@ -60,31 +72,41 @@ object OverlaySizingPolicy {
             .coerceAtMost(maxAllowedWidthPx)
 
         val heightFraction = when {
-            isLandscape -> 0.86f
+            isUltraCompactLandscape -> 0.88f
             safeHeightDp < 580 -> 0.82f
             safeHeightDp < 700 -> 0.76f
             else -> 0.68f
         }
         val maxHeightDp = when {
-            isLandscape -> safeHeightDp * 0.90f
+            isUltraCompactLandscape -> (safeHeightDp * 0.90f)
             safeHeightDp < 620 -> safeHeightDp * 0.84f
             else -> 540f
         }
-        val minHeightDp = if (isLandscape) 210f else 280f
+        val minHeightDp = if (isUltraCompactLandscape) 240f else 280f
         val maxAllowedHeightPx = (safeHeightPx - edgeMarginPx * 2).coerceAtLeast((180f * safeDensity).roundToInt())
         val panelHeightPx = (safeHeightPx * heightFraction)
             .roundToInt()
             .coerceIn((minHeightDp * safeDensity).roundToInt(), (maxHeightDp * safeDensity).roundToInt())
             .coerceAtMost(maxAllowedHeightPx)
 
+        // Merged single control row + collapsed Instant Voice bar leaves ~170-185dp for the grid on 360dp landscape.
+        val estimatedChromeHeightDp = when {
+            isUltraCompactLandscape -> 138
+            safeHeightDp < 620 -> 228
+            else -> 252
+        }
+        val estimatedGridHeightPx = (panelHeightPx - (estimatedChromeHeightDp * safeDensity).roundToInt())
+            .coerceAtLeast(0)
+
         val minGridHeightPx = when {
-            isLandscape -> (76f * safeDensity).roundToInt()
+            isUltraCompactLandscape -> (128f * safeDensity).roundToInt()
+                .coerceAtMost(estimatedGridHeightPx.coerceAtLeast((96f * safeDensity).roundToInt()))
             safeHeightDp < 600 -> (96f * safeDensity).roundToInt()
             else -> (132f * safeDensity).roundToInt()
         }
 
         val artHeightPx = when {
-            isLandscape -> (34f * safeDensity).roundToInt()
+            isUltraCompactLandscape -> (32f * safeDensity).roundToInt()
             safeWidthDp <= 340 || safeHeightDp < 600 -> (36f * safeDensity).roundToInt()
             safeWidthDp <= 380 -> (40f * safeDensity).roundToInt()
             else -> (46f * safeDensity).roundToInt()
@@ -97,7 +119,12 @@ object OverlaySizingPolicy {
             artHeightPx = artHeightPx,
             edgeMarginPx = edgeMarginPx,
             isCompactHeight = isCompactHeight,
-            isLandscape = isLandscape
+            isLandscape = isLandscape,
+            isUltraCompactLandscape = isUltraCompactLandscape,
+            useSingleCompactControlRow = isUltraCompactLandscape,
+            collapseMiniTtsByDefault = isUltraCompactLandscape,
+            estimatedChromeHeightDp = estimatedChromeHeightDp,
+            estimatedGridHeightPx = estimatedGridHeightPx
         )
     }
 

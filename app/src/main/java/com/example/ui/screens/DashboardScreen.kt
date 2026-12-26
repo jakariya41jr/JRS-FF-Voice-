@@ -1,7 +1,5 @@
 package com.example.ui.screens
 
-import android.content.Intent
-import android.net.Uri
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
@@ -56,7 +54,6 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Equalizer
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.GraphicEq
-import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
@@ -103,7 +100,6 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
@@ -114,7 +110,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import com.example.R
-import com.example.overlay.OverlaySizingPolicy
 import com.example.audio.AudioRouteState
 import com.example.audio.InjectionMode
 import com.example.audio.InjectionStatus
@@ -497,9 +492,7 @@ private fun TopBarSection(
     onRetryRoot: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
-    val context = LocalContext.current
     val badgeInteraction = remember { MutableInteractionSource() }
-    val websiteInteraction = remember { MutableInteractionSource() }
     val settingsInteraction = remember { MutableInteractionSource() }
 
     val badgeTargetColor = when (activeBackend) {
@@ -529,7 +522,7 @@ private fun TopBarSection(
             modifier = Modifier
                 .fillMaxWidth()
                 .statusBarsPadding()
-                .padding(horizontal = dimensionResource(id = R.dimen.screen_horizontal_padding), vertical = 8.dp),
+                .padding(horizontal = dimensionResource(id = R.dimen.screen_horizontal_padding), vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
@@ -584,48 +577,21 @@ private fun TopBarSection(
                 }
             }
 
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            IconButton(
+                onClick = onOpenSettings,
+                interactionSource = settingsInteraction,
+                modifier = Modifier
+                    .size(48.dp)
+                    .pressScale(settingsInteraction, pressedScale = 0.90f)
+                    .clip(CircleShape)
+                    .background(MutedCard)
+                    .testTag("open_settings_button")
             ) {
-                IconButton(
-                    onClick = {
-                        runCatching {
-                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(OverlaySizingPolicy.DEVELOPER_WEBSITE_URL))
-                            context.startActivity(intent)
-                        }
-                    },
-                    interactionSource = websiteInteraction,
-                    modifier = Modifier
-                        .size(48.dp)
-                        .pressScale(websiteInteraction, pressedScale = 0.90f)
-                        .clip(CircleShape)
-                        .background(MutedCard)
-                        .testTag("open_website_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.Language,
-                        contentDescription = "Open Developer Website",
-                        tint = CyanVoice
-                    )
-                }
-
-                IconButton(
-                    onClick = onOpenSettings,
-                    interactionSource = settingsInteraction,
-                    modifier = Modifier
-                        .size(48.dp)
-                        .pressScale(settingsInteraction, pressedScale = 0.90f)
-                        .clip(CircleShape)
-                        .background(MutedCard)
-                        .testTag("open_settings_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.Settings,
-                        contentDescription = "Settings",
-                        tint = MaterialTheme.colorScheme.onSurface
-                    )
-                }
+                Icon(
+                    imageVector = Icons.Filled.Settings,
+                    contentDescription = "Settings",
+                    tint = MaterialTheme.colorScheme.onSurface
+                )
             }
         }
     }
@@ -1146,7 +1112,7 @@ private fun ControlDeckCard(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = cardPadH, vertical = cardPadV),
+                    .padding(horizontal = cardPadH, vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
@@ -1209,7 +1175,7 @@ private fun ControlDeckCard(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = cardPadH, vertical = cardPadV),
+                        .padding(horizontal = cardPadH, vertical = 2.dp),
                     horizontalArrangement = Arrangement.spacedBy(sectionGap)
                 ) {
                     Button(
