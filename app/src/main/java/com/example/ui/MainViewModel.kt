@@ -515,6 +515,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 privilegeManager.pingShizukuHeartbeat()
             }
             soundEngine.sendHeartbeatCheck()
+            soundEngine.ensureActiveInjectionAttached("app_resume")
         }
     }
 

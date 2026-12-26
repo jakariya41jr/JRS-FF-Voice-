@@ -28,6 +28,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.TimeUnit
@@ -97,6 +99,9 @@ class SoundEngine(
 
     private val playbackGeneration = AtomicLong(0L)
     private val injectionGeneration = AtomicLong(0L)
+    private val routeConfigSeq = AtomicLong(0L)
+    private val routeConfigMutex = Mutex()
+    private val userRequestedInjection = AtomicBoolean(false)
     private val isRecoveringRoot = AtomicBoolean(false)
     private var rootRecoveryJob: Job? = null
 
@@ -357,14 +362,17 @@ class SoundEngine(
      */
     fun setInjectionEnabled(enabled: Boolean): Boolean {
         if (!enabled) {
-            return resetInjection()
+            userRequestedInjection.set(false)
+            return resetInjection(force = true)
         }
 
         if (!accessGateCheck()) {
+            userRequestedInjection.set(false)
             shutdown()
             return false
         }
 
+        userRequestedInjection.set(true)
         rootRecoveryJob?.cancel()
         rootRecoveryJob = null
         isRecoveringRoot.set(false)
@@ -615,10 +623,58 @@ class SoundEngine(
     }
 
     /**
-     * Cleanly resets injection state back to OFF (Speaker Mode) without stopping soundboard UI
-     * or clearing session auth. Safe to call after FAILED or SPEAKER_FALLBACK states.
+     * Re-attaches the user's desired elevated backend (Root AudioPolicy or Shizuku) if it was
+     * detached during Recents swipe, process hiccup, or mode transition — keeping both backends
+     * strictly isolated and never disturbing an already-healthy active session.
      */
-    fun resetInjection(): Boolean {
+    fun ensureActiveInjectionAttached(trigger: String): Boolean {
+        if (!accessGateCheck()) return false
+        val currentMode = _injectionStatus.value.mode
+        val pref = prefs.privilegeMode.value
+
+        // If Root or Shizuku is already healthy and running, just re-sync config & log snapshot.
+        if (currentMode == InjectionMode.ACTIVE_AUDIOPOLICY && activeEngine.isRunning) {
+            return true
+        }
+        if (currentMode == InjectionMode.STARTING || isRecoveringRoot.get()) {
+            return true
+        }
+
+        val shouldAutoAttach = userRequestedInjection.get() ||
+            currentMode == InjectionMode.ACTIVE_AUDIOPOLICY ||
+            (trigger == "app_resume" && rootChecker.isRootGranted && pref == PrivilegeModePreference.ROOT) ||
+            (trigger == "overlay_start" && (rootChecker.isRootGranted || pref == PrivilegeModePreference.SHIZUKU))
+        if (!shouldAutoAttach) return false
+
+        DiagnosticLogger.info("AUDIO", "Re-attaching audio injection (trigger=$trigger, pref=$pref, prevMode=$currentMode)")
+        return setInjectionEnabled(true)
+    }
+
+    /**
+     * Cleanly resets injection state back to OFF (Speaker Mode) without stopping soundboard UI
+     * or clearing session auth. Guards against accidental reset_injection -> SPEAKER cycles
+     * while Root AudioPolicy is active and healthy unless [force] is explicitly true.
+     */
+    fun resetInjection(force: Boolean = false): Boolean {
+        val currentMode = _injectionStatus.value.mode
+        val rootHealthy = activeEngine.backendType == AudioBackendType.ROOT &&
+            activeEngine.isRunning &&
+            runCatching { rootEngine.sendPing(_myVoiceEnabled.value) }.getOrDefault(false)
+        if (!RootSessionRecoveryPolicy.shouldAllowResetInjection(currentMode, rootHealthy, force)) {
+            DiagnosticLogger.info("AUDIO", "Ignored unnecessary reset_injection while Root AudioPolicy is active and healthy")
+            val desiredVoice = _myVoiceEnabled.value
+            engineScope.launch(Dispatchers.IO) {
+                routeConfigMutex.withLock {
+                    activeEngine.updateMyVoice(desiredVoice)
+                    logActiveRoutingSnapshot("reset_injection_guarded")
+                }
+            }
+            return true
+        }
+
+        if (force) {
+            userRequestedInjection.set(false)
+        }
         injectionGeneration.incrementAndGet()
         rootRecoveryJob?.cancel()
         rootRecoveryJob = null
@@ -690,22 +746,25 @@ class SoundEngine(
             shutdown()
             return false
         }
+        val seq = routeConfigSeq.incrementAndGet()
         _myVoiceEnabled.value = enabled
-        // Dispatch control IPC off the UI/overlay thread so toggling My Voice never stalls frames or UI.
+        updateRouteState()
+        // Serialize Config/Route IPC strictly in causal order so rapid my_voice_on/off toggles
+        // never race, reorder commands, starve the mic ring buffer, or disturb active clip playback.
         engineScope.launch(Dispatchers.IO) {
-            activeEngine.updateMyVoice(_myVoiceEnabled.value)
-            logActiveRoutingSnapshot("my_voice_${if (_myVoiceEnabled.value) "on" else "off"}")
-        }
-        if (_injectionStatus.value.mode == InjectionMode.ACTIVE_ALSA_LOOPBACK && rootChecker.isRootGranted) {
-            val isSoundboardPlaying = _playingCardId.value != null
-            engineScope.launch(Dispatchers.IO) {
-                rootChecker.applyAlsaUplinkState(
-                    injecting = isSoundboardPlaying,
-                    keepLiveMicOn = _myVoiceEnabled.value
-                )
+            routeConfigMutex.withLock {
+                if (seq < routeConfigSeq.get()) return@withLock
+                val desired = _myVoiceEnabled.value
+                activeEngine.updateMyVoice(desired)
+                if (_injectionStatus.value.mode == InjectionMode.ACTIVE_ALSA_LOOPBACK && rootChecker.isRootGranted) {
+                    rootChecker.applyAlsaUplinkState(
+                        injecting = _playingCardId.value != null,
+                        keepLiveMicOn = desired
+                    )
+                }
+                logActiveRoutingSnapshot("my_voice_${if (desired) "on" else "off"}")
             }
         }
-        updateRouteState()
         return true
     }
 
@@ -716,6 +775,7 @@ class SoundEngine(
     fun stopInjectionSafelyForPrivilegeLoss() {
         val mode = _injectionStatus.value.mode
         if (mode == InjectionMode.OFF) return
+        userRequestedInjection.set(false)
         injectionGeneration.incrementAndGet()
         rootRecoveryJob?.cancel()
         rootRecoveryJob = null
@@ -1001,17 +1061,43 @@ class SoundEngine(
             }
         }
 
+        val isCancelledNow: () -> Boolean = { cancelled.get() || playbackGeneration.get() != generation }
+
+        // If user expects elevated injection (Root or Shizuku) and it is temporarily detached/recovering,
+        // trigger re-attachment and wait briefly rather than playing unrouted on local speaker only.
+        if (userRequestedInjection.get() && activeEngine.backendType == AudioBackendType.SPEAKER && !isCancelledNow()) {
+            ensureActiveInjectionAttached("clip_start")
+            val reattachDeadline = System.currentTimeMillis() + 350L
+            while (!isCancelledNow() &&
+                !activeEngine.isRunning &&
+                (_injectionStatus.value.mode == InjectionMode.STARTING || isRecoveringRoot.get()) &&
+                System.currentTimeMillis() < reattachDeadline
+            ) {
+                try {
+                    Thread.sleep(40L)
+                } catch (_: InterruptedException) {
+                    break
+                }
+            }
+        }
+
         val backendType = activeEngine.backendType
         val isRootActiveOrRecovering = backendType == AudioBackendType.ROOT &&
             (activeEngine.isRunning || isRecoveringRoot.get())
-        val targetRate = if (isRootActiveOrRecovering || (backendType == AudioBackendType.SHIZUKU && activeEngine.isRunning)) {
+        val isElevatedActive = isRootActiveOrRecovering || (backendType == AudioBackendType.SHIZUKU && activeEngine.isRunning)
+        val targetRate = if (isElevatedActive) {
             activeEngine.activeSampleRate.coerceIn(16000, 48000)
         } else {
             0 // Match decoded stream native sample rate on Speaker-only mode
         }
+
+        // Wait briefly when elevated AudioPolicy is active but no MIC / VOICE_COMMUNICATION capture
+        // session has attached yet (sources=[none]) so clips enter the active uplink cleanly.
+        if (isElevatedActive && !isCancelledNow()) {
+            waitForActiveCaptureSession(isCancelledNow)
+        }
         logActiveRoutingSnapshot("clip_start")
 
-        val isCancelledNow: () -> Boolean = { cancelled.get() || playbackGeneration.get() != generation }
         var totalDurMs = card.durationMs.coerceAtLeast(1L)
         val playbackStartMs = System.currentTimeMillis()
         var ringRef: ReservedPcmRingBuffer? = null
@@ -1968,6 +2054,7 @@ class SoundEngine(
      * and restores normal mic/audio state so phone calls work normally.
      */
     fun shutdown() {
+        userRequestedInjection.set(false)
         playbackGeneration.incrementAndGet()
         injectionGeneration.incrementAndGet()
         rootRecoveryJob?.cancel()
@@ -2049,6 +2136,43 @@ class SoundEngine(
                 audioManager.mode = AudioManager.MODE_NORMAL
             }
         } catch (_: Throwable) {
+        }
+    }
+
+    private fun readActiveRecordingSources(): IntArray? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return null
+        return runCatching {
+            audioManager.activeRecordingConfigurations
+                .map { cfg -> cfg.clientAudioSource }
+                .distinct()
+                .toIntArray()
+        }.getOrNull()
+    }
+
+    private fun waitForActiveCaptureSession(isCancelledNow: () -> Boolean) {
+        val initialSources = readActiveRecordingSources() ?: return
+        if (!AudioCaptureAttachmentPolicy.shouldWaitForCaptureSession(true, initialSources)) {
+            return
+        }
+        DiagnosticLogger.info(
+            "AUDIO",
+            "clip_start saw sources=[none]; waiting up to ${AudioCaptureAttachmentPolicy.CAPTURE_WAIT_TIMEOUT_MS}ms for MIC/VOICE_COMMUNICATION"
+        )
+        val deadlineMs = System.currentTimeMillis() + AudioCaptureAttachmentPolicy.CAPTURE_WAIT_TIMEOUT_MS
+        while (!isCancelledNow() && System.currentTimeMillis() < deadlineMs) {
+            try {
+                Thread.sleep(AudioCaptureAttachmentPolicy.CAPTURE_WAIT_POLL_MS)
+            } catch (_: InterruptedException) {
+                break
+            }
+            val polled = readActiveRecordingSources() ?: return
+            if (AudioCaptureAttachmentPolicy.hasRoutableCaptureSession(polled)) {
+                logActiveRoutingSnapshot("clip_start_capture_attached")
+                return
+            }
+        }
+        if (!isCancelledNow()) {
+            logActiveRoutingSnapshot("clip_start_capture_still_none")
         }
     }
 

@@ -134,6 +134,9 @@ class KeepAliveService : Service() {
         }
 
         val injectorAlive = container.soundEngine.sendHeartbeatCheck()
+        if (!injectorAlive || reason == "TaskRemoved" || forceShizukuRebind) {
+            container.soundEngine.ensureActiveInjectionAttached("keepalive_$reason")
+        }
         val needShizukuCheck = pref == PrivilegeModePreference.SHIZUKU ||
             (pref == PrivilegeModePreference.AUTO && !container.rootChecker.isRootGranted)
 
@@ -231,13 +234,11 @@ class KeepAliveService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        val container = (application as? JrsVoiceApp)?.container
-        if (container != null) {
-            container.invalidateSessionForRecentsDismissal("KeepAliveService.onTaskRemoved")
-        } else {
-            DiagnosticLogger.info("AUTH", "Task removed in KeepAliveService — stopping service")
+        // Keep foreground Keep-Alive service and active audio injection session alive across Recents dismissal.
+        DiagnosticLogger.info("KEEPALIVE", "Task removed from Recents — preserving active session & Keep-Alive service")
+        serviceScope.launch {
+            runRecoveryCheck(reason = "TaskRemoved", forceShizukuRebind = true)
         }
-        stopSelf()
         super.onTaskRemoved(rootIntent)
     }
 

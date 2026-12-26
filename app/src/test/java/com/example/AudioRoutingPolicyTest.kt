@@ -1,5 +1,6 @@
 package com.example
 
+import com.example.audio.AudioCaptureAttachmentPolicy
 import com.example.audio.AudioCapturePresetPolicy
 import com.example.audio.InjectionMode
 import com.example.audio.RootSessionRecoveryPolicy
@@ -210,5 +211,51 @@ class AudioRoutingPolicyTest {
         assertFalse(RootSessionRecoveryPolicy.shouldTreatWriteErrorAsFatal(consecutiveErrors = 1, writeCode = -3))
         assertFalse(RootSessionRecoveryPolicy.shouldTreatWriteErrorAsFatal(consecutiveErrors = 19, writeCode = -3))
         assertTrue(RootSessionRecoveryPolicy.shouldTreatWriteErrorAsFatal(consecutiveErrors = 20, writeCode = -3))
+    }
+
+    @Test
+    fun shouldAllowResetInjection_blocksAccidentalDowngradeWhenRootHealthy() {
+        assertFalse(
+            RootSessionRecoveryPolicy.shouldAllowResetInjection(
+                currentMode = InjectionMode.ACTIVE_AUDIOPOLICY,
+                isRootActiveAndHealthy = true,
+                forceReset = false
+            )
+        )
+        assertTrue(
+            RootSessionRecoveryPolicy.shouldAllowResetInjection(
+                currentMode = InjectionMode.ACTIVE_AUDIOPOLICY,
+                isRootActiveAndHealthy = true,
+                forceReset = true
+            )
+        )
+        assertTrue(
+            RootSessionRecoveryPolicy.shouldAllowResetInjection(
+                currentMode = InjectionMode.ACTIVE_AUDIOPOLICY,
+                isRootActiveAndHealthy = false,
+                forceReset = false
+            )
+        )
+        assertTrue(
+            RootSessionRecoveryPolicy.shouldAllowResetInjection(
+                currentMode = InjectionMode.SPEAKER_FALLBACK,
+                isRootActiveAndHealthy = false,
+                forceReset = false
+            )
+        )
+    }
+
+    @Test
+    fun captureAttachmentPolicy_waitsOnlyWhenElevatedAndNoRoutableSourceActive() {
+        assertTrue(AudioCaptureAttachmentPolicy.isRoutableCaptureSource(AudioCapturePresetPolicy.SOURCE_MIC))
+        assertTrue(AudioCaptureAttachmentPolicy.isRoutableCaptureSource(AudioCapturePresetPolicy.SOURCE_VOICE_COMMUNICATION))
+        assertFalse(AudioCaptureAttachmentPolicy.isRoutableCaptureSource(AudioCapturePresetPolicy.SOURCE_CAMCORDER))
+        assertFalse(AudioCaptureAttachmentPolicy.isRoutableCaptureSource(AudioCapturePresetPolicy.SOURCE_DEFAULT))
+
+        assertTrue(AudioCaptureAttachmentPolicy.shouldWaitForCaptureSession(isElevatedActive = true, activeSources = intArrayOf()))
+        assertTrue(AudioCaptureAttachmentPolicy.shouldWaitForCaptureSession(isElevatedActive = true, activeSources = intArrayOf(AudioCapturePresetPolicy.SOURCE_CAMCORDER)))
+        assertFalse(AudioCaptureAttachmentPolicy.shouldWaitForCaptureSession(isElevatedActive = true, activeSources = intArrayOf(AudioCapturePresetPolicy.SOURCE_MIC)))
+        assertFalse(AudioCaptureAttachmentPolicy.shouldWaitForCaptureSession(isElevatedActive = true, activeSources = intArrayOf(AudioCapturePresetPolicy.SOURCE_VOICE_COMMUNICATION)))
+        assertFalse(AudioCaptureAttachmentPolicy.shouldWaitForCaptureSession(isElevatedActive = false, activeSources = intArrayOf()))
     }
 }

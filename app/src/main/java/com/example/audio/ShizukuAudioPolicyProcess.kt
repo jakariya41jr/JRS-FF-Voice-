@@ -173,6 +173,9 @@ object ShizukuAudioPolicyProcess {
         }
 
         @Synchronized
+        fun available(): Int = count
+
+        @Synchronized
         fun clear() {
             head = 0
             tail = 0
@@ -603,7 +606,7 @@ object ShizukuAudioPolicyProcess {
             when (parsed) {
                 is ShizukuIpcCommand.Config -> {
                     myVoiceEnabled = parsed.myVoiceEnabled
-                    writeLog("INFO", "CMD CONFIG myVoice=$myVoiceEnabled")
+                    writeLog("INFO", "CMD CONFIG myVoice=$myVoiceEnabled micRingAvail=${micRingBuffer.available()}")
                 }
                 is ShizukuIpcCommand.StopClip -> {
                     myVoiceEnabled = parsed.myVoiceEnabled
@@ -652,13 +655,38 @@ object ShizukuAudioPolicyProcess {
             return false
         }
 
+        val micPrebufferTarget = frameSamples * 2 // 40ms live mic jitter cushion
+        var micStreamActive = false
+        var micPrebufferWaitStartMs = 0L
+        var dryMicFrames = 0
+
         fun popMicFrameIfEnabled(): Int {
             if (!myVoiceEnabled) {
+                micStreamActive = false
+                micPrebufferWaitStartMs = 0L
+                dryMicFrames = 0
                 micGuardrail.reset()
                 return 0
             }
+            val avail = micRingBuffer.available()
+            if (!micStreamActive) {
+                if (avail > 0) {
+                    val now = System.currentTimeMillis()
+                    if (micPrebufferWaitStartMs == 0L) micPrebufferWaitStartMs = now
+                    if (avail >= micPrebufferTarget || (now - micPrebufferWaitStartMs) >= 60L) {
+                        micStreamActive = true
+                        micPrebufferWaitStartMs = 0L
+                        dryMicFrames = 0
+                    }
+                } else {
+                    micPrebufferWaitStartMs = 0L
+                    return 0
+                }
+            }
+            if (!micStreamActive) return 0
             val popped = micRingBuffer.popInto(micSamplesBuf, frameSamples)
             return if (popped > 0) {
+                dryMicFrames = 0
                 if (popped < frameSamples) {
                     micGuardrail.fillUnderrunFade(micSamplesBuf, popped, frameSamples, countAsUnderrun = false)
                 } else {
@@ -667,7 +695,18 @@ object ShizukuAudioPolicyProcess {
                 frameSamples
             } else {
                 micGuardrail.fillUnderrunFade(micSamplesBuf, 0, frameSamples, countAsUnderrun = false)
-                if (micSamplesBuf.any { it != 0.toShort() }) frameSamples else 0
+                if (micSamplesBuf.any { it != 0.toShort() }) {
+                    dryMicFrames = 0
+                    frameSamples
+                } else {
+                    dryMicFrames++
+                    if (dryMicFrames >= 4) {
+                        micStreamActive = false
+                        dryMicFrames = 0
+                        micPrebufferWaitStartMs = 0L
+                    }
+                    0
+                }
             }
         }
 
@@ -815,6 +854,7 @@ object ShizukuAudioPolicyProcess {
         val frameSamples = (session.sampleRate / 50).coerceAtLeast(320)
         val micBuf = ShortArray(frameSamples)
         var micRecord: AudioRecord? = null
+        var micOffSinceMs = 0L
         var consecutiveZeroReads = 0
         var openFailCount = 0
 
@@ -822,9 +862,17 @@ object ShizukuAudioPolicyProcess {
             while (running.get()) {
                 if (!myVoiceEnabled) {
                     if (micRecord != null) {
-                        closeShizukuMicRecorder(micRecord)
-                        micRecord = null
-                        micRingBuffer.clear()
+                        val now = System.currentTimeMillis()
+                        if (micOffSinceMs == 0L) micOffSinceMs = now
+                        // Debounce close for 200ms so rapid toggles never starve or churn AudioRecord.
+                        if (now - micOffSinceMs >= AudioCaptureAttachmentPolicy.MIC_CLOSE_DEBOUNCE_MS) {
+                            closeShizukuMicRecorder(micRecord)
+                            micRecord = null
+                            micRingBuffer.clear()
+                            micOffSinceMs = 0L
+                        }
+                    } else {
+                        micOffSinceMs = 0L
                     }
                     consecutiveZeroReads = 0
                     openFailCount = 0
@@ -835,6 +883,7 @@ object ShizukuAudioPolicyProcess {
                     }
                     continue
                 }
+                micOffSinceMs = 0L
 
                 if (micRecord == null) {
                     micRecord = openShizukuMicRecorder(session.sampleRate, frameSamples, session.excludeUidApplied)

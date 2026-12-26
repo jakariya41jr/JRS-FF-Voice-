@@ -124,4 +124,39 @@ object RootSessionRecoveryPolicy {
         if (writeCode == -6 && consecutiveErrors >= 3) return true // AudioTrack.ERROR_DEAD_OBJECT
         return consecutiveErrors >= 20
     }
+
+    /**
+     * Prevents accidental reset_injection -> SPEAKER downgrades while Root AudioPolicy is active
+     * and healthy, unless the caller explicitly forces a shutdown/toggle OFF.
+     */
+    fun shouldAllowResetInjection(
+        currentMode: InjectionMode,
+        isRootActiveAndHealthy: Boolean,
+        forceReset: Boolean
+    ): Boolean {
+        if (forceReset) return true
+        return !(currentMode == InjectionMode.ACTIVE_AUDIOPOLICY && isRootActiveAndHealthy)
+    }
+}
+
+object AudioCaptureAttachmentPolicy {
+    const val CAPTURE_WAIT_TIMEOUT_MS = 600L
+    const val CAPTURE_WAIT_POLL_MS = 60L
+    const val MIC_CLOSE_DEBOUNCE_MS = 200L
+
+    fun isRoutableCaptureSource(source: Int): Boolean {
+        return source == AudioCapturePresetPolicy.SOURCE_MIC ||
+            source == AudioCapturePresetPolicy.SOURCE_VOICE_COMMUNICATION
+    }
+
+    fun hasRoutableCaptureSession(activeSources: IntArray): Boolean {
+        return activeSources.any { isRoutableCaptureSource(it) }
+    }
+
+    fun shouldWaitForCaptureSession(
+        isElevatedActive: Boolean,
+        activeSources: IntArray
+    ): Boolean {
+        return isElevatedActive && !hasRoutableCaptureSession(activeSources)
+    }
 }

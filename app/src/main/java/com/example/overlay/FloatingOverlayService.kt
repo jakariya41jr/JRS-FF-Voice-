@@ -62,6 +62,7 @@ import com.example.data.db.SoundFolderEntity
 import com.example.data.repository.FolderTabOrderHelper
 import com.example.data.repository.LibraryFilterHelper
 import com.example.data.repository.OverlayTabHelper
+import com.example.system.DiagnosticLogger
 import com.example.tts.TtsSpeakState
 import com.example.tts.TtsVoiceProfile
 import kotlinx.coroutines.CoroutineScope
@@ -207,6 +208,7 @@ class FloatingOverlayService : Service() {
         }
 
         container.soundEngine.setOverlayRunning(true)
+        container.soundEngine.ensureActiveInjectionAttached("overlay_start")
 
         if (rootContainer == null) {
             attachOverlayWindow()
@@ -218,9 +220,9 @@ class FloatingOverlayService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        val container = (application as? JrsVoiceApp)?.container
-        container?.invalidateSessionForRecentsDismissal("FloatingOverlayService.onTaskRemoved")
-        stopSelf()
+        // Preserve active overlay and audio injection session when app is dismissed from Recents.
+        DiagnosticLogger.info("OVERLAY", "Task removed from Recents — keeping overlay & active session alive")
+        (application as? JrsVoiceApp)?.container?.soundEngine?.ensureActiveInjectionAttached("overlay_task_removed")
         super.onTaskRemoved(rootIntent)
     }
 
