@@ -71,6 +71,20 @@ class SoundEngine(
     private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val injectorClient = RootAudioInjectorClient(appContext)
+    private val rootEngine: AudioInjectorEngine = RootAudioInjectorEngine(injectorClient)
+    private val shizukuEngine: AudioInjectorEngine = ShizukuAudioInjectorEngine(appContext)
+    private val speakerEngine: AudioInjectorEngine = SpeakerAudioInjectorEngine()
+
+    @Volatile
+    private var activeEngine: AudioInjectorEngine = speakerEngine
+
+    val activeBackendType: AudioBackendType
+        get() = activeEngine.backendType
+
+    val lastShizukuError: String?
+        get() = shizukuEngine.lastError
+
+    fun shizukuLogFile(): File? = shizukuEngine.getLogFile()
 
     private val playbackGeneration = AtomicLong(0L)
     private val injectionGeneration = AtomicLong(0L)
@@ -133,15 +147,21 @@ class SoundEngine(
     val isOverlayRunning: StateFlow<Boolean> = _isOverlayRunning.asStateFlow()
 
     init {
-        injectorClient.onUnexpectedDrop = { reason ->
+        rootEngine.onUnexpectedDrop = { reason ->
             engineScope.launch {
-                handleUnexpectedInjectorDrop(reason)
+                handleUnexpectedRootInjectorDrop(reason)
+            }
+        }
+        shizukuEngine.onUnexpectedDrop = { reason ->
+            engineScope.launch {
+                handleUnexpectedShizukuInjectorDrop(reason)
             }
         }
         enforceDefaultMicBlock()
     }
 
-    private suspend fun handleUnexpectedInjectorDrop(reason: String) {
+    private suspend fun handleUnexpectedRootInjectorDrop(reason: String) {
+        if (activeEngine.backendType != AudioBackendType.ROOT) return
         val prevMode = _injectionStatus.value.mode
         if (prevMode != InjectionMode.ACTIVE_AUDIOPOLICY) return
         DiagnosticLogger.error("AUDIO", "Root injector dropped mid-session: $reason")
@@ -159,6 +179,7 @@ class SoundEngine(
             DiagnosticLogger.warn("AUDIO", "Switched safely to ALSA Loopback Card ${caps.loopbackCardIndex}")
         } else {
             restoreNormalAudioState()
+            activeEngine = speakerEngine
             _injectionStatus.value = InjectionStatus(
                 mode = InjectionMode.SPEAKER_FALLBACK,
                 label = "Fallback Active (Tap to Retry)",
@@ -169,16 +190,43 @@ class SoundEngine(
         updateRouteState()
     }
 
+    private fun handleUnexpectedShizukuInjectorDrop(reason: String) {
+        if (activeEngine.backendType != AudioBackendType.SHIZUKU) return
+        DiagnosticLogger.warn("SHIZUKU", "Shizuku injector dropped; falling back to Speaker: $reason")
+        activeEngine = speakerEngine
+        speakerEngine.start(AudioEngineStartConfig(apkPath = "", preferredSampleRate = 48000))
+        _injectionStatus.value = InjectionStatus(
+            mode = InjectionMode.SPEAKER_FALLBACK,
+            label = "Speaker Fallback (Shizuku Dropped)",
+            diagnosticReason = "Shizuku stopped ($reason). Soundboard & Speaker playback remain active."
+        )
+        updateRouteState()
+    }
+
     fun sendHeartbeatCheck(): Boolean {
         return when (_injectionStatus.value.mode) {
             InjectionMode.ACTIVE_AUDIOPOLICY -> {
-                val alive = injectorClient.sendPing(_myVoiceEnabled.value)
-                if (!alive) {
-                    engineScope.launch {
-                        handleUnexpectedInjectorDrop("Heartbeat ping failed (process exited)")
+                when (activeEngine.backendType) {
+                    AudioBackendType.ROOT -> {
+                        val alive = rootEngine.sendPing(_myVoiceEnabled.value)
+                        if (!alive) {
+                            engineScope.launch {
+                                handleUnexpectedRootInjectorDrop("Heartbeat ping failed (process exited)")
+                            }
+                        }
+                        alive
                     }
+                    AudioBackendType.SHIZUKU -> {
+                        val alive = shizukuEngine.sendPing(_myVoiceEnabled.value)
+                        if (!alive) {
+                            engineScope.launch {
+                                handleUnexpectedShizukuInjectorDrop("Shizuku heartbeat ping failed")
+                            }
+                        }
+                        alive
+                    }
+                    AudioBackendType.SPEAKER -> true
                 }
-                alive
             }
             InjectionMode.ACTIVE_ALSA_LOOPBACK -> rootChecker.isRootGranted
             else -> true
@@ -191,7 +239,7 @@ class SoundEngine(
      */
     fun enforceDefaultMicBlock() {
         _myVoiceEnabled.value = false
-        injectorClient.updateMyVoice(false)
+        activeEngine.updateMyVoice(false)
         updateRouteState()
     }
 
@@ -223,7 +271,7 @@ class SoundEngine(
             val injGen = injectionGeneration.incrementAndGet()
             _injectionStatus.value = InjectionStatus(
                 mode = InjectionMode.STARTING,
-                label = "Checking Shizuku / Temp Root...",
+                label = "Starting isolated Shizuku backend...",
                 diagnosticReason = null
             )
             updateRouteState()
@@ -232,76 +280,79 @@ class SoundEngine(
                 val shizuku = withContext(Dispatchers.IO) { shizukuStatusProvider() }
                 if (injectionGeneration.get() != injGen) return@launch
 
-                // Never assume /system mount or permissive SELinux in Temp Root / Shizuku mode.
-                if (rootChecker.isRootGranted) {
+                // Strictly isolate Shizuku backend from Root pipes and state.
+                if (shizuku.isRunning && shizuku.isPermissionGranted) {
                     val result = withContext(Dispatchers.IO) {
-                        val suBinary = rootChecker.resolvedSuPath ?: "su"
                         val apkPath = rootChecker.getAppApkPath()
-                        injectorClient.resetStaleState()
-                        injectorClient.start(
-                            suBinary = suBinary,
-                            apkPath = apkPath,
-                            preferredSampleRate = 48000,
-                            appPackage = appContext.packageName,
-                            modeTag = "temp_shizuku"
+                        shizukuEngine.resetStaleState()
+                        shizukuEngine.start(
+                            AudioEngineStartConfig(
+                                apkPath = apkPath,
+                                preferredSampleRate = 48000,
+                                appPackage = appContext.packageName,
+                                modeTag = "shizuku"
+                            )
                         )
                     }
                     if (injectionGeneration.get() != injGen) {
-                        if (result is InjectorStartResult.Ready) {
-                            withContext(Dispatchers.IO) { injectorClient.stop() }
+                        if (result is AudioEngineStartResult.Ready) {
+                            withContext(Dispatchers.IO) { shizukuEngine.stop() }
                         }
                         return@launch
                     }
                     when (result) {
-                        is InjectorStartResult.Ready -> {
-                            injectorClient.updateMyVoice(_myVoiceEnabled.value)
+                        is AudioEngineStartResult.Ready -> {
+                            activeEngine = shizukuEngine
+                            shizukuEngine.updateMyVoice(_myVoiceEnabled.value)
                             runCatching { audioManager.isMicrophoneMute = false }
-                            val shizukuTag = if (shizuku.isRunning && shizuku.isPermissionGranted) " + Shizuku" else ""
                             _injectionStatus.value = InjectionStatus(
                                 mode = InjectionMode.ACTIVE_AUDIOPOLICY,
-                                label = "Injection ON (Temp Root$shizukuTag)",
-                                diagnosticReason = "Dynamic AudioPolicy (${result.sampleRate} Hz) — no /system mount used"
+                                label = "Injection ON (Shizuku AudioPolicy)",
+                                diagnosticReason = result.detail
                             )
                         }
-                        is InjectorStartResult.Failed -> {
+                        is AudioEngineStartResult.FallbackRequired -> {
                             restoreNormalAudioState()
-                            DiagnosticLogger.warn("AUDIO", "Temp Root AudioPolicy failed: ${result.reason}")
-                            val shizukuHint = when {
-                                shizuku.isRunning && shizuku.isPermissionGranted -> "Shizuku ready"
-                                shizuku.isRunning -> "Shizuku permission needed"
-                                else -> "Shizuku not running"
-                            }
+                            activeEngine = speakerEngine
+                            speakerEngine.start(AudioEngineStartConfig(apkPath = "", preferredSampleRate = 48000))
                             _injectionStatus.value = InjectionStatus(
                                 mode = InjectionMode.SPEAKER_FALLBACK,
-                                label = "Fallback Active (Soundboard Ready)",
-                                diagnosticReason = "${result.reason} • $shizukuHint. My Voice & Sound Library active — tap Retry/Reset."
+                                label = "Shizuku Fallback (Speaker Mode)",
+                                diagnosticReason = "${result.reason} • See shizuku_inject.log. Speaker/Soundboard mode remains active."
+                            )
+                        }
+                        is AudioEngineStartResult.Failed -> {
+                            restoreNormalAudioState()
+                            activeEngine = speakerEngine
+                            speakerEngine.start(AudioEngineStartConfig(apkPath = "", preferredSampleRate = 48000))
+                            _injectionStatus.value = InjectionStatus(
+                                mode = InjectionMode.SPEAKER_FALLBACK,
+                                label = "Shizuku Fallback (Speaker Mode)",
+                                diagnosticReason = "${result.reason} • Speaker/Soundboard mode remains active."
                             )
                         }
                     }
                 } else {
                     restoreNormalAudioState()
+                    activeEngine = speakerEngine
+                    speakerEngine.start(AudioEngineStartConfig(apkPath = "", preferredSampleRate = 48000))
                     val label: String
                     val reason: String
                     when {
-                        shizuku.isRunning && shizuku.isPermissionGranted -> {
-                            label = "Shizuku Active (Soundboard Fallback)"
-                            reason = "Shizuku connected (UID ${shizuku.shizukuUid ?: 2000}). Android OS blocks non-root Shizuku from direct Free Fire VC mic injection; Root (uid=0) is required for VC routing. Soundboard mode active."
-                            DiagnosticLogger.ok("AUDIO", "Shizuku Test Injection OK — connected (UID ${shizuku.shizukuUid ?: 2000}), Soundboard Fallback ready")
-                        }
                         shizuku.isRunning && shizuku.isPermissionExplicitlyDenied -> {
-                            label = "Soundboard Fallback (Shizuku Denied)"
-                            reason = "Shizuku binder permission denied. Grant it in Settings → Shizuku, or keep using Soundboard mode."
-                            DiagnosticLogger.warn("SHIZUKU", "Test Injection: Shizuku permission denied")
+                            label = "Speaker Fallback (Shizuku Denied)"
+                            reason = "Shizuku binder permission denied. Grant it in Settings → Shizuku, or keep using Speaker mode."
+                            DiagnosticLogger.warn("SHIZUKU", "Shizuku permission denied; using Speaker fallback")
                         }
                         shizuku.isRunning -> {
-                            label = "Soundboard Fallback (Perm Required)"
-                            reason = "Shizuku is running but needs permission. Soundboard & My Voice controls remain active."
-                            DiagnosticLogger.warn("SHIZUKU", "Test Injection: Shizuku permission required")
+                            label = "Speaker Fallback (Perm Required)"
+                            reason = "Shizuku is running but needs permission. Speaker & Soundboard controls remain active."
+                            DiagnosticLogger.warn("SHIZUKU", "Shizuku permission required; using Speaker fallback")
                         }
                         else -> {
-                            label = "Soundboard Fallback (Shizuku Off)"
-                            reason = "Shizuku is not running. Start Shizuku for elevated routing, or use Soundboard mode normally."
-                            DiagnosticLogger.warn("SHIZUKU", "Test Injection: Shizuku daemon not running")
+                            label = "Speaker Fallback (Shizuku Off)"
+                            reason = "Shizuku is not running. Start Shizuku for elevated routing, or use Speaker mode normally."
+                            DiagnosticLogger.warn("SHIZUKU", "Shizuku daemon not running; using Speaker fallback")
                         }
                     }
                     _injectionStatus.value = InjectionStatus(
@@ -374,46 +425,49 @@ class SoundEngine(
             val suBinary = rootChecker.resolvedSuPath ?: "su"
             val result = withContext(Dispatchers.IO) {
                 val apkPath = rootChecker.getAppApkPath()
-                injectorClient.resetStaleState()
-                injectorClient.start(
-                    suBinary = suBinary,
-                    apkPath = apkPath,
-                    preferredSampleRate = 48000,
-                    appPackage = appContext.packageName,
-                    modeTag = "permanent"
+                rootEngine.resetStaleState()
+                rootEngine.start(
+                    AudioEngineStartConfig(
+                        apkPath = apkPath,
+                        preferredSampleRate = 48000,
+                        appPackage = appContext.packageName,
+                        suBinary = suBinary,
+                        modeTag = "permanent"
+                    )
                 )
             }
 
             if (injectionGeneration.get() != injGen) {
-                if (result is InjectorStartResult.Ready) {
-                    withContext(Dispatchers.IO) { injectorClient.stop() }
+                if (result is AudioEngineStartResult.Ready) {
+                    withContext(Dispatchers.IO) { rootEngine.stop() }
                 }
                 return@launch
             }
 
             when (result) {
-                is InjectorStartResult.Ready -> {
-                    injectorClient.updateMyVoice(_myVoiceEnabled.value)
+                is AudioEngineStartResult.Ready -> {
+                    activeEngine = rootEngine
+                    rootEngine.updateMyVoice(_myVoiceEnabled.value)
                     try {
                         audioManager.isMicrophoneMute = false
                     } catch (_: Throwable) {
                     }
-                    val detail = if (result.excludeUidApplied) {
-                        "Dynamic AudioPolicy (${result.sampleRate} Hz, su=$suBinary, UID isolated)"
-                    } else {
-                        "Dynamic AudioPolicy (${result.sampleRate} Hz, su=$suBinary)"
-                    }
                     _injectionStatus.value = InjectionStatus(
                         mode = InjectionMode.ACTIVE_AUDIOPOLICY,
                         label = "Injection ON (Root AudioPolicy)",
-                        diagnosticReason = detail
+                        diagnosticReason = result.detail
                     )
-                    DiagnosticLogger.ok("AUDIO", "Root AudioPolicy started cleanly ($detail)")
+                    DiagnosticLogger.ok("AUDIO", "Root AudioPolicy started cleanly (${result.detail})")
                 }
-                is InjectorStartResult.Failed -> {
+                is AudioEngineStartResult.Failed, is AudioEngineStartResult.FallbackRequired -> {
+                    val failReason = when (result) {
+                        is AudioEngineStartResult.Failed -> result.reason
+                        is AudioEngineStartResult.FallbackRequired -> result.reason
+                        else -> "Unknown Root AudioPolicy failure"
+                    }
                     val caps = withContext(Dispatchers.IO) { rootChecker.probeAudioRoutingCapabilities() }
                     val envNote = "su=${caps.suBinaryPath ?: suBinary}, SELinux=${caps.selinuxMode}, Binder=${if (caps.binderReady) "OK" else "FAIL"}, Audio=${if (caps.audioServiceReady) "OK" else "FAIL"}"
-                    DiagnosticLogger.error("AUDIO", "Root AudioPolicy start failed: ${result.reason} • $envNote")
+                    DiagnosticLogger.error("AUDIO", "Root AudioPolicy start failed: $failReason • $envNote")
                     if (caps.loopbackCardIndex != null && caps.tinyplayPath != null) {
                         rootChecker.applyAlsaUplinkState(
                             injecting = _playingCardId.value != null,
@@ -422,15 +476,17 @@ class SoundEngine(
                         _injectionStatus.value = InjectionStatus(
                             mode = InjectionMode.ACTIVE_ALSA_LOOPBACK,
                             label = "Injection ON (ALSA Loopback)",
-                            diagnosticReason = "AudioPolicy failed (${result.reason}); using ALSA Card ${caps.loopbackCardIndex} ($envNote)"
+                            diagnosticReason = "AudioPolicy failed ($failReason); using ALSA Card ${caps.loopbackCardIndex} ($envNote)"
                         )
                         DiagnosticLogger.warn("AUDIO", "Fell back to ALSA Loopback Card ${caps.loopbackCardIndex} ($envNote)")
                     } else {
                         restoreNormalAudioState()
+                        activeEngine = speakerEngine
+                        speakerEngine.start(AudioEngineStartConfig(apkPath = "", preferredSampleRate = 48000))
                         _injectionStatus.value = InjectionStatus(
                             mode = InjectionMode.SPEAKER_FALLBACK,
                             label = "Fallback Active (Tap to Retry)",
-                            diagnosticReason = "AudioPolicy fallback: ${result.reason} • $envNote • Tap Retry/Re-probe anytime."
+                            diagnosticReason = "AudioPolicy fallback: $failReason • $envNote • Tap Retry/Re-probe anytime."
                         )
                         DiagnosticLogger.warn("AUDIO", "Safe Speaker Fallback active (retryable) • $envNote")
                     }
@@ -447,6 +503,8 @@ class SoundEngine(
      */
     fun resetInjection(): Boolean {
         injectionGeneration.incrementAndGet()
+        val prevBackend = activeEngine.backendType
+        activeEngine = speakerEngine
         _injectionStatus.value = InjectionStatus(
             mode = InjectionMode.OFF,
             label = "Injection OFF (Speaker Mode)",
@@ -454,9 +512,19 @@ class SoundEngine(
         )
         updateRouteState()
         engineScope.launch(Dispatchers.IO) {
-            injectorClient.resetStaleState()
-            stopLoopbackProcessOnly()
-            rootChecker.restoreHardwareMicCleanly()
+            when (prevBackend) {
+                AudioBackendType.ROOT -> {
+                    rootEngine.resetStaleState()
+                    stopLoopbackProcessOnly()
+                    rootChecker.restoreHardwareMicCleanly()
+                }
+                AudioBackendType.SHIZUKU -> {
+                    shizukuEngine.resetStaleState()
+                }
+                AudioBackendType.SPEAKER -> {
+                    speakerEngine.resetStaleState()
+                }
+            }
             restoreNormalAudioState()
         }
         return true
@@ -502,7 +570,7 @@ class SoundEngine(
             return false
         }
         _myVoiceEnabled.value = enabled
-        injectorClient.updateMyVoice(enabled)
+        activeEngine.updateMyVoice(enabled)
         if (_injectionStatus.value.mode == InjectionMode.ACTIVE_ALSA_LOOPBACK && rootChecker.isRootGranted) {
             val isSoundboardPlaying = _playingCardId.value != null
             engineScope.launch {
@@ -524,11 +592,13 @@ class SoundEngine(
         val mode = _injectionStatus.value.mode
         if (mode == InjectionMode.OFF) return
         injectionGeneration.incrementAndGet()
+        val prevBackend = activeEngine.backendType
+        activeEngine = speakerEngine
         if (prefs.privilegeMode.value == PrivilegeModePreference.SHIZUKU) {
             _injectionStatus.value = InjectionStatus(
                 mode = InjectionMode.SPEAKER_FALLBACK,
-                label = "Soundboard Fallback (Shizuku Off)",
-                diagnosticReason = "Shizuku disconnected — Soundboard & My Voice controls remain active."
+                label = "Speaker Fallback (Shizuku Off)",
+                diagnosticReason = "Shizuku disconnected — Speaker & Soundboard controls remain active."
             )
         } else {
             _myVoiceEnabled.value = false
@@ -540,8 +610,18 @@ class SoundEngine(
         }
         updateRouteState()
         engineScope.launch(Dispatchers.IO) {
-            injectorClient.stop()
-            stopLoopbackProcessOnly()
+            when (prevBackend) {
+                AudioBackendType.ROOT -> {
+                    rootEngine.stop()
+                    stopLoopbackProcessOnly()
+                }
+                AudioBackendType.SHIZUKU -> {
+                    shizukuEngine.stop()
+                }
+                AudioBackendType.SPEAKER -> {
+                    speakerEngine.stop()
+                }
+            }
             restoreNormalAudioState()
         }
     }
@@ -737,6 +817,25 @@ class SoundEngine(
             }
         }
 
+        if (activeEngine.backendType == AudioBackendType.SHIZUKU &&
+            activeEngine.isRunning &&
+            !cancelled.get()
+        ) {
+            val wavForShizuku = if (file.extension.equals("wav", ignoreCase = true)) {
+                file
+            } else {
+                val rendered = File(appContext.cacheDir, "jrs_shizuku_clip_${System.currentTimeMillis()}.wav")
+                val gain = (clipLinearGain * steadyVolumeScalar()).coerceIn(0f, 3.0f)
+                if (PcmAudioDecoder.renderNormalizedWav(file, rendered, gain) {
+                        cancelled.get() || playbackGeneration.get() != generation
+                    }
+                ) rendered else null
+            }
+            if (wavForShizuku != null && !cancelled.get() && playbackGeneration.get() == generation) {
+                activeEngine.playClipFile(wavForShizuku, _myVoiceEnabled.value)
+            }
+        }
+
         var track: AudioTrack? = null
         var totalDurMs = card.durationMs.coerceAtLeast(1L)
         var detectedRate = 48000
@@ -799,8 +898,8 @@ class SoundEngine(
                 PcmLimiterMath.applySteadyGainAndLimit(samples, count, clipLinearGain)
                 val volScalar = steadyVolumeScalar()
 
-                if (injectorClient.isRunning) {
-                    injectorClient.sendPcm(
+                if (activeEngine.isRunning) {
+                    activeEngine.sendPcm(
                         samples = samples,
                         sampleCount = count,
                         srcSampleRate = detectedRate,
@@ -959,8 +1058,8 @@ class SoundEngine(
     private fun finishPlaybackCleanup(generation: Long) {
         if (playbackGeneration.get() != generation) return
         stopPlaybackResources()
-        if (injectorClient.isRunning) {
-            injectorClient.stopClip(_myVoiceEnabled.value)
+        if (activeEngine.isRunning) {
+            activeEngine.stopClip(_myVoiceEnabled.value)
         }
         updateRouteState()
         if (_injectionStatus.value.mode == InjectionMode.ACTIVE_ALSA_LOOPBACK) {
@@ -979,8 +1078,8 @@ class SoundEngine(
         playbackJob?.cancel()
         playbackJob = null
         stopPlaybackResources()
-        if (injectorClient.isRunning) {
-            injectorClient.stopClip(_myVoiceEnabled.value)
+        if (activeEngine.isRunning) {
+            activeEngine.stopClip(_myVoiceEnabled.value)
         }
         updateRouteState()
         if (_injectionStatus.value.mode == InjectionMode.ACTIVE_ALSA_LOOPBACK) {
@@ -1000,15 +1099,15 @@ class SoundEngine(
         playbackJob = null
         _myVoiceEnabled.value = false
         stopPlaybackResources()
-        if (injectorClient.isRunning) {
-            injectorClient.stopClip(false)
+        if (activeEngine.isRunning) {
+            activeEngine.stopClip(false)
         }
         updateRouteState()
         engineScope.launch(Dispatchers.IO) {
             if (_injectionStatus.value.mode == InjectionMode.ACTIVE_ALSA_LOOPBACK) {
                 rootChecker.restoreHardwareMicCleanly()
             }
-            if (!injectorClient.isRunning) {
+            if (!rootEngine.isRunning && !shizukuEngine.isRunning) {
                 restoreNormalAudioState()
             }
         }
@@ -1026,6 +1125,7 @@ class SoundEngine(
         playbackJob = null
         _myVoiceEnabled.value = false
         stopPlaybackResources()
+        activeEngine = speakerEngine
         _injectionStatus.value = InjectionStatus(
             mode = InjectionMode.OFF,
             label = "Injection OFF (Speaker Mode)",
@@ -1033,8 +1133,11 @@ class SoundEngine(
         )
         updateRouteState()
         engineScope.launch(Dispatchers.IO) {
-            injectorClient.stop()
-            injectorClient.resetStaleState()
+            rootEngine.stop()
+            rootEngine.resetStaleState()
+            shizukuEngine.stop()
+            shizukuEngine.resetStaleState()
+            speakerEngine.stop()
             stopLoopbackProcessOnly()
             rootChecker.restoreHardwareMicCleanly()
             restoreNormalAudioState()
