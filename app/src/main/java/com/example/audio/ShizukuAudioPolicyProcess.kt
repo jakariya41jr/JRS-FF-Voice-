@@ -4,6 +4,7 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioRecord
 import android.media.AudioTrack
 import android.os.Build
 import android.os.Handler
@@ -17,7 +18,10 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
 import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.tanh
 
 /**
  * Pure-Kotlin protocol helper for isolated Shizuku file-based command IPC (`cmd.tmp -> cmd`).
@@ -138,11 +142,50 @@ object ShizukuAudioPolicyProcess {
         val attributionTag: String?
     )
 
+    private class ShizukuMicRingBuffer(private val capacity: Int) {
+        private val buffer = ShortArray(capacity)
+        private var head = 0
+        private var tail = 0
+        private var count = 0
+
+        @Synchronized
+        fun push(samples: ShortArray, sampleCount: Int) {
+            for (i in 0 until sampleCount) {
+                if (count == capacity) {
+                    head = (head + 1) % capacity
+                    count--
+                }
+                buffer[tail] = samples[i]
+                tail = (tail + 1) % capacity
+                count++
+            }
+        }
+
+        @Synchronized
+        fun popInto(dest: ShortArray, requested: Int): Int {
+            val toRead = minOf(requested, count)
+            for (i in 0 until toRead) {
+                dest[i] = buffer[head]
+                head = (head + 1) % capacity
+            }
+            count -= toRead
+            return toRead
+        }
+
+        @Synchronized
+        fun clear() {
+            head = 0
+            tail = 0
+            count = 0
+        }
+    }
+
     private data class ShizukuPolicySession(
         val audioManager: AudioManager,
         val policy: Any,
         val virtualMicTrack: AudioTrack,
         val sampleRate: Int,
+        val excludeUidApplied: Boolean,
         val handlerThread: HandlerThread?
     )
 
@@ -199,7 +242,7 @@ object ShizukuAudioPolicyProcess {
             emitLine("READY:SHIZUKU:${session.sampleRate}:$myPid")
             writeLog(
                 "OK",
-                "Shizuku AudioPolicy READY (pid=$myPid, uid=$myUid, SDK=$sdkInt, rate=${session.sampleRate}Hz)"
+                "Shizuku AudioPolicy READY (pid=$myPid, uid=$myUid, SDK=$sdkInt, rate=${session.sampleRate}Hz, exclUid=${session.excludeUidApplied})"
             )
 
             if (ipcDir != null) {
@@ -361,13 +404,12 @@ object ShizukuAudioPolicyProcess {
             }
 
         val ratesToTry = linkedSetOf(preferredRate, 48000, 44100, 16000)
-        val presetAttempts = listOf(
-            AudioCapturePresetPolicy.primaryPolicyPresets()
-        )
+        val channelMasks = listOf(AudioFormat.CHANNEL_IN_MONO, AudioFormat.CHANNEL_OUT_MONO)
+        val presets = AudioCapturePresetPolicy.primaryPolicyPresets()
         var lastError: String = "AudioPolicy registration unsupported"
 
         for (rate in ratesToTry) {
-            for (presets in presetAttempts) {
+            for (chMask in channelMasks) {
                 try {
                     val mixingRuleClass = Class.forName("android.media.audiopolicy.AudioMixingRule")
                     val mixingRuleBuilderClass = Class.forName("android.media.audiopolicy.AudioMixingRule\$Builder")
@@ -377,6 +419,9 @@ object ShizukuAudioPolicyProcess {
                     val audioPolicyBuilderClass = Class.forName("android.media.audiopolicy.AudioPolicy\$Builder")
 
                     val ruleMatchCapturePreset = mixingRuleClass.getField("RULE_MATCH_ATTRIBUTE_CAPTURE_PRESET").getInt(null)
+                    val ruleExcludeUid = runCatching {
+                        mixingRuleClass.getField("RULE_EXCLUDE_UID").getInt(null)
+                    }.getOrDefault(0x8004)
                     val routeFlagLoopback = audioMixClass.getField("ROUTE_FLAG_LOOP_BACK").getInt(null)
 
                     val ruleBuilder = mixingRuleBuilderClass.getConstructor().newInstance()
@@ -392,12 +437,25 @@ object ShizukuAudioPolicyProcess {
                         setCapturePresetMethod.invoke(attrBuilder, preset)
                         addRuleMethod.invoke(ruleBuilder, attrBuilder.build(), ruleMatchCapturePreset)
                     }
+
+                    // Exclude shell UID when supported so Shizuku live mic passthrough never loops back.
+                    var excludeUidApplied = false
+                    runCatching {
+                        val addMixRuleMethod = mixingRuleBuilderClass.getMethod(
+                            "addMixRule",
+                            Int::class.javaPrimitiveType,
+                            Any::class.java
+                        )
+                        addMixRuleMethod.invoke(ruleBuilder, ruleExcludeUid, Integer.valueOf(uid))
+                        excludeUidApplied = true
+                    }
+
                     val mixingRule = mixingRuleBuilderClass.getMethod("build").invoke(ruleBuilder)
 
                     val mixFormat = AudioFormat.Builder()
                         .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                         .setSampleRate(rate)
-                        .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                        .setChannelMask(chMask)
                         .build()
 
                     val mixBuilder = audioMixBuilderClass.getConstructor(mixingRuleClass).newInstance(mixingRule)
@@ -431,12 +489,13 @@ object ShizukuAudioPolicyProcess {
                         .invoke(audioManager, policy) as? Int ?: -1
 
                     val presetSummary = AudioCapturePresetPolicy.formatPresetsSummary(presets)
+                    val chLabel = if (chMask == AudioFormat.CHANNEL_IN_MONO) "IN_MONO" else "OUT_MONO"
                     val attemptSummary = ShizukuDiagFormatter.formatPolicyAttemptSummary(
                         sdkInt = Build.VERSION.SDK_INT,
                         uid = uid,
                         rateHz = rate,
                         status = regStatus
-                    ) + " presets=$presetSummary"
+                    ) + " ch=$chLabel presets=$presetSummary exclUid=$excludeUidApplied"
                     writeLog("INFO", "AudioPolicy register attempt: $attemptSummary")
 
                     if (regStatus != 0) {
@@ -452,13 +511,13 @@ object ShizukuAudioPolicyProcess {
                         writeLog("WARN", "createAudioTrackSource error: ${ShizukuDiagFormatter.formatExceptionSummary(it, 3)}")
                     }.getOrNull()
 
-                    if (track == null) {
+                    if (track == null || track.state != AudioTrack.STATE_INITIALIZED) {
                         runCatching {
                             AudioManager::class.java
                                 .getMethod("unregisterAudioPolicy", audioPolicyClass)
                                 .invoke(audioManager, policy)
                         }
-                        lastError = "createAudioTrackSource returned null ($attemptSummary)"
+                        lastError = "createAudioTrackSource returned uninitialized track ($attemptSummary)"
                         writeLog("WARN", lastError)
                         continue
                     }
@@ -468,6 +527,7 @@ object ShizukuAudioPolicyProcess {
                         policy = policy,
                         virtualMicTrack = track,
                         sampleRate = rate,
+                        excludeUidApplied = excludeUidApplied,
                         handlerThread = handlerThread
                     )
                 } catch (ite: java.lang.reflect.InvocationTargetException) {
@@ -505,145 +565,405 @@ object ShizukuAudioPolicyProcess {
         val track = session.virtualMicTrack
         runCatching { track.play() }
 
+        val frameSamples = (session.sampleRate / 50).coerceAtLeast(320) // 20ms mono PCM16
+        val frameBytes = frameSamples * 2
+        val micRingBuffer = ShizukuMicRingBuffer((session.sampleRate / 2).coerceAtLeast(8000))
+        val micCaptureThread = Thread {
+            runShizukuMicCaptureLoop(session, micRingBuffer)
+        }.apply {
+            name = "JrsShizukuMicCapture"
+            isDaemon = true
+            start()
+        }
+
         var activeWavBytes: ByteArray? = null
         var wavOffset = 0
-        val frameBytes = (session.sampleRate / 50).coerceAtLeast(320) * 2 // 20ms mono PCM16
+        val clipSamplesBuf = ShortArray(frameSamples)
+        val micSamplesBuf = ShortArray(frameSamples)
+        val mixSamplesBuf = ShortArray(frameSamples)
+        val outFrameBytes = ByteArray(frameBytes)
         val silenceChunk = ByteArray(frameBytes)
+        val micGuardrail = UnderrunGuardrail(sampleRate = session.sampleRate, channels = 1)
         var tailBytesRemaining = 0
         val tailPaddingBytes = (session.sampleRate * 2 * 260L / 1000L).toInt().let { it - (it % 2) } // 260ms tail drain
         var clipStartHeadFrames = 0L
         var clipBytesWritten = 0L
 
-        while (running.get()) {
-            // 1. Poll isolated atomic command file (written as cmd.tmp -> cmd).
-            if (cmdFile.exists()) {
-                val raw = runCatching {
-                    val text = cmdFile.readText(Charsets.UTF_8)
-                    cmdFile.delete()
-                    text
-                }.getOrNull()
+        fun pollCommandIfPresent(): ShizukuIpcCommand? {
+            if (!cmdFile.exists()) return null
+            val raw = runCatching {
+                val text = cmdFile.readText(Charsets.UTF_8)
+                cmdFile.delete()
+                text
+            }.getOrNull()
+            return ShizukuCommandProtocol.parseCommandLine(raw)
+        }
 
-                val parsed = ShizukuCommandProtocol.parseCommandLine(raw)
-                when (parsed) {
-                    is ShizukuIpcCommand.Config -> {
-                        myVoiceEnabled = parsed.myVoiceEnabled
-                        writeLog("INFO", "CMD CONFIG myVoice=$myVoiceEnabled")
+        fun applyCommand(parsed: ShizukuIpcCommand?): Boolean {
+            when (parsed) {
+                is ShizukuIpcCommand.Config -> {
+                    myVoiceEnabled = parsed.myVoiceEnabled
+                    writeLog("INFO", "CMD CONFIG myVoice=$myVoiceEnabled")
+                }
+                is ShizukuIpcCommand.StopClip -> {
+                    myVoiceEnabled = parsed.myVoiceEnabled
+                    val hadActive = activeWavBytes != null && wavOffset > 0 && wavOffset < (activeWavBytes?.size ?: 0)
+                    if (hadActive) {
+                        val src = activeWavBytes!!
+                        val fadeBytes = min(frameBytes, src.size - wavOffset).let { it - (it % 2) }
+                        if (fadeBytes >= 4) {
+                            val fadeChunk = ByteArray(fadeBytes)
+                            val fadeShorts = fadeBytes / 2
+                            val srcBuf = ByteBuffer.wrap(src, wavOffset, fadeBytes).order(ByteOrder.LITTLE_ENDIAN)
+                            val dstBuf = ByteBuffer.wrap(fadeChunk).order(ByteOrder.LITTLE_ENDIAN)
+                            for (i in 0 until fadeShorts) {
+                                val gain = 1f - ((i + 1).toFloat() / fadeShorts.toFloat())
+                                val s = (srcBuf.short.toFloat() * gain).toInt().coerceIn(-32768, 32767).toShort()
+                                dstBuf.putShort(s)
+                            }
+                            writeAllBytesBlocking(track, fadeChunk, 0, fadeBytes)
+                        }
                     }
-                    is ShizukuIpcCommand.StopClip -> {
-                        myVoiceEnabled = parsed.myVoiceEnabled
-                        val hadActive = activeWavBytes != null && wavOffset > 0 && wavOffset < (activeWavBytes?.size ?: 0)
-                        if (hadActive) {
-                            val src = activeWavBytes!!
-                            val fadeBytes = min(frameBytes, src.size - wavOffset).let { it - (it % 2) }
-                            if (fadeBytes >= 4) {
-                                val fadeChunk = ByteArray(fadeBytes)
-                                val fadeShorts = fadeBytes / 2
-                                val srcBuf = ByteBuffer.wrap(src, wavOffset, fadeBytes).order(ByteOrder.LITTLE_ENDIAN)
-                                val dstBuf = ByteBuffer.wrap(fadeChunk).order(ByteOrder.LITTLE_ENDIAN)
-                                for (i in 0 until fadeShorts) {
-                                    val gain = 1f - ((i + 1).toFloat() / fadeShorts.toFloat())
-                                    val s = (srcBuf.short.toFloat() * gain).toInt().coerceIn(-32768, 32767).toShort()
-                                    dstBuf.putShort(s)
+                    pendingWavPath = null
+                    activeWavBytes = null
+                    wavOffset = 0
+                    tailBytesRemaining = 0
+                    runCatching { track.flush() }
+                    writeLog("INFO", "CMD STOP_CLIP myVoice=$myVoiceEnabled")
+                    return true
+                }
+                is ShizukuIpcCommand.Ping -> {
+                    myVoiceEnabled = parsed.myVoiceEnabled
+                    emitLine("PONG")
+                }
+                is ShizukuIpcCommand.PlayWav -> {
+                    myVoiceEnabled = parsed.myVoiceEnabled
+                    pendingWavPath = parsed.wavPath
+                    writeLog("INFO", "CMD PLAY_WAV ${parsed.wavPath}")
+                    return true
+                }
+                ShizukuIpcCommand.Shutdown -> {
+                    writeLog("INFO", "CMD SHUTDOWN received")
+                    running.set(false)
+                    return true
+                }
+                null -> Unit
+            }
+            return false
+        }
+
+        fun popMicFrameIfEnabled(): Int {
+            if (!myVoiceEnabled) {
+                micGuardrail.reset()
+                return 0
+            }
+            val popped = micRingBuffer.popInto(micSamplesBuf, frameSamples)
+            return if (popped > 0) {
+                if (popped < frameSamples) {
+                    micGuardrail.fillUnderrunFade(micSamplesBuf, popped, frameSamples, countAsUnderrun = false)
+                } else {
+                    micGuardrail.onValidSamples(micSamplesBuf, popped)
+                }
+                frameSamples
+            } else {
+                micGuardrail.fillUnderrunFade(micSamplesBuf, 0, frameSamples, countAsUnderrun = false)
+                if (micSamplesBuf.any { it != 0.toShort() }) frameSamples else 0
+            }
+        }
+
+        fun encodeShortsToBytes(src: ShortArray, sampleCount: Int, dst: ByteArray): Int {
+            val byteLen = sampleCount * 2
+            val bb = ByteBuffer.wrap(dst, 0, byteLen).order(ByteOrder.LITTLE_ENDIAN)
+            for (i in 0 until sampleCount) {
+                bb.putShort(src[i])
+            }
+            return byteLen
+        }
+
+        try {
+            while (running.get()) {
+                // 1. Poll isolated atomic command file (written as cmd.tmp -> cmd).
+                applyCommand(pollCommandIfPresent())
+                if (!running.get()) break
+
+                // 2. Load pending WAV clip if requested.
+                val nextWav = pendingWavPath
+                if (nextWav != null) {
+                    pendingWavPath = null
+                    activeWavBytes = readWavPcmData(File(nextWav))
+                    wavOffset = 0
+                    tailBytesRemaining = if (activeWavBytes != null) tailPaddingBytes else 0
+                    clipStartHeadFrames = runCatching { track.playbackHeadPosition.toLong() and 0xFFFFFFFFL }.getOrDefault(0L)
+                    clipBytesWritten = 0L
+                    runCatching {
+                        if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                            track.play()
+                        }
+                    }
+                }
+
+                val micCount = popMicFrameIfEnabled()
+                val wav = activeWavBytes
+                if (wav != null && wavOffset < wav.size) {
+                    val rawLen = min(frameBytes, wav.size - wavOffset)
+                    val len = rawLen - (rawLen % 2)
+                    if (len <= 0) {
+                        wavOffset = wav.size
+                    } else {
+                        val written = if (micCount > 0) {
+                            // Mix WAV clip with live "My Voice" using soft tanh limiting so neither drops out.
+                            val clipShorts = len / 2
+                            val srcBb = ByteBuffer.wrap(wav, wavOffset, len).order(ByteOrder.LITTLE_ENDIAN)
+                            for (i in 0 until clipShorts) {
+                                clipSamplesBuf[i] = srcBb.short
+                            }
+                            for (i in clipShorts until frameSamples) {
+                                clipSamplesBuf[i] = 0
+                            }
+                            for (i in 0 until clipShorts) {
+                                val c = clipSamplesBuf[i].toFloat() / 32768f
+                                val m = micSamplesBuf[i].toFloat() / 32768f
+                                val sum = c + m
+                                val limited = if (abs(sum) <= 0.85f) {
+                                    sum
+                                } else {
+                                    val sign = if (sum >= 0f) 1f else -1f
+                                    val excess = (abs(sum) - 0.85f) / 0.15f
+                                    sign * (0.85f + 0.15f * tanh(excess.toDouble()).toFloat())
                                 }
-                                writeAllBytesBlocking(track, fadeChunk, 0, fadeBytes)
+                                mixSamplesBuf[i] = (limited * 32767f).roundToInt().coerceIn(-32768, 32767).toShort()
+                            }
+                            val mixByteLen = encodeShortsToBytes(mixSamplesBuf, clipShorts, outFrameBytes)
+                            writeAllBytesBlocking(track, outFrameBytes, 0, mixByteLen)
+                        } else {
+                            writeAllBytesBlocking(track, wav, wavOffset, len)
+                        }
+                        if (written <= 0) {
+                            writeLog("WARN", "Shizuku virtualMic write stalled/failed during clip playback")
+                            if (!running.get()) break
+                        } else {
+                            wavOffset += written
+                            clipBytesWritten += written
+                        }
+                    }
+                } else if (tailBytesRemaining > 0) {
+                    val len = min(frameBytes, tailBytesRemaining).let { it - (it % 2) }
+                    val written = if (micCount > 0) {
+                        val byteLen = encodeShortsToBytes(micSamplesBuf, len / 2, outFrameBytes)
+                        writeAllBytesBlocking(track, outFrameBytes, 0, byteLen)
+                    } else {
+                        writeAllBytesBlocking(track, silenceChunk, 0, len)
+                    }
+                    if (written > 0) {
+                        tailBytesRemaining -= written
+                        clipBytesWritten += written
+                    } else if (!running.get()) {
+                        break
+                    }
+                    if (tailBytesRemaining <= 0) {
+                        // Drain remaining buffer; allow CONFIG/PING toggles inline without truncating the tail.
+                        val expectedFrames = clipBytesWritten / 2L
+                        val drainDeadlineMs = System.currentTimeMillis() + 500L
+                        while (running.get() && System.currentTimeMillis() < drainDeadlineMs) {
+                            if (applyCommand(pollCommandIfPresent())) {
+                                break
+                            }
+                            val currentHead = runCatching { track.playbackHeadPosition.toLong() and 0xFFFFFFFFL }
+                                .getOrDefault(clipStartHeadFrames + expectedFrames)
+                            val played = (currentHead - clipStartHeadFrames).coerceAtLeast(0L)
+                            if (played >= expectedFrames) break
+                            try {
+                                Thread.sleep(15L)
+                            } catch (_: InterruptedException) {
+                                break
                             }
                         }
-                        pendingWavPath = null
                         activeWavBytes = null
                         wavOffset = 0
-                        tailBytesRemaining = 0
-                        runCatching { track.flush() }
-                        writeLog("INFO", "CMD STOP_CLIP myVoice=$myVoiceEnabled")
                     }
-                    is ShizukuIpcCommand.Ping -> {
-                        myVoiceEnabled = parsed.myVoiceEnabled
-                        emitLine("PONG")
-                    }
-                    is ShizukuIpcCommand.PlayWav -> {
-                        myVoiceEnabled = parsed.myVoiceEnabled
-                        pendingWavPath = parsed.wavPath
-                        writeLog("INFO", "CMD PLAY_WAV ${parsed.wavPath}")
-                    }
-                    ShizukuIpcCommand.Shutdown -> {
-                        writeLog("INFO", "CMD SHUTDOWN received")
+                } else if (micCount > 0) {
+                    val byteLen = encodeShortsToBytes(micSamplesBuf, micCount, outFrameBytes)
+                    writeAllBytesBlocking(track, outFrameBytes, 0, byteLen)
+                } else {
+                    val written = runCatching {
+                        track.write(silenceChunk, 0, silenceChunk.size, AudioTrack.WRITE_NON_BLOCKING)
+                    }.getOrDefault(0)
+                    if (written == AudioTrack.ERROR_DEAD_OBJECT) {
+                        writeLog("ERROR", "Shizuku virtualMic AudioTrack DEAD_OBJECT in idle loop")
                         running.set(false)
                         break
                     }
-                    null -> Unit
-                }
-            }
-
-            // 2. Load pending WAV clip if requested.
-            val nextWav = pendingWavPath
-            if (nextWav != null) {
-                pendingWavPath = null
-                activeWavBytes = readWavPcmData(File(nextWav))
-                wavOffset = 0
-                tailBytesRemaining = if (activeWavBytes != null) tailPaddingBytes else 0
-                clipStartHeadFrames = runCatching { track.playbackHeadPosition.toLong() and 0xFFFFFFFFL }.getOrDefault(0L)
-                clipBytesWritten = 0L
-                runCatching {
-                    if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
-                        track.play()
+                    try {
+                        Thread.sleep(20L)
+                    } catch (_: InterruptedException) {
+                        break
                     }
                 }
             }
+        } finally {
+            runCatching { micCaptureThread.interrupt() }
+            runCatching { micCaptureThread.join(400L) }
+            micRingBuffer.clear()
+        }
+    }
 
-            // 3. Stream full clip PCM chunks (never dropping short writes), then tail silence + drain.
-            val wav = activeWavBytes
-            if (wav != null && wavOffset < wav.size) {
-                val rawLen = min(frameBytes, wav.size - wavOffset)
-                val len = rawLen - (rawLen % 2)
-                if (len <= 0) {
-                    wavOffset = wav.size
-                } else {
-                    val written = writeAllBytesBlocking(track, wav, wavOffset, len)
-                    if (written <= 0) {
-                        activeWavBytes = null
-                        wavOffset = 0
-                        tailBytesRemaining = 0
-                    } else {
-                        wavOffset += written
-                        clipBytesWritten += written
+    private fun runShizukuMicCaptureLoop(
+        session: ShizukuPolicySession,
+        micRingBuffer: ShizukuMicRingBuffer
+    ) {
+        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) }
+        val frameSamples = (session.sampleRate / 50).coerceAtLeast(320)
+        val micBuf = ShortArray(frameSamples)
+        var micRecord: AudioRecord? = null
+        var consecutiveZeroReads = 0
+        var openFailCount = 0
+
+        try {
+            while (running.get()) {
+                if (!myVoiceEnabled) {
+                    if (micRecord != null) {
+                        closeShizukuMicRecorder(micRecord)
+                        micRecord = null
+                        micRingBuffer.clear()
                     }
+                    consecutiveZeroReads = 0
+                    openFailCount = 0
+                    try {
+                        Thread.sleep(15L)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                    continue
                 }
-            } else if (tailBytesRemaining > 0) {
-                val len = min(frameBytes, tailBytesRemaining).let { it - (it % 2) }
-                val written = writeAllBytesBlocking(track, silenceChunk, 0, len)
-                if (written <= 0) {
-                    tailBytesRemaining = 0
-                } else {
-                    tailBytesRemaining -= written
-                    clipBytesWritten += written
-                }
-                if (tailBytesRemaining <= 0) {
-                    // Wait for the virtual mic AudioTrack buffer to drain the complete utterance + tail.
-                    val expectedFrames = clipBytesWritten / 2L
-                    val drainDeadlineMs = System.currentTimeMillis() + 500L
-                    while (running.get() && System.currentTimeMillis() < drainDeadlineMs && !cmdFile.exists()) {
-                        val currentHead = runCatching { track.playbackHeadPosition.toLong() and 0xFFFFFFFFL }.getOrDefault(clipStartHeadFrames + expectedFrames)
-                        val played = (currentHead - clipStartHeadFrames).coerceAtLeast(0L)
-                        if (played >= expectedFrames) break
+
+                if (micRecord == null) {
+                    micRecord = openShizukuMicRecorder(session.sampleRate, frameSamples, session.excludeUidApplied)
+                    consecutiveZeroReads = 0
+                    if (micRecord == null) {
+                        openFailCount++
+                        if (openFailCount == 1 || openFailCount % 10 == 0) {
+                            writeLog("WARN", "Shizuku MicCapture unavailable (retry=$openFailCount, exclUid=${session.excludeUidApplied})")
+                        }
+                        val waitMs = when {
+                            openFailCount <= 2 -> 80L
+                            openFailCount <= 6 -> 160L
+                            else -> 300L
+                        }
                         try {
-                            Thread.sleep(15L)
+                            Thread.sleep(waitMs)
+                        } catch (_: InterruptedException) {
+                            break
+                        }
+                        continue
+                    }
+                    openFailCount = 0
+                }
+
+                val read = runCatching {
+                    micRecord.read(micBuf, 0, frameSamples, AudioRecord.READ_BLOCKING)
+                }.getOrDefault(-1)
+
+                when {
+                    read > 0 && myVoiceEnabled -> {
+                        consecutiveZeroReads = 0
+                        micRingBuffer.push(micBuf, read)
+                    }
+                    read == 0 -> {
+                        consecutiveZeroReads++
+                        if (consecutiveZeroReads >= 50) {
+                            writeLog("WARN", "Shizuku MicCapture stalled ($consecutiveZeroReads zero reads); reopening")
+                            closeShizukuMicRecorder(micRecord)
+                            micRecord = null
+                            consecutiveZeroReads = 0
+                            try {
+                                Thread.sleep(80L)
+                            } catch (_: InterruptedException) {
+                                break
+                            }
+                        } else {
+                            try {
+                                Thread.sleep(10L)
+                            } catch (_: InterruptedException) {
+                                break
+                            }
+                        }
+                    }
+                    read < 0 -> {
+                        openFailCount++
+                        if (openFailCount == 1 || openFailCount % 10 == 0) {
+                            writeLog("WARN", "Shizuku MicCapture read error=$read (retry=$openFailCount); reopening")
+                        }
+                        closeShizukuMicRecorder(micRecord)
+                        micRecord = null
+                        consecutiveZeroReads = 0
+                        val waitMs = when {
+                            openFailCount <= 2 -> 80L
+                            openFailCount <= 6 -> 160L
+                            else -> 300L
+                        }
+                        try {
+                            Thread.sleep(waitMs)
                         } catch (_: InterruptedException) {
                             break
                         }
                     }
-                    activeWavBytes = null
-                    wavOffset = 0
-                }
-            } else {
-                runCatching {
-                    track.write(silenceChunk, 0, silenceChunk.size, AudioTrack.WRITE_NON_BLOCKING)
-                }
-                try {
-                    Thread.sleep(20L)
-                } catch (_: InterruptedException) {
-                    break
                 }
             }
+        } finally {
+            closeShizukuMicRecorder(micRecord)
+            micRingBuffer.clear()
         }
+    }
+
+    private fun openShizukuMicRecorder(
+        sampleRate: Int,
+        frameSamples: Int,
+        excludeUidApplied: Boolean
+    ): AudioRecord? {
+        val sources = AudioCapturePresetPolicy.buildMicCaptureFallbackOrder(
+            apiLevel = Build.VERSION.SDK_INT,
+            excludeUidApplied = excludeUidApplied
+        )
+        val minBuf = AudioRecord.getMinBufferSize(
+            sampleRate,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        ).coerceAtLeast(frameSamples * 4)
+
+        for (src in sources) {
+            try {
+                val rec = AudioRecord(
+                    src,
+                    sampleRate,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    minBuf * 2
+                )
+                if (rec.state == AudioRecord.STATE_INITIALIZED) {
+                    rec.startRecording()
+                    if (rec.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                        writeLog(
+                            "INFO",
+                            "Shizuku MicCapture source=${AudioCapturePresetPolicy.sourceName(src)} rate=${sampleRate}Hz exclUid=$excludeUidApplied"
+                        )
+                        return rec
+                    }
+                }
+                rec.release()
+            } catch (_: Throwable) {
+            }
+        }
+        return null
+    }
+
+    private fun closeShizukuMicRecorder(rec: AudioRecord?) {
+        if (rec == null) return
+        runCatching {
+            if (rec.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                rec.stop()
+            }
+        }
+        runCatching { rec.release() }
     }
 
     private fun writeAllBytesBlocking(
@@ -653,12 +973,51 @@ object ShizukuAudioPolicyProcess {
         length: Int
     ): Int {
         var writtenTotal = 0
+        var consecutiveZeros = 0
+        var consecutiveErrors = 0
         while (writtenTotal < length && running.get()) {
             val res = runCatching {
                 track.write(data, startOffset + writtenTotal, length - writtenTotal, AudioTrack.WRITE_BLOCKING)
-            }.getOrDefault(-1)
-            if (res <= 0) break
-            writtenTotal += res
+            }.getOrDefault(AudioTrack.ERROR_INVALID_OPERATION)
+            if (res > 0) {
+                consecutiveZeros = 0
+                consecutiveErrors = 0
+                writtenTotal += res
+            } else if (res == 0) {
+                consecutiveZeros++
+                if (consecutiveZeros >= 40) {
+                    writeLog("WARN", "Shizuku virtualMic write code=0 stalled=$consecutiveZeros")
+                    break
+                }
+                try {
+                    Thread.sleep(4L)
+                } catch (_: InterruptedException) {
+                    break
+                }
+            } else {
+                consecutiveZeros = 0
+                consecutiveErrors++
+                if (consecutiveErrors == 1) {
+                    writeLog("WARN", "Shizuku virtualMic write error code=$res playState=${runCatching { track.playState }.getOrDefault(-1)}")
+                }
+                if ((res == AudioTrack.ERROR_DEAD_OBJECT && consecutiveErrors >= 3) || consecutiveErrors >= 20) {
+                    writeLog("ERROR", "Shizuku virtualMic fatal write code=$res streak=$consecutiveErrors")
+                    running.set(false)
+                    break
+                }
+                if (res != AudioTrack.ERROR_DEAD_OBJECT) {
+                    runCatching {
+                        if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                            track.play()
+                        }
+                    }
+                }
+                try {
+                    Thread.sleep(10L)
+                } catch (_: InterruptedException) {
+                    break
+                }
+            }
         }
         return writtenTotal
     }

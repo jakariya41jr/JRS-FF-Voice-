@@ -385,9 +385,15 @@ class SoundEngine(
                 val shizuku = withContext(Dispatchers.IO) { shizukuStatusProvider() }
                 if (injectionGeneration.get() != injGen) return@launch
 
-                // Strictly isolate Shizuku backend from Root pipes and state.
+                // Strictly isolate Shizuku backend from Root pipes and state (stop Root if still active).
                 if (shizuku.isRunning && shizuku.isPermissionGranted) {
                     val result = withContext(Dispatchers.IO) {
+                        if (rootEngine.isRunning) {
+                            DiagnosticLogger.info("AUDIO", "Stopping active Root engine before starting isolated Shizuku engine")
+                            rootEngine.stop()
+                            rootEngine.resetStaleState()
+                            stopLoopbackProcessOnly()
+                        }
                         val apkPath = rootChecker.getAppApkPath()
                         shizukuEngine.resetStaleState()
                         shizukuEngine.start(
@@ -466,6 +472,7 @@ class SoundEngine(
                         diagnosticReason = reason
                     )
                 }
+                logActiveRoutingSnapshot("shizuku_enable_complete")
                 updateRouteState()
             }
             return true
@@ -529,6 +536,11 @@ class SoundEngine(
 
             val suBinary = rootChecker.resolvedSuPath ?: "su"
             val result = withContext(Dispatchers.IO) {
+                if (shizukuEngine.isRunning) {
+                    DiagnosticLogger.info("SHIZUKU", "Stopping active Shizuku engine before starting isolated Root engine")
+                    shizukuEngine.stop()
+                    shizukuEngine.resetStaleState()
+                }
                 val apkPath = rootChecker.getAppApkPath()
                 rootEngine.resetStaleState()
                 rootEngine.start(
@@ -982,7 +994,8 @@ class SoundEngine(
             }
             if (wavReady && !cancelled.get() && playbackGeneration.get() == generation) {
                 shizukuClipTemp = rendered
-                activeEngine.playClipFile(rendered, _myVoiceEnabled.value)
+                val queued = activeEngine.playClipFile(rendered, _myVoiceEnabled.value)
+                DiagnosticLogger.info("SHIZUKU", "Shizuku clip dispatch queued=$queued myVoice=${_myVoiceEnabled.value} bytes=${rendered.length()}")
             } else {
                 runCatching { rendered.delete() }
             }
@@ -1315,6 +1328,8 @@ class SoundEngine(
                     }
 
                     val volScalar = steadyVolumeScalar()
+                    val elevatedUplinkActive = (activeEngine.backendType == AudioBackendType.ROOT ||
+                        activeEngine.backendType == AudioBackendType.SHIZUKU) && activeEngine.isRunning
                     if (hasSamplesToSend) {
                         if (activeEngine.backendType == AudioBackendType.ROOT && activeEngine.isRunning) {
                             activeEngine.sendPcmPrepared(
@@ -1328,8 +1343,8 @@ class SoundEngine(
                         if (track != null) {
                             try {
                                 track.setVolume(volScalar)
-                                val written = if (activeEngine.backendType == AudioBackendType.ROOT && activeEngine.isRunning) {
-                                    // Non-blocking monitor write prevents a stalled VoIP/speaker route from starving Root uplink.
+                                val written = if (elevatedUplinkActive) {
+                                    // Non-blocking monitor write prevents a stalled VoIP/speaker route from starving Root or Shizuku uplink.
                                     track.write(mixerFrame, 0, frameSamples, AudioTrack.WRITE_NON_BLOCKING).coerceAtLeast(0)
                                 } else {
                                     writeAllBlocking(track, mixerFrame, 0, frameSamples, isCancelledNow)
@@ -1345,8 +1360,8 @@ class SoundEngine(
                             .coerceIn(0f, 1f)
                     }
 
-                    // Prime Root uplink with the initial pre-buffer cushion before engaging steady 20ms pacing.
-                    if ((activeEngine.backendType == AudioBackendType.ROOT && activeEngine.isRunning) || track == null) {
+                    // Prime elevated uplink with the initial pre-buffer cushion before engaging steady 20ms pacing.
+                    if (elevatedUplinkActive || track == null) {
                         if (totalConsumedSamples <= prebufferSamples.toLong()) {
                             nextFrameDeadlineNs = System.nanoTime()
                         } else {
@@ -1588,6 +1603,8 @@ class SoundEngine(
                 val take = minOf(chunkSamples, paddedSamples.size - offset)
                 val volScalar = steadyVolumeScalar()
                 val rootUplinkActive = activeEngine.backendType == AudioBackendType.ROOT && activeEngine.isRunning
+                val elevatedUplinkActive = rootUplinkActive ||
+                    (activeEngine.backendType == AudioBackendType.SHIZUKU && activeEngine.isRunning)
 
                 if (rootUplinkActive) {
                     val chunk = if (offset == 0 && take == paddedSamples.size) {
@@ -1606,8 +1623,8 @@ class SoundEngine(
                 }
 
                 localTrack.setVolume(volScalar)
-                val written = if (rootUplinkActive) {
-                    // Never block or abort Root TTS uplink if the local speaker monitor route stalls
+                val written = if (elevatedUplinkActive) {
+                    // Never block or abort elevated TTS uplink if the local speaker monitor route stalls
                     // during a cellular/SIM call, VoIP call, or voice-note recording.
                     runCatching {
                         localTrack.write(paddedSamples, offset, take, AudioTrack.WRITE_NON_BLOCKING).coerceAtLeast(0)
@@ -1617,7 +1634,7 @@ class SoundEngine(
                         cancelled.get() || playbackGeneration.get() != generation
                     }
                 }
-                if (!rootUplinkActive && written <= 0) break
+                if (!elevatedUplinkActive && written <= 0) break
                 offset += take
                 totalWrittenFrames += (written / targetChannels.coerceAtLeast(1))
 
@@ -1625,7 +1642,7 @@ class SoundEngine(
                     _playbackProgress.value = (offset.toFloat() / paddedSamples.size.toFloat()).coerceIn(0f, 1f)
                 }
 
-                if (rootUplinkActive) {
+                if (elevatedUplinkActive) {
                     nextFrameDeadlineNs += chunkDurationNs
                     val sleepNs = nextFrameDeadlineNs - System.nanoTime()
                     if (sleepNs > 1_000_000L) {
@@ -2048,12 +2065,17 @@ class SoundEngine(
             } else {
                 "api<24"
             }
+            val rootErr = rootEngine.lastError?.take(120) ?: "none"
+            val rootExclUid = (rootEngine as? RootAudioInjectorEngine)?.excludeUidApplied ?: false
+            val shizukuErr = shizukuEngine.lastError?.take(120) ?: "none"
             DiagnosticLogger.info(
                 "AUDIO",
-                "Route[$trigger] pkg=${appContext.packageName} engine=${activeEngine.backendType} " +
+                "Route[$trigger] pkg=${appContext.packageName} active=${activeEngine.backendType} " +
                     "mode=${_injectionStatus.value.mode} myVoice=${_myVoiceEnabled.value} " +
                     "playing=${_playingCardId.value != null} audioMode=${audioManager.mode} " +
-                    "micMute=${audioManager.isMicrophoneMute} sources=[$activeSources]"
+                    "micMute=${audioManager.isMicrophoneMute} sources=[$activeSources] | " +
+                    "root(run=${rootEngine.isRunning},rate=${rootEngine.activeSampleRate},exclUid=$rootExclUid,err=$rootErr) | " +
+                    "shizuku(run=${shizukuEngine.isRunning},rate=${shizukuEngine.activeSampleRate},err=$shizukuErr)"
             )
         }
     }
