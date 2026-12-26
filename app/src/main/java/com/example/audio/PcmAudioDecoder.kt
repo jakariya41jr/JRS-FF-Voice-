@@ -19,6 +19,14 @@ data class DecodedPcmInfo(
     val totalFrames: Long
 )
 
+data class DecodedPcmBuffer(
+    val samples: ShortArray,
+    val sampleRate: Int,
+    val channelCount: Int,
+    val totalFrames: Long,
+    val durationMs: Long
+)
+
 object PcmLimiterMath {
     /**
      * Converts dB gain into linear amplitude multiplier.
@@ -129,7 +137,7 @@ object PcmAudioDecoder {
             var totalFrames = 0L
             var idleLoops = 0
 
-            while (!sawOutputEos && !isCancelled() && idleLoops < 200) {
+            while (!sawOutputEos && !isCancelled() && idleLoops < 300) {
                 if (!sawInputEos) {
                     val inIdx = codec.dequeueInputBuffer(8000)
                     if (inIdx >= 0) {
@@ -272,4 +280,105 @@ object PcmAudioDecoder {
             false
         }
     }
+    /**
+     * Decodes and buffers an entire audio clip into memory before playback/routing starts,
+     * guaranteeing zero mid-utterance codec stalls or chunk-boundary resampling artifacts.
+     * Returns null if cancelled, undecodable, or exceeding [maxSamples].
+     */
+    fun decodeAllPcm(
+        file: File,
+        maxSamples: Int = MAX_BUFFERED_TTS_SAMPLES,
+        isCancelled: () -> Boolean
+    ): DecodedPcmBuffer? {
+        var outRate = 48000
+        var outChannels = 1
+        var probedDurMs = 0L
+        var overflowed = false
+        val chunks = ArrayList<ShortArray>()
+        var totalSamples = 0
+
+        val info = streamDecodedPcm(
+            file = file,
+            isCancelled = { isCancelled() || overflowed },
+            onFormatReady = { sr, ch, durMs ->
+                outRate = sr.coerceAtLeast(8000)
+                outChannels = ch.coerceIn(1, 2)
+                if (durMs > 0L) probedDurMs = durMs
+            },
+            onPcmChunk = { samples, count, _ ->
+                if (count <= 0) return@streamDecodedPcm
+                if (totalSamples + count > maxSamples) {
+                    overflowed = true
+                    return@streamDecodedPcm
+                }
+                val copy = if (count == samples.size) samples else samples.copyOf(count)
+                chunks.add(copy)
+                totalSamples += count
+            }
+        ) ?: return null
+
+        if (overflowed || isCancelled() || totalSamples <= 0 || info.totalFrames <= 0L) {
+            return null
+        }
+
+        val merged = ShortArray(totalSamples)
+        var offset = 0
+        for (chunk in chunks) {
+            System.arraycopy(chunk, 0, merged, offset, chunk.size)
+            offset += chunk.size
+        }
+
+        val frames = (totalSamples / outChannels.coerceAtLeast(1)).toLong()
+        val computedDurMs = ((frames * 1000L) / outRate.coerceAtLeast(1)).coerceAtLeast(1L)
+        return DecodedPcmBuffer(
+            samples = merged,
+            sampleRate = outRate,
+            channelCount = outChannels,
+            totalFrames = frames,
+            durationMs = maxOf(computedDurMs, probedDurMs)
+        )
+    }
+
+    /**
+     * Writes an in-memory 16-bit PCM buffer directly to a standard RIFF WAV file and syncs to disk.
+     */
+    fun writeFullPcmShortsToWav(
+        destWavFile: File,
+        samples: ShortArray,
+        sampleCount: Int = samples.size,
+        sampleRate: Int,
+        channelCount: Int
+    ): Boolean {
+        val safeCount = sampleCount.coerceIn(0, samples.size)
+        if (safeCount <= 0 || sampleRate <= 0 || channelCount <= 0) return false
+        return try {
+            destWavFile.parentFile?.mkdirs()
+            val dataBytes = safeCount * 2
+            FileOutputStream(destWavFile).use { fos ->
+                BufferedOutputStream(fos, 16384).use { out ->
+                    PcmLimiterMath.writeWavHeader(out, sampleRate, channelCount, dataBytes)
+                    val chunkShorts = 4096
+                    val bb = ByteBuffer.allocate(chunkShorts * 2).order(ByteOrder.LITTLE_ENDIAN)
+                    var offset = 0
+                    while (offset < safeCount) {
+                        val take = minOf(chunkShorts, safeCount - offset)
+                        bb.clear()
+                        for (i in 0 until take) {
+                            bb.putShort(samples[offset + i])
+                        }
+                        out.write(bb.array(), 0, take * 2)
+                        offset += take
+                    }
+                    out.flush()
+                }
+                runCatching { fos.fd.sync() }
+            }
+            destWavFile.exists() && destWavFile.length() > 44L
+        } catch (_: Throwable) {
+            runCatching { destWavFile.delete() }
+            false
+        }
+    }
+
+    private const val MAX_BUFFERED_TTS_SAMPLES = 48000 * 2 * 60 // 60s stereo / 120s mono safety cap
 }

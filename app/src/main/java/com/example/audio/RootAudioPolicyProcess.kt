@@ -453,7 +453,7 @@ object RootAudioPolicyProcess {
 
         val running = AtomicBoolean(true)
         val myVoiceEnabled = AtomicBoolean(false)
-        val ringBuffer = ShortRingBuffer(session.sampleRate / 2) // up to 500ms buffer
+        val ringBuffer = ShortRingBuffer(session.sampleRate * 4) // 4s lossless buffer prevents drops during TTS bursts
 
         emitLine("READY:AUDIOPOLICY:${session.sampleRate}:${session.excludeUidApplied}")
 
@@ -596,28 +596,42 @@ object RootAudioPolicyProcess {
                             }
                             mixFrame[i] = (limited * 32767f).roundToInt().coerceIn(-32768, 32767).toShort()
                         }
-                        session.virtualMicTrack.write(mixFrame, 0, frameSamples, AudioTrack.WRITE_BLOCKING)
+                        writeAllBlocking(session.virtualMicTrack, mixFrame, frameSamples, running)
                     }
                     clipCount > 0 -> {
                         if (clipCount < frameSamples) {
                             clipFrame.fill(0, clipCount, frameSamples)
                         }
-                        session.virtualMicTrack.write(clipFrame, 0, frameSamples, AudioTrack.WRITE_BLOCKING)
+                        writeAllBlocking(session.virtualMicTrack, clipFrame, frameSamples, running)
                     }
                     micRead > 0 -> {
                         if (micRead < frameSamples) {
                             micFrame.fill(0, micRead, frameSamples)
                         }
-                        session.virtualMicTrack.write(micFrame, 0, frameSamples, AudioTrack.WRITE_BLOCKING)
+                        writeAllBlocking(session.virtualMicTrack, micFrame, frameSamples, running)
                     }
                     else -> {
-                        session.virtualMicTrack.write(zeroFrame, 0, frameSamples, AudioTrack.WRITE_BLOCKING)
+                        writeAllBlocking(session.virtualMicTrack, zeroFrame, frameSamples, running)
                     }
                 }
             }
         } catch (_: Throwable) {
         } finally {
             closeMicRecorder(micRecord)
+        }
+    }
+
+    private fun writeAllBlocking(
+        track: AudioTrack,
+        samples: ShortArray,
+        sampleCount: Int,
+        running: AtomicBoolean
+    ) {
+        var offset = 0
+        while (offset < sampleCount && running.get()) {
+            val written = track.write(samples, offset, sampleCount - offset, AudioTrack.WRITE_BLOCKING)
+            if (written <= 0) break
+            offset += written
         }
     }
 

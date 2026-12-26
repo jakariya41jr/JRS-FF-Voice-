@@ -27,9 +27,21 @@ class OverlaySizingPolicyTest {
 
         assertEquals(OverlaySizingPolicy.GRID_COLUMNS, layout.gridColumns)
         assertTrue(layout.isCompactHeight)
+        assertTrue(layout.isCompactPortrait)
+        assertTrue(layout.useSingleCompactControlRow)
+        assertTrue(layout.collapseMiniTtsByDefault)
         assertFalse(layout.isLandscape)
         assertTrue(layout.panelWidthPx <= widthPx - layout.edgeMarginPx * 2)
         assertTrue(layout.panelHeightPx <= heightPx - layout.edgeMarginPx * 2)
+        assertTrue(
+            "Expected portrait height <= 48% of screen, got ${layout.panelHeightPx.toFloat() / heightPx}",
+            layout.panelHeightPx <= Math.round(heightPx * 0.48f) + 1
+        )
+        val aspect = layout.panelHeightPx.toFloat() / layout.panelWidthPx.toFloat()
+        assertTrue(
+            "Expected portrait aspect ratio in 0.88..1.38, got $aspect",
+            aspect in 0.88f..1.38f
+        )
         assertTrue(
             "Expected >= 3 rows on 320x568 portrait, got ${layout.visibleRowsCapacity}",
             layout.visibleRowsCapacity >= 3
@@ -56,8 +68,20 @@ class OverlaySizingPolicyTest {
 
         assertEquals(3, layout.gridColumns)
         assertFalse(layout.isLandscape)
+        assertTrue(layout.isCompactPortrait)
+        assertTrue(layout.useSingleCompactControlRow)
+        assertTrue(layout.collapseMiniTtsByDefault)
         assertTrue(layout.panelWidthPx <= widthPx - layout.edgeMarginPx * 2)
         assertTrue(layout.panelHeightPx <= heightPx - layout.edgeMarginPx * 2)
+        assertTrue(
+            "Expected portrait height <= 48% of screen, got ${layout.panelHeightPx.toFloat() / heightPx}",
+            layout.panelHeightPx <= Math.round(heightPx * 0.48f) + 1
+        )
+        val aspect = layout.panelHeightPx.toFloat() / layout.panelWidthPx.toFloat()
+        assertTrue(
+            "Expected portrait aspect ratio in 0.88..1.38, got $aspect",
+            aspect in 0.88f..1.38f
+        )
         assertTrue(layout.visibleRowsCapacity >= 3)
         val innerWidthPx = layout.panelWidthPx - (layout.panelPaddingDp * 2 * density).toInt()
         val colGapPx = (layout.columnGapDp * density).toInt()
@@ -65,23 +89,58 @@ class OverlaySizingPolicyTest {
     }
 
     @Test
-    fun calculateOverlayLayout_standard412x915AndTabletLandscape_expandDynamicallyBeyond3Rows() {
+    fun calculateOverlayLayout_tallPortrait360x800_staysCompactUnder48PercentHeight() {
+        val density = 2.0f
+        val widthPx = (360 * density).toInt()
+        val heightPx = (800 * density).toInt()
+
+        val layout = OverlaySizingPolicy.calculateOverlayLayout(
+            screenWidthPx = widthPx,
+            screenHeightPx = heightPx,
+            screenWidthDp = 360,
+            screenHeightDp = 800,
+            density = density,
+            isLandscape = false
+        )
+
+        assertEquals(3, layout.gridColumns)
+        assertTrue(layout.isCompactPortrait)
+        assertFalse(layout.isUltraCompactLandscape)
+        assertTrue(layout.useSingleCompactControlRow)
+        assertTrue(layout.collapseMiniTtsByDefault)
+        assertTrue(layout.panelWidthPx <= Math.round(316f * density) + 1)
+        assertTrue(layout.panelHeightPx <= Math.round(heightPx * 0.48f) + 1)
+        assertTrue(layout.panelHeightPx <= Math.round(392f * density) + 1)
+        val aspect = layout.panelHeightPx.toFloat() / layout.panelWidthPx.toFloat()
+        assertTrue("Expected aspect ratio in 0.88..1.38, got $aspect", aspect in 0.88f..1.38f)
+        assertTrue(layout.visibleRowsCapacity >= 3)
+    }
+
+    @Test
+    fun calculateOverlayLayout_standard412x915PortraitStaysCompactAndTabletLandscapeExpands() {
         val phoneDensity = 2.625f
+        val phoneHeightPx = (915 * phoneDensity).toInt()
         val phoneLayout = OverlaySizingPolicy.calculateOverlayLayout(
             screenWidthPx = (412 * phoneDensity).toInt(),
-            screenHeightPx = (915 * phoneDensity).toInt(),
+            screenHeightPx = phoneHeightPx,
             screenWidthDp = 412,
             screenHeightDp = 915,
             density = phoneDensity,
             isLandscape = false
         )
         assertEquals(3, phoneLayout.gridColumns)
+        assertTrue(phoneLayout.isCompactPortrait)
         assertFalse(phoneLayout.isUltraCompactLandscape)
-        assertTrue(phoneLayout.panelWidthPx <= Math.round(348f * phoneDensity) + 1)
-        assertTrue(phoneLayout.panelHeightPx <= Math.round(760f * phoneDensity) + 1)
+        assertTrue(phoneLayout.useSingleCompactControlRow)
+        assertTrue(phoneLayout.collapseMiniTtsByDefault)
+        assertTrue(phoneLayout.panelWidthPx <= Math.round(316f * phoneDensity) + 1)
+        assertTrue(phoneLayout.panelHeightPx <= Math.round(phoneHeightPx * 0.48f) + 1)
+        assertTrue(phoneLayout.panelHeightPx <= Math.round(392f * phoneDensity) + 1)
+        val phoneAspect = phoneLayout.panelHeightPx.toFloat() / phoneLayout.panelWidthPx.toFloat()
+        assertTrue("Expected portrait aspect ratio in 0.88..1.38, got $phoneAspect", phoneAspect in 0.88f..1.38f)
         assertTrue(
-            "Expected > 3 visible rows on tall high-DPI portrait, got ${phoneLayout.visibleRowsCapacity}",
-            phoneLayout.visibleRowsCapacity > 3
+            "Expected >= 3 visible rows on compact 412x915 portrait, got ${phoneLayout.visibleRowsCapacity}",
+            phoneLayout.visibleRowsCapacity >= 3
         )
 
         val tabletDensity = 2.0f
@@ -94,6 +153,7 @@ class OverlaySizingPolicyTest {
             isLandscape = true
         )
         assertEquals(3, tabletLayout.gridColumns)
+        assertFalse(tabletLayout.isCompactPortrait)
         assertFalse(tabletLayout.isUltraCompactLandscape)
         assertTrue(
             "Expected > 3 visible rows on tablet landscape, got ${tabletLayout.visibleRowsCapacity}",
@@ -120,13 +180,11 @@ class OverlaySizingPolicyTest {
         assertEquals(3, layout.gridColumns)
         assertTrue(layout.isLandscape)
         assertTrue(layout.isUltraCompactLandscape)
+        assertFalse(layout.isCompactPortrait)
         assertTrue(layout.useSingleCompactControlRow)
         assertTrue(layout.collapseMiniTtsByDefault)
-        // Compact width prevents sprawling across the Free Fire game HUD
-        assertTrue(
-            "Expected compact landscape width <= 368dp, got ${layout.panelWidthPx / density}dp",
-            layout.panelWidthPx <= (368f * density).toInt()
-        )
+        // Exact landscape/game width & height preserved (368dp x 0.88h)
+        assertEquals(Math.round(368f * density), layout.panelWidthPx)
         assertTrue(layout.panelHeightPx <= heightPx - layout.edgeMarginPx * 2)
         assertEquals(Math.round(heightPx * 0.88f), layout.panelHeightPx)
         // Must fit at least 3 full rows (3x3 = 9 cards) without clipping bottom titles
@@ -156,6 +214,9 @@ class OverlaySizingPolicyTest {
         )
         assertEquals(3, layout.gridColumns)
         assertTrue(layout.isUltraCompactLandscape)
+        assertFalse(layout.isCompactPortrait)
+        assertEquals(Math.round(720 * density * 0.48f), layout.panelWidthPx)
+        assertEquals(Math.round(350 * density * 0.88f), layout.panelHeightPx)
         assertTrue(layout.visibleRowsCapacity >= 3)
         assertTrue(layout.artHeightPx >= (28f * density).toInt())
     }

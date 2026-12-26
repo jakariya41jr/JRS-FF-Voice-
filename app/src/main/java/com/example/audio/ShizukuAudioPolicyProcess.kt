@@ -504,7 +504,12 @@ object ShizukuAudioPolicyProcess {
 
         var activeWavBytes: ByteArray? = null
         var wavOffset = 0
-        val silenceChunk = ByteArray(1920)
+        val frameBytes = (session.sampleRate / 50).coerceAtLeast(320) * 2 // 20ms mono PCM16
+        val silenceChunk = ByteArray(frameBytes)
+        var tailBytesRemaining = 0
+        val tailPaddingBytes = (session.sampleRate * 2 * 260L / 1000L).toInt().let { it - (it % 2) } // 260ms tail drain
+        var clipStartHeadFrames = 0L
+        var clipBytesWritten = 0L
 
         while (running.get()) {
             // 1. Poll isolated atomic command file (written as cmd.tmp -> cmd).
@@ -526,6 +531,7 @@ object ShizukuAudioPolicyProcess {
                         pendingWavPath = null
                         activeWavBytes = null
                         wavOffset = 0
+                        tailBytesRemaining = 0
                         runCatching { track.flush() }
                         writeLog("INFO", "CMD STOP_CLIP myVoice=$myVoiceEnabled")
                     }
@@ -553,17 +559,57 @@ object ShizukuAudioPolicyProcess {
                 pendingWavPath = null
                 activeWavBytes = readWavPcmData(File(nextWav))
                 wavOffset = 0
+                tailBytesRemaining = if (activeWavBytes != null) tailPaddingBytes else 0
+                clipStartHeadFrames = runCatching { track.playbackHeadPosition.toLong() and 0xFFFFFFFFL }.getOrDefault(0L)
+                clipBytesWritten = 0L
+                runCatching {
+                    if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                        track.play()
+                    }
+                }
             }
 
-            // 3. Stream clip PCM or keep-alive silence to virtual mic track.
+            // 3. Stream full clip PCM chunks (never dropping short writes), then tail silence + drain.
             val wav = activeWavBytes
             if (wav != null && wavOffset < wav.size) {
-                val len = min(1920, wav.size - wavOffset)
-                runCatching {
-                    track.write(wav, wavOffset, len, AudioTrack.WRITE_BLOCKING)
+                val rawLen = min(frameBytes, wav.size - wavOffset)
+                val len = rawLen - (rawLen % 2)
+                if (len <= 0) {
+                    wavOffset = wav.size
+                } else {
+                    val written = writeAllBytesBlocking(track, wav, wavOffset, len)
+                    if (written <= 0) {
+                        activeWavBytes = null
+                        wavOffset = 0
+                        tailBytesRemaining = 0
+                    } else {
+                        wavOffset += written
+                        clipBytesWritten += written
+                    }
                 }
-                wavOffset += len
-                if (wavOffset >= wav.size) {
+            } else if (tailBytesRemaining > 0) {
+                val len = min(frameBytes, tailBytesRemaining).let { it - (it % 2) }
+                val written = writeAllBytesBlocking(track, silenceChunk, 0, len)
+                if (written <= 0) {
+                    tailBytesRemaining = 0
+                } else {
+                    tailBytesRemaining -= written
+                    clipBytesWritten += written
+                }
+                if (tailBytesRemaining <= 0) {
+                    // Wait for the virtual mic AudioTrack buffer to drain the complete utterance + tail.
+                    val expectedFrames = clipBytesWritten / 2L
+                    val drainDeadlineMs = System.currentTimeMillis() + 500L
+                    while (running.get() && System.currentTimeMillis() < drainDeadlineMs && !cmdFile.exists()) {
+                        val currentHead = runCatching { track.playbackHeadPosition.toLong() and 0xFFFFFFFFL }.getOrDefault(clipStartHeadFrames + expectedFrames)
+                        val played = (currentHead - clipStartHeadFrames).coerceAtLeast(0L)
+                        if (played >= expectedFrames) break
+                        try {
+                            Thread.sleep(15L)
+                        } catch (_: InterruptedException) {
+                            break
+                        }
+                    }
                     activeWavBytes = null
                     wavOffset = 0
                 }
@@ -572,7 +618,7 @@ object ShizukuAudioPolicyProcess {
                     track.write(silenceChunk, 0, silenceChunk.size, AudioTrack.WRITE_NON_BLOCKING)
                 }
                 try {
-                    Thread.sleep(25L)
+                    Thread.sleep(20L)
                 } catch (_: InterruptedException) {
                     break
                 }
@@ -580,13 +626,30 @@ object ShizukuAudioPolicyProcess {
         }
     }
 
+    private fun writeAllBytesBlocking(
+        track: AudioTrack,
+        data: ByteArray,
+        startOffset: Int,
+        length: Int
+    ): Int {
+        var writtenTotal = 0
+        while (writtenTotal < length && running.get()) {
+            val res = runCatching {
+                track.write(data, startOffset + writtenTotal, length - writtenTotal, AudioTrack.WRITE_BLOCKING)
+            }.getOrDefault(-1)
+            if (res <= 0) break
+            writtenTotal += res
+        }
+        return writtenTotal
+    }
+
     private fun readWavPcmData(file: File): ByteArray? {
         if (!file.exists() || !file.canRead()) return null
         return runCatching {
             val all = file.readBytes()
             if (all.size <= 44) return null
-            // Skip standard 44-byte RIFF/WAVE header if present.
-            if (all[0] == 'R'.code.toByte() && all[1] == 'I'.code.toByte() &&
+            // Skip standard 44-byte RIFF/WAVE header if present and keep 16-bit frame alignment.
+            val raw = if (all[0] == 'R'.code.toByte() && all[1] == 'I'.code.toByte() &&
                 all[2] == 'F'.code.toByte() && all[3] == 'F'.code.toByte()
             ) {
                 val dataOffset = findWavDataOffset(all) ?: 44
@@ -596,6 +659,8 @@ object ShizukuAudioPolicyProcess {
             } else {
                 all
             }
+            val alignedLen = raw.size - (raw.size % 2)
+            if (alignedLen <= 0) null else if (alignedLen == raw.size) raw else raw.copyOf(alignedLen)
         }.getOrNull()
     }
 

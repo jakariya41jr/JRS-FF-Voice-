@@ -76,6 +76,7 @@ class TtsAudioCacheBridge(context: Context) {
             FileOutputStream(outFile).use { fos ->
                 fos.write(wavBytes)
                 fos.flush()
+                runCatching { fos.fd.sync() }
             }
             if (outFile.exists() && outFile.length() > 44L) outFile else null
         }.getOrNull()
@@ -95,7 +96,10 @@ class TtsAudioCacheBridge(context: Context) {
         val tts = ensureLocalTtsInitialized() ?: return null
 
         pruneOldCacheFiles()
-        val targetFile = File(cacheFolder, "fallback_${System.currentTimeMillis()}.wav")
+        val targetFile = File(
+            cacheFolder,
+            "fallback_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}.wav"
+        )
         val utteranceId = "jrs_fb_${UUID.randomUUID()}"
 
         return suspendCancellableCoroutine { cont ->

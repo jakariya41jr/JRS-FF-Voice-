@@ -4,7 +4,6 @@ import android.content.Context
 import android.net.Uri
 import com.example.audio.MediaImporter
 import com.example.audio.SoundEngine
-import com.example.audio.WavSynth
 import com.example.backup.PackInspectResult
 import com.example.backup.ParsedVoicePack
 import com.example.backup.VoicePackManager
@@ -42,48 +41,6 @@ class SoundboardRepository(
     val cards: Flow<List<SoundCardEntity>> = soundDao.observeAllCards()
     val folders: Flow<List<SoundFolderEntity>> = folderDao.observeAllFolders()
     val folderCrossRefs: Flow<List<SoundCardFolderCrossRef>> = folderDao.observeAllCrossRefs()
-
-    suspend fun ensureStarterClipsSeeded() = withContext(Dispatchers.IO) {
-        if (!prefs.hasSeededStarter && soundDao.getAllCardsOnce().isEmpty()) {
-            val rushFile = File(soundsDir, "ff_rush_signal.wav")
-            val dropFile = File(soundsDir, "ff_booyah_drop.wav")
-            val alertFile = File(soundsDir, "ff_enemy_ping.wav")
-
-            val rushDur = WavSynth.writeChimePad(rushFile)
-            val dropDur = WavSynth.writeBassHitPad(dropFile)
-            val alertDur = WavSynth.writePingPad(alertFile)
-
-            soundDao.insertCards(
-                listOf(
-                    SoundCardEntity(
-                        title = "Rush Signal",
-                        filePath = rushFile.absolutePath,
-                        format = "WAV",
-                        durationMs = rushDur,
-                        normalizedGainDb = mediaImporter.measureNormalizedGainDb(rushFile),
-                        isPinned = true
-                    ),
-                    SoundCardEntity(
-                        title = "Booyah Drop",
-                        filePath = dropFile.absolutePath,
-                        format = "WAV",
-                        durationMs = dropDur,
-                        normalizedGainDb = mediaImporter.measureNormalizedGainDb(dropFile),
-                        isPinned = true
-                    ),
-                    SoundCardEntity(
-                        title = "Enemy Ping",
-                        filePath = alertFile.absolutePath,
-                        format = "WAV",
-                        durationMs = alertDur,
-                        normalizedGainDb = mediaImporter.measureNormalizedGainDb(alertFile),
-                        isPinned = true
-                    )
-                )
-            )
-            prefs.hasSeededStarter = true
-        }
-    }
 
     suspend fun importMultipleAudioUris(
         uris: List<Uri>,

@@ -65,7 +65,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val rootChecker = container.rootChecker
     private val privilegeManager = container.privilegeManager
     private val startupCheckStarted = AtomicBoolean(false)
-    private val starterSeedStarted = AtomicBoolean(false)
 
     // Auth / License / Force Update state
     val isAuthenticated: StateFlow<Boolean> = sessionManager.isAuthorizedFlow
@@ -243,9 +242,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             isAuthenticated.collect { authorized ->
                 if (authorized) {
-                    if (starterSeedStarted.compareAndSet(false, true)) {
-                        repository.ensureStarterClipsSeeded()
-                    }
                     checkPrivilegesOnStartup()
                     if (prefs.keepAliveEnabled.value) {
                         KeepAliveService.start(getApplication())

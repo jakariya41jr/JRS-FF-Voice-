@@ -405,7 +405,15 @@ class GeminiTtsClient {
         for (i in 0 until candidates.length()) {
             val candidate = candidates.optJSONObject(i) ?: continue
             val finishReason = candidate.optString("finishReason").orEmpty()
+            if (finishReason.equals("MAX_TOKENS", ignoreCase = true)) {
+                DiagnosticLogger.warn(
+                    "TTS",
+                    "Gemini TTS ($modelId) finished with MAX_TOKENS — output may be near token limit."
+                )
+            }
             val parts = candidate.optJSONObject("content")?.optJSONArray("parts")
+            val audioChunks = ArrayList<ByteArray>()
+            var resolvedMimeType = ""
             if (parts != null) {
                 for (p in 0 until parts.length()) {
                     val part = parts.optJSONObject(p) ?: continue
@@ -420,14 +428,11 @@ class GeminiTtsClient {
                             val decoded = runCatching {
                                 Base64.decode(b64, Base64.DEFAULT)
                             }.getOrNull()
-                            if (decoded != null && decoded.size >= MIN_VALID_AUDIO_BYTES) {
-                                return GeminiSynthesisResult.AudioReady(
-                                    audioBytes = decoded,
-                                    mimeType = mimeType.ifEmpty { "audio/L16;rate=24000" },
-                                    modelId = modelId,
-                                    latencyMs = latencyMs,
-                                    boundVoiceName = boundVoiceName
-                                )
+                            if (decoded != null && decoded.isNotEmpty()) {
+                                if (resolvedMimeType.isEmpty() && mimeType.isNotEmpty()) {
+                                    resolvedMimeType = mimeType
+                                }
+                                audioChunks.add(decoded)
                             }
                         }
                     }
@@ -435,6 +440,18 @@ class GeminiTtsClient {
                     if (!txt.isNullOrBlank()) {
                         textOnlyCollector.append(txt).append(' ')
                     }
+                }
+            }
+            if (audioChunks.isNotEmpty()) {
+                val combined = combineAudioParts(audioChunks)
+                if (combined.size >= MIN_VALID_AUDIO_BYTES) {
+                    return GeminiSynthesisResult.AudioReady(
+                        audioBytes = combined,
+                        mimeType = resolvedMimeType.ifEmpty { "audio/L16;rate=24000" },
+                        modelId = modelId,
+                        latencyMs = latencyMs,
+                        boundVoiceName = boundVoiceName
+                    )
                 }
             }
             if (finishReason.equals("SAFETY", ignoreCase = true) ||
@@ -473,10 +490,26 @@ class GeminiTtsClient {
         private const val BASE_API_URL = "https://generativelanguage.googleapis.com/v1beta"
         private const val CONNECT_TIMEOUT_MS = 10_000
         private const val READ_TIMEOUT_MS = 12_000
-        private const val SYNTH_READ_TIMEOUT_MS = 22_000
+        private const val SYNTH_READ_TIMEOUT_MS = 30_000
         private const val MAX_TRANSIENT_RETRIES = 2
         private const val MAX_SYNTH_MODEL_ATTEMPTS = 2
         private const val MIN_VALID_AUDIO_BYTES = 128
+
+        internal fun combineAudioParts(parts: List<ByteArray>): ByteArray {
+            if (parts.isEmpty()) return ByteArray(0)
+            if (parts.size == 1) return parts[0]
+            var total = 0
+            for (part in parts) {
+                total += part.size
+            }
+            val merged = ByteArray(total)
+            var offset = 0
+            for (part in parts) {
+                System.arraycopy(part, 0, merged, offset, part.size)
+                offset += part.size
+            }
+            return merged
+        }
 
         private val MODEL_ID_REGEX = Regex("^[a-zA-Z0-9._-]+$")
 
