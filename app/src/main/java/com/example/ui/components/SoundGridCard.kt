@@ -59,6 +59,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
@@ -193,6 +194,7 @@ fun SoundGridCard(
             .fillMaxWidth()
             .pressScale(cardInteraction, pressedScale = 0.96f)
             .clip(RoundedCornerShape(13.dp))
+            .clipToBounds()
             .clickable(
                 interactionSource = cardInteraction,
                 indication = androidx.compose.material3.ripple(color = cardAccent),
@@ -207,6 +209,7 @@ fun SoundGridCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(dimensionResource(id = R.dimen.grid_card_art_height))
+                    .clipToBounds()
                     .background(
                         Brush.verticalGradient(
                             colors = listOf(

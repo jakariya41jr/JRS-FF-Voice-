@@ -16,7 +16,15 @@ data class OverlayWindowDimensions(
     val useSingleCompactControlRow: Boolean = false,
     val collapseMiniTtsByDefault: Boolean = false,
     val estimatedChromeHeightDp: Int = 240,
-    val estimatedGridHeightPx: Int = 0
+    val estimatedGridHeightPx: Int = 0,
+    val gridColumns: Int = OverlaySizingPolicy.GRID_COLUMNS,
+    val panelPaddingDp: Int = 6,
+    val columnGapDp: Int = 4,
+    val rowGapDp: Int = 4,
+    val cardWidthPx: Int = 0,
+    val cardTitleHeightDp: Int = 31,
+    val cardTotalHeightPx: Int = 0,
+    val visibleRowsCapacity: Int = OverlaySizingPolicy.MIN_VISIBLE_ROWS_LOW_DPI
 )
 
 data class EngineBadgeState(
@@ -30,6 +38,19 @@ data class EngineBadgeState(
  * (unit-testable on JVM across portrait, landscape, and low-DPI phone profiles).
  */
 object OverlaySizingPolicy {
+
+    const val GRID_COLUMNS = 3
+    const val MIN_VISIBLE_ROWS_LOW_DPI = 3
+
+    fun resolveClippedCardWidth(
+        innerWidthPx: Int,
+        columnGapPx: Int,
+        columns: Int = GRID_COLUMNS
+    ): Int {
+        val safeCols = columns.coerceAtLeast(GRID_COLUMNS)
+        val totalGaps = columnGapPx.coerceAtLeast(0) * (safeCols - 1)
+        return ((innerWidthPx - totalGaps).coerceAtLeast(safeCols * 36) / safeCols)
+    }
 
     fun calculateOverlayLayout(
         screenWidthPx: Int,
@@ -45,7 +66,8 @@ object OverlaySizingPolicy {
         val safeWidthDp = screenWidthDp.coerceAtLeast(240)
         val safeHeightDp = screenHeightDp.coerceAtLeast(240)
 
-        val isUltraCompactLandscape = isLandscape || safeHeightDp <= 420
+        val isUltraCompactLandscape = isLandscape && safeHeightDp <= 480 || safeHeightDp <= 420
+        val isLargeLandscape = isLandscape && safeHeightDp > 480
         val isCompactHeight = isUltraCompactLandscape || safeHeightDp < 620
         val edgeMarginPx = when {
             isUltraCompactLandscape -> (4f * safeDensity).roundToInt()
@@ -53,15 +75,21 @@ object OverlaySizingPolicy {
             else -> (10f * safeDensity).roundToInt()
         }
 
+        // Keep phone landscape overlay compact (matches red-box boundary, never sprawls across HUD).
         val widthFraction = when {
-            isUltraCompactLandscape -> 0.62f
+            isLargeLandscape -> 0.44f
+            isUltraCompactLandscape -> 0.48f
             safeWidthDp <= 340 -> 0.94f
             safeWidthDp <= 380 -> 0.92f
             else -> 0.88f
         }
-        val maxWidthDp = if (isUltraCompactLandscape) 440f else 336f
+        val maxWidthDp = when {
+            isLargeLandscape -> 440f
+            isUltraCompactLandscape -> 368f
+            else -> 348f
+        }
         val minWidthDp = when {
-            isUltraCompactLandscape -> 290f
+            isUltraCompactLandscape -> 292f
             safeWidthDp <= 320 -> 256f
             else -> 276f
         }
@@ -73,14 +101,16 @@ object OverlaySizingPolicy {
 
         val heightFraction = when {
             isUltraCompactLandscape -> 0.88f
-            safeHeightDp < 580 -> 0.82f
-            safeHeightDp < 700 -> 0.76f
-            else -> 0.68f
+            isLargeLandscape -> 0.78f
+            safeHeightDp < 580 -> 0.86f
+            safeHeightDp < 700 -> 0.82f
+            else -> 0.72f
         }
         val maxHeightDp = when {
-            isUltraCompactLandscape -> (safeHeightDp * 0.90f)
-            safeHeightDp < 620 -> safeHeightDp * 0.84f
-            else -> 540f
+            isUltraCompactLandscape -> safeHeightDp * 0.90f
+            isLargeLandscape -> (safeHeightDp * 0.80f).coerceAtMost(680f)
+            safeHeightDp < 620 -> safeHeightDp * 0.90f
+            else -> (safeHeightDp * 0.78f).coerceAtMost(760f)
         }
         val minHeightDp = if (isUltraCompactLandscape) 240f else 280f
         val maxAllowedHeightPx = (safeHeightPx - edgeMarginPx * 2).coerceAtLeast((180f * safeDensity).roundToInt())
@@ -89,28 +119,70 @@ object OverlaySizingPolicy {
             .coerceIn((minHeightDp * safeDensity).roundToInt(), (maxHeightDp * safeDensity).roundToInt())
             .coerceAtMost(maxAllowedHeightPx)
 
-        // Merged single control row + collapsed Instant Voice bar leaves ~170-185dp for the grid on 360dp landscape.
+        val panelPaddingDp = when {
+            isUltraCompactLandscape -> 4
+            safeWidthDp <= 340 -> 6
+            else -> 8
+        }
+        val columnGapDp = when {
+            isUltraCompactLandscape -> 4
+            safeWidthDp <= 340 -> 4
+            else -> 6
+        }
+        val rowGapDp = when {
+            isUltraCompactLandscape -> 3
+            safeHeightDp < 620 -> 4
+            else -> 6
+        }
+        val cardTitleHeightDp = when {
+            isUltraCompactLandscape -> 29
+            safeWidthDp <= 340 -> 30
+            else -> 33
+        }
+
+        // Merged control row + collapsed Instant Voice bar leaves >=200dp for the 3x3 grid on 360dp landscape.
         val estimatedChromeHeightDp = when {
-            isUltraCompactLandscape -> 138
-            safeHeightDp < 620 -> 228
-            else -> 252
+            isUltraCompactLandscape -> 109
+            safeHeightDp < 620 -> 212
+            else -> 240
         }
         val estimatedGridHeightPx = (panelHeightPx - (estimatedChromeHeightDp * safeDensity).roundToInt())
             .coerceAtLeast(0)
+        val availableGridHeightDp = estimatedGridHeightPx / safeDensity
 
-        val minGridHeightPx = when {
-            isUltraCompactLandscape -> (128f * safeDensity).roundToInt()
-                .coerceAtMost(estimatedGridHeightPx.coerceAtLeast((96f * safeDensity).roundToInt()))
-            safeHeightDp < 600 -> (96f * safeDensity).roundToInt()
-            else -> (132f * safeDensity).roundToInt()
+        // Adaptively size card art so >= 3 full rows fit cleanly on low DPI, while expanding on higher DPI/larger screens.
+        val minArtDp = if (isUltraCompactLandscape) 28 else 32
+        val maxArtDp = when {
+            isUltraCompactLandscape -> 42
+            isLargeLandscape -> 50
+            safeHeightDp >= 820 -> 50
+            else -> 48
+        }
+        val perRowBudgetDp = (availableGridHeightDp - rowGapDp * MIN_VISIBLE_ROWS_LOW_DPI) / MIN_VISIBLE_ROWS_LOW_DPI
+        val artHeightDp = (perRowBudgetDp - cardTitleHeightDp)
+            .roundToInt()
+            .coerceIn(minArtDp, maxArtDp)
+        val artHeightPx = (artHeightDp * safeDensity).roundToInt()
+
+        val cardTotalHeightPx = ((artHeightDp + cardTitleHeightDp) * safeDensity).roundToInt()
+        val rowStepPx = cardTotalHeightPx + (rowGapDp * safeDensity).roundToInt()
+        val visibleRowsCapacity = if (rowStepPx > 0) {
+            (estimatedGridHeightPx / rowStepPx).coerceAtLeast(0)
+        } else {
+            0
         }
 
-        val artHeightPx = when {
-            isUltraCompactLandscape -> (32f * safeDensity).roundToInt()
-            safeWidthDp <= 340 || safeHeightDp < 600 -> (36f * safeDensity).roundToInt()
-            safeWidthDp <= 380 -> (40f * safeDensity).roundToInt()
-            else -> (46f * safeDensity).roundToInt()
-        }
+        val innerWidthPx = (panelWidthPx - (panelPaddingDp * 2 * safeDensity).roundToInt()).coerceAtLeast(1)
+        val colGapPx = (columnGapDp * safeDensity).roundToInt()
+        val cardWidthPx = resolveClippedCardWidth(
+            innerWidthPx = innerWidthPx,
+            columnGapPx = colGapPx,
+            columns = GRID_COLUMNS
+        )
+
+        val minThreeRowsHeightPx = (rowStepPx * MIN_VISIBLE_ROWS_LOW_DPI)
+            .coerceAtMost(estimatedGridHeightPx.coerceAtLeast((120f * safeDensity).roundToInt()))
+        val minGridHeightPx = minThreeRowsHeightPx.coerceAtLeast((120f * safeDensity).roundToInt())
 
         return OverlayWindowDimensions(
             panelWidthPx = panelWidthPx,
@@ -124,7 +196,15 @@ object OverlaySizingPolicy {
             useSingleCompactControlRow = isUltraCompactLandscape,
             collapseMiniTtsByDefault = isUltraCompactLandscape,
             estimatedChromeHeightDp = estimatedChromeHeightDp,
-            estimatedGridHeightPx = estimatedGridHeightPx
+            estimatedGridHeightPx = estimatedGridHeightPx,
+            gridColumns = GRID_COLUMNS,
+            panelPaddingDp = panelPaddingDp,
+            columnGapDp = columnGapDp,
+            rowGapDp = rowGapDp,
+            cardWidthPx = cardWidthPx,
+            cardTitleHeightDp = cardTitleHeightDp,
+            cardTotalHeightPx = cardTotalHeightPx,
+            visibleRowsCapacity = visibleRowsCapacity
         )
     }
 

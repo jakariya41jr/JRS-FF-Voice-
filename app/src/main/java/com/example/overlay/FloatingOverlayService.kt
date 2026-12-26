@@ -197,18 +197,37 @@ class FloatingOverlayService : Service() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         applyResponsiveOverlayLayout(forceUpdateWindow = true, config = newConfig)
+        // Re-clamp once more after WindowManager finishes updating display metrics on rotation.
+        rootContainer?.post {
+            applyResponsiveOverlayLayout(forceUpdateWindow = true)
+        }
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
+    private fun readCurrentScreenBounds(): Pair<Int, Int> {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = windowManager.currentWindowMetrics.bounds
+            val w = bounds.width().coerceAtLeast(1)
+            val h = bounds.height().coerceAtLeast(1)
+            w to h
+        } else {
+            val dm = resources.displayMetrics
+            dm.widthPixels.coerceAtLeast(1) to dm.heightPixels.coerceAtLeast(1)
+        }
+    }
+
     private fun computeCurrentOverlayDims(config: Configuration = resources.configuration): OverlayWindowDimensions {
         val dm = resources.displayMetrics
-        val isLand = config.orientation == Configuration.ORIENTATION_LANDSCAPE || dm.widthPixels > dm.heightPixels
-        val widthDp = if (config.screenWidthDp > 0) config.screenWidthDp else (dm.widthPixels / dm.density).toInt()
-        val heightDp = if (config.screenHeightDp > 0) config.screenHeightDp else (dm.heightPixels / dm.density).toInt()
+        val (screenWidthPx, screenHeightPx) = readCurrentScreenBounds()
+        val isLand = config.orientation == Configuration.ORIENTATION_LANDSCAPE || screenWidthPx > screenHeightPx
+        val configMatchesOrientation = config.screenWidthDp > 0 && config.screenHeightDp > 0 &&
+            (isLand == (config.screenWidthDp >= config.screenHeightDp))
+        val widthDp = if (configMatchesOrientation) config.screenWidthDp else (screenWidthPx / dm.density).toInt()
+        val heightDp = if (configMatchesOrientation) config.screenHeightDp else (screenHeightPx / dm.density).toInt()
         return OverlaySizingPolicy.calculateOverlayLayout(
-            screenWidthPx = dm.widthPixels,
-            screenHeightPx = dm.heightPixels,
+            screenWidthPx = screenWidthPx,
+            screenHeightPx = screenHeightPx,
             screenWidthDp = widthDp,
             screenHeightDp = heightDp,
             density = dm.density,
@@ -223,7 +242,7 @@ class FloatingOverlayService : Service() {
         val dims = computeCurrentOverlayDims(config)
         currentDims = dims
         latestArtHeightPx = dims.artHeightPx
-        val panelPad = resources.getDimensionPixelSize(R.dimen.overlay_panel_padding)
+        val panelPad = dp(dims.panelPaddingDp)
         val sectionGap = resources.getDimensionPixelSize(R.dimen.overlay_section_gap)
         val bubbleSize = resources.getDimensionPixelSize(R.dimen.overlay_bubble_size)
 
@@ -242,6 +261,10 @@ class FloatingOverlayService : Service() {
 
         expandedPanel?.let { p ->
             p.setPadding(panelPad, panelPad, panelPad, panelPad)
+            p.clipChildren = true
+            p.clipToPadding = true
+            p.clipToOutline = true
+            p.outlineProvider = ViewOutlineProvider.BACKGROUND
             val lp = (p.layoutParams as? FrameLayout.LayoutParams)
                 ?: FrameLayout.LayoutParams(dims.panelWidthPx, dims.panelHeightPx)
             lp.width = dims.panelWidthPx
@@ -252,6 +275,10 @@ class FloatingOverlayService : Service() {
         applyControlLayoutForDims(dims, sectionGap)
 
         gridScrollView?.let { gs ->
+            gs.clipChildren = true
+            gs.clipToPadding = true
+            gs.clipToOutline = true
+            gs.outlineProvider = ViewOutlineProvider.BACKGROUND
             val lp = (gs.layoutParams as? LinearLayout.LayoutParams)
                 ?: LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
             lp.width = LinearLayout.LayoutParams.MATCH_PARENT
@@ -261,10 +288,16 @@ class FloatingOverlayService : Service() {
             gs.layoutParams = lp
         }
 
+        soundGrid?.let { g ->
+            g.columnCount = OverlaySizingPolicy.GRID_COLUMNS
+            g.clipChildren = true
+            g.clipToPadding = true
+        }
+
         tabScroll?.let { ts ->
             val lp = ts.layoutParams as? LinearLayout.LayoutParams
             if (lp != null) {
-                lp.bottomMargin = if (dims.useSingleCompactControlRow) dp(3) else sectionGap
+                lp.bottomMargin = if (dims.useSingleCompactControlRow) dp(2) else sectionGap
                 ts.layoutParams = lp
             }
         }
@@ -272,7 +305,7 @@ class FloatingOverlayService : Service() {
         val root = rootContainer
         val params = layoutParams
         if (params != null) {
-            val dm = resources.displayMetrics
+            val (screenW, screenH) = readCurrentScreenBounds()
             val activeW = if (isExpanded) dims.panelWidthPx else bubbleSize
             val activeH = if (isExpanded) dims.panelHeightPx else bubbleSize
             params.width = if (isExpanded) dims.panelWidthPx else WindowManager.LayoutParams.WRAP_CONTENT
@@ -282,8 +315,8 @@ class FloatingOverlayService : Service() {
                 y = params.y,
                 viewWidth = activeW,
                 viewHeight = activeH,
-                screenWidthPx = dm.widthPixels,
-                screenHeightPx = dm.heightPixels,
+                screenWidthPx = screenW,
+                screenHeightPx = screenH,
                 edgeMarginPx = dims.edgeMarginPx
             )
             params.x = clampedX
@@ -338,47 +371,49 @@ class FloatingOverlayService : Service() {
         val closeBtn = closeBtnView ?: return
 
         val compact = dims.useSingleCompactControlRow
-        val ctrlPadV = if (compact) dp(5) else resources.getDimensionPixelSize(R.dimen.overlay_control_padding_v)
-        val ctrlTextSp = if (compact) 10f else if (dims.isCompactHeight) 11f else 12f
-        val rowGapPx = if (compact) dp(4) else sectionGap
+        val ctrlPadV = if (compact) dp(3) else resources.getDimensionPixelSize(R.dimen.overlay_control_padding_v)
+        val ctrlTextSp = if (compact) 9.5f else if (dims.isCompactHeight) 11f else 12f
+        val rowGapPx = if (compact) dp(2) else sectionGap
 
-        headerRow.setPadding(dp(2), 0, dp(2), if (compact) dp(3) else sectionGap)
-        minBtn.minimumWidth = dp(if (compact) 30 else 36)
-        minBtn.minimumHeight = dp(if (compact) 28 else 36)
-        minBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (compact) 12.5f else 14f)
-        closeBtn.minimumWidth = dp(if (compact) 30 else 36)
-        closeBtn.minimumHeight = dp(if (compact) 28 else 36)
-        closeBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (compact) 12f else 13f)
+        headerRow.setPadding(dp(2), 0, dp(2), if (compact) dp(2) else sectionGap)
+        minBtn.minimumWidth = dp(if (compact) 28 else 36)
+        minBtn.minimumHeight = dp(if (compact) 26 else 36)
+        minBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (compact) 12f else 14f)
+        closeBtn.minimumWidth = dp(if (compact) 28 else 36)
+        closeBtn.minimumHeight = dp(if (compact) 26 else 36)
+        closeBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (compact) 11.5f else 13f)
 
         if (compact) {
             statusCol.orientation = LinearLayout.HORIZONTAL
             statusCol.gravity = Gravity.CENTER_VERTICAL
-            statusTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            statusTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
             statusTv.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginEnd = dp(4)
             }
-            badgeTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 8f)
+            badgeTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 7.5f)
+            badgeTv.setPadding(dp(4), dp(1), dp(4), dp(1))
             badgeTv.layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
                 topMargin = 0
                 marginStart = dp(2)
+                marginEnd = dp(4)
             }
 
             voiceRow.visibility = View.GONE
             mergedRow.visibility = View.VISIBLE
             mergedRow.setPadding(0, 0, 0, rowGapPx)
 
-            injBtn.setPadding(dp(5), ctrlPadV, dp(5), ctrlPadV)
+            injBtn.setPadding(dp(4), ctrlPadV, dp(4), ctrlPadV)
             injBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, ctrlTextSp)
             injBtn.maxLines = 1
             injBtn.ellipsize = TextUtils.TruncateAt.END
-            voiceBtn.setPadding(dp(5), ctrlPadV, dp(5), ctrlPadV)
+            voiceBtn.setPadding(dp(4), ctrlPadV, dp(4), ctrlPadV)
             voiceBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, ctrlTextSp)
             voiceBtn.maxLines = 1
             voiceBtn.ellipsize = TextUtils.TruncateAt.END
-            stopBtn.setPadding(dp(5), ctrlPadV, dp(5), ctrlPadV)
+            stopBtn.setPadding(dp(4), ctrlPadV, dp(4), ctrlPadV)
             stopBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, ctrlTextSp)
             stopBtn.maxLines = 1
 
@@ -386,14 +421,14 @@ class FloatingOverlayService : Service() {
                 injBtn,
                 mergedRow,
                 LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.25f).apply {
-                    marginEnd = dp(4)
+                    marginEnd = dp(3)
                 }
             )
             reparentIfNeeded(
                 voiceBtn,
                 mergedRow,
                 LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.05f).apply {
-                    marginEnd = dp(4)
+                    marginEnd = dp(3)
                 }
             )
             reparentIfNeeded(
@@ -410,12 +445,14 @@ class FloatingOverlayService : Service() {
                 LinearLayout.LayoutParams.WRAP_CONTENT
             )
             badgeTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 8.5f)
+            badgeTv.setPadding(dp(5), dp(1), dp(5), dp(1))
             badgeTv.layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
                 topMargin = dp(2)
                 marginStart = 0
+                marginEnd = 0
             }
 
             mergedRow.visibility = View.GONE
@@ -470,15 +507,18 @@ class FloatingOverlayService : Service() {
         }
         val expanded = if (compact) isMiniTtsExpanded else true
         toggleHeader.visibility = if (compact) View.VISIBLE else View.GONE
+        toggleHeader.minimumHeight = dp(if (compact) 19 else 22)
+        toggleHeader.setPadding(dp(2), dp(if (compact) 1 else 2), dp(2), dp(if (compact) 1 else 2))
+        toggleHeader.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (compact) 9.5f else 10f)
         body.visibility = if (expanded) View.VISIBLE else View.GONE
         wrapper.setPadding(
-            dp(if (compact) 6 else 8),
-            dp(if (compact) 3 else 7),
-            dp(if (compact) 6 else 8),
-            dp(if (compact) 3 else 7)
+            dp(if (compact) 5 else 8),
+            dp(if (compact) 1 else 7),
+            dp(if (compact) 5 else 8),
+            dp(if (compact) 1 else 7)
         )
         (wrapper.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
-            lp.bottomMargin = if (compact) dp(3) else dp(6)
+            lp.bottomMargin = if (compact) dp(2) else dp(6)
             wrapper.layoutParams = lp
         }
         val container = (application as JrsVoiceApp).container
@@ -544,7 +584,7 @@ class FloatingOverlayService : Service() {
         val dims = computeCurrentOverlayDims()
         currentDims = dims
         latestArtHeightPx = dims.artHeightPx
-        val panelPad = resources.getDimensionPixelSize(R.dimen.overlay_panel_padding)
+        val panelPad = dp(dims.panelPaddingDp)
         val sectionGap = resources.getDimensionPixelSize(R.dimen.overlay_section_gap)
         val controlPadV = resources.getDimensionPixelSize(R.dimen.overlay_control_padding_v)
         val bubbleSize = resources.getDimensionPixelSize(R.dimen.overlay_bubble_size)
@@ -565,18 +605,22 @@ class FloatingOverlayService : Service() {
         }
         bubbleView = bubble
 
-        // 2. Expanded Responsive Panel with pinned header/controls & weight(1f) 3-column Sound Grid
+        // 2. Expanded Responsive Panel with strict border clipping & weight(1f) 3-column Sound Grid
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
             alpha = 0f
             scaleX = 0.88f
             scaleY = 0.88f
+            clipChildren = true
+            clipToPadding = true
+            clipToOutline = true
+            outlineProvider = ViewOutlineProvider.BACKGROUND
             setPadding(panelPad, panelPad, panelPad, panelPad)
             layoutParams = FrameLayout.LayoutParams(dims.panelWidthPx, dims.panelHeightPx)
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#F51E242B"))
-                cornerRadius = dp(18).toFloat()
+                cornerRadius = dp(16).toFloat()
                 setStroke(dp(1), Color.parseColor("#333B46"))
             }
         }
@@ -818,7 +862,7 @@ class FloatingOverlayService : Service() {
         tabScroll = horizontalTabs
         tabContainer = tabsRow
 
-        // 3-Column Quick Sound Grid fills remaining flexible height (weight = 1f)
+        // 3-Column Quick Sound Grid fills remaining flexible height (weight = 1f) with strict container clipping
         val gridScroll = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -826,12 +870,18 @@ class FloatingOverlayService : Service() {
                 1f
             )
             minimumHeight = dims.minGridHeightPx
+            clipChildren = true
+            clipToPadding = true
+            clipToOutline = true
+            outlineProvider = ViewOutlineProvider.BACKGROUND
             isVerticalScrollBarEnabled = false
             isFillViewport = false
         }
         gridScrollView = gridScroll
         val grid = GridLayout(this).apply {
-            columnCount = 3
+            columnCount = OverlaySizingPolicy.GRID_COLUMNS
+            clipChildren = true
+            clipToPadding = true
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT
@@ -866,14 +916,15 @@ class FloatingOverlayService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            val initialY = (resources.displayMetrics.heightPixels * 0.22f).toInt()
+            val (screenW, screenH) = readCurrentScreenBounds()
+            val initialY = (screenH * 0.22f).toInt()
             val (clampedX, clampedY) = OverlaySizingPolicy.clampWindowPosition(
                 x = dims.edgeMarginPx,
                 y = initialY,
                 viewWidth = bubbleSize,
                 viewHeight = bubbleSize,
-                screenWidthPx = resources.displayMetrics.widthPixels,
-                screenHeightPx = resources.displayMetrics.heightPixels,
+                screenWidthPx = screenW,
+                screenHeightPx = screenH,
                 edgeMarginPx = dims.edgeMarginPx
             )
             x = clampedX
@@ -905,13 +956,14 @@ class FloatingOverlayService : Service() {
                         moved = true
                     }
                     val activeDims = currentDims ?: computeCurrentOverlayDims()
+                    val (screenW, screenH) = readCurrentScreenBounds()
                     val (nx, ny) = OverlaySizingPolicy.clampWindowPosition(
                         x = startX + dx,
                         y = startY + dy,
                         viewWidth = bubble.width.coerceAtLeast(bubbleSize),
                         viewHeight = bubble.height.coerceAtLeast(bubbleSize),
-                        screenWidthPx = resources.displayMetrics.widthPixels,
-                        screenHeightPx = resources.displayMetrics.heightPixels,
+                        screenWidthPx = screenW,
+                        screenHeightPx = screenH,
                         edgeMarginPx = activeDims.edgeMarginPx
                     )
                     params.x = nx
@@ -947,13 +999,14 @@ class FloatingOverlayService : Service() {
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val activeDims = currentDims ?: computeCurrentOverlayDims()
+                    val (screenW, screenH) = readCurrentScreenBounds()
                     val (nx, ny) = OverlaySizingPolicy.clampWindowPosition(
                         x = startX + (event.rawX - downRawX).toInt(),
                         y = startY + (event.rawY - downRawY).toInt(),
                         viewWidth = activeDims.panelWidthPx,
                         viewHeight = activeDims.panelHeightPx,
-                        screenWidthPx = resources.displayMetrics.widthPixels,
-                        screenHeightPx = resources.displayMetrics.heightPixels,
+                        screenWidthPx = screenW,
+                        screenHeightPx = screenH,
                         edgeMarginPx = activeDims.edgeMarginPx
                     )
                     params.x = nx
@@ -1466,14 +1519,14 @@ class FloatingOverlayService : Service() {
             gravity = Gravity.CENTER
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (compact) 10f else 11f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (compact) 9.5f else 11f)
             paint.isFakeBoldText = isSelected
             setTextColor(if (isSelected) activeText else inactiveText)
-            setPadding(dp(if (compact) 8 else 11), dp(if (compact) 4 else 7), dp(if (compact) 8 else 11), dp(if (compact) 4 else 7))
-            minimumHeight = dp(if (compact) 26 else 32)
+            setPadding(dp(if (compact) 7 else 11), dp(if (compact) 2 else 7), dp(if (compact) 7 else 11), dp(if (compact) 2 else 7))
+            minimumHeight = dp(if (compact) 22 else 32)
             background = GradientDrawable().apply {
                 setColor(if (isSelected) activeColor else inactiveBg)
-                cornerRadius = dp(if (compact) 8 else 10).toFloat()
+                cornerRadius = dp(if (compact) 7 else 10).toFloat()
                 setStroke(dp(1), if (isSelected) activeColor else inactiveBorder)
             }
             attachPressScale(this, 0.95f)
@@ -1500,11 +1553,11 @@ class FloatingOverlayService : Service() {
         return LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = dp(if (compact) 26 else 32)
-            setPadding(dp(if (compact) 8 else 10), dp(if (compact) 4 else 7), dp(if (compact) 8 else 11), dp(if (compact) 4 else 7))
+            minimumHeight = dp(if (compact) 22 else 32)
+            setPadding(dp(if (compact) 7 else 10), dp(if (compact) 2 else 7), dp(if (compact) 7 else 11), dp(if (compact) 2 else 7))
             background = GradientDrawable().apply {
                 setColor(if (isSelected) accentColor else inactiveBg)
-                cornerRadius = dp(if (compact) 8 else 10).toFloat()
+                cornerRadius = dp(if (compact) 7 else 10).toFloat()
                 setStroke(dp(1), strokeColor)
             }
 
@@ -1522,7 +1575,7 @@ class FloatingOverlayService : Service() {
                 text = label
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, if (compact) 10f else 11f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, if (compact) 9.5f else 11f)
                 paint.isFakeBoldText = isSelected
                 setTextColor(if (isSelected) activeText else inactiveText)
             }
@@ -1542,8 +1595,24 @@ class FloatingOverlayService : Service() {
             cardToFolderIds = latestCardToFolderIds
         )
 
+        val activeDims = currentDims ?: computeCurrentOverlayDims()
+        val panelPadPx = dp(activeDims.panelPaddingDp)
+        val colGapPx = dp(activeDims.columnGapDp)
+        val rowGapPx = dp(activeDims.rowGapDp)
+        val innerWidthPx = (activeDims.panelWidthPx - panelPadPx * 2).coerceAtLeast(1)
+        val cardWidthPx = OverlaySizingPolicy.resolveClippedCardWidth(
+            innerWidthPx = innerWidthPx,
+            columnGapPx = colGapPx,
+            columns = OverlaySizingPolicy.GRID_COLUMNS
+        )
+        grid.columnCount = OverlaySizingPolicy.GRID_COLUMNS
+        grid.clipChildren = true
+        grid.clipToPadding = true
+
         val renderKey = buildString {
-            append(activeTabKey).append('|').append(latestPlayingId).append('|')
+            append(activeTabKey).append('|').append(latestPlayingId)
+                .append('|').append(activeDims.panelWidthPx).append('x').append(activeDims.artHeightPx)
+                .append(':').append(cardWidthPx).append('|')
             list.forEach { card ->
                 append(card.id).append(':').append(card.title).append(':')
                     .append(card.isPinned).append(':').append(card.thumbnailPath.orEmpty()).append(';')
@@ -1569,8 +1638,8 @@ class FloatingOverlayService : Service() {
                 gravity = Gravity.CENTER
                 setPadding(dp(8), dp(22), dp(8), dp(22))
                 layoutParams = GridLayout.LayoutParams().apply {
-                    columnSpec = GridLayout.spec(0, 3, 1f)
-                    width = GridLayout.LayoutParams.MATCH_PARENT
+                    columnSpec = GridLayout.spec(0, OverlaySizingPolicy.GRID_COLUMNS)
+                    width = innerWidthPx
                 }
             }
             grid.addView(emptyTv)
@@ -1579,13 +1648,20 @@ class FloatingOverlayService : Service() {
 
         val container = (application as JrsVoiceApp).container
         val engine = container.soundEngine
+        val compactCards = activeDims.useSingleCompactControlRow
+        val resolvedArtH = activeDims.artHeightPx.coerceAtLeast(
+            resources.getDimensionPixelSize(R.dimen.overlay_art_height).coerceAtMost(dp(28))
+        )
+        val titleHeightPx = dp(activeDims.cardTitleHeightDp)
 
         list.forEachIndexed { index, card ->
             val isPlaying = card.id == latestPlayingId
-            val col = index % 3
+            val col = index % OverlaySizingPolicy.GRID_COLUMNS
 
             val cardContainer = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
+                clipChildren = true
+                clipToPadding = true
                 clipToOutline = true
                 outlineProvider = ViewOutlineProvider.BACKGROUND
                 background = GradientDrawable().apply {
@@ -1593,20 +1669,20 @@ class FloatingOverlayService : Service() {
                         if (isPlaying) Color.parseColor("#8B5CF6")
                         else Color.parseColor("#262B33")
                     )
-                    cornerRadius = dp(12).toFloat()
+                    cornerRadius = dp(if (compactCards) 10 else 12).toFloat()
                     setStroke(
                         dp(if (isPlaying) 2 else 1),
                         if (isPlaying) Color.parseColor("#F59E0B") else Color.parseColor("#333B46")
                     )
                 }
                 layoutParams = GridLayout.LayoutParams().apply {
-                    width = 0
-                    columnSpec = GridLayout.spec(col, 1f)
+                    width = cardWidthPx
+                    columnSpec = GridLayout.spec(col)
                     setMargins(
-                        if (col == 0) 0 else dp(3),
+                        if (col == 0) 0 else colGapPx,
                         0,
-                        if (col == 2) 0 else dp(3),
-                        dp(6)
+                        0,
+                        rowGapPx
                     )
                 }
                 attachPressScale(this, 0.94f)
@@ -1615,13 +1691,12 @@ class FloatingOverlayService : Service() {
                 }
             }
 
-            // Top artwork + Play indicator + Corner Pin button (responsive height)
-            val resolvedArtH = if (latestArtHeightPx > 0) {
-                latestArtHeightPx
-            } else {
-                resources.getDimensionPixelSize(R.dimen.overlay_art_height)
-            }
+            // Top artwork + Play indicator + Corner Pin button (responsive clipped height)
             val artBox = FrameLayout(this).apply {
+                clipChildren = true
+                clipToPadding = true
+                clipToOutline = true
+                outlineProvider = ViewOutlineProvider.BACKGROUND
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     resolvedArtH
@@ -1694,10 +1769,11 @@ class FloatingOverlayService : Service() {
             }
             artBox.addView(scrim)
 
+            val playIconSize = dp(if (compactCards) 20 else 24)
             val playIcon = TextView(this).apply {
                 text = if (isPlaying) "■" else "▶"
                 gravity = Gravity.CENTER
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, if (compactCards) 10f else 12f)
                 setTextColor(
                     if (isPlaying) Color.WHITE else Color.parseColor("#00E5FF")
                 )
@@ -1705,16 +1781,18 @@ class FloatingOverlayService : Service() {
                     shape = GradientDrawable.OVAL
                     setColor(Color.parseColor("#8811151B"))
                 }
-                layoutParams = FrameLayout.LayoutParams(dp(24), dp(24)).apply {
+                layoutParams = FrameLayout.LayoutParams(playIconSize, playIconSize).apply {
                     gravity = Gravity.CENTER
                 }
             }
             artBox.addView(playIcon)
 
+            val pinBtnSize = dp(if (compactCards) 19 else 24)
+            val pinMargin = dp(if (compactCards) 2 else 3)
             val pinBtn = TextView(this).apply {
                 text = if (card.isPinned) "★" else "☆"
                 gravity = Gravity.CENTER
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, if (compactCards) 10.5f else 12f)
                 setTextColor(
                     if (card.isPinned) Color.parseColor("#F59E0B")
                     else Color.parseColor("#9AA4B2")
@@ -1723,9 +1801,9 @@ class FloatingOverlayService : Service() {
                     shape = GradientDrawable.OVAL
                     setColor(Color.parseColor("#9911151B"))
                 }
-                layoutParams = FrameLayout.LayoutParams(dp(24), dp(24)).apply {
+                layoutParams = FrameLayout.LayoutParams(pinBtnSize, pinBtnSize).apply {
                     gravity = Gravity.TOP or Gravity.END
-                    setMargins(0, dp(3), dp(3), 0)
+                    setMargins(0, pinMargin, pinMargin, 0)
                 }
                 attachPressScale(this, 0.85f)
                 setOnClickListener {
@@ -1736,21 +1814,22 @@ class FloatingOverlayService : Service() {
             }
             artBox.addView(pinBtn)
 
-            // Bottom 2-line title strip
-            val compactCards = currentDims?.useSingleCompactControlRow == true
+            // Bottom 2-line clipped title strip
             val titleTv = TextView(this).apply {
                 text = card.title
+                maxWidth = cardWidthPx
+                includeFontPadding = !compactCards
                 maxLines = 2
-                minLines = 2
+                minLines = if (compactCards) 1 else 2
                 ellipsize = TextUtils.TruncateAt.END
                 gravity = Gravity.CENTER
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, if (compactCards) 9.5f else 10.5f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, if (compactCards) 8.5f else 10f)
                 paint.isFakeBoldText = true
                 setTextColor(if (isPlaying) Color.WHITE else Color.parseColor("#F8FAFC"))
-                setPadding(dp(3), dp(if (compactCards) 2 else 4), dp(3), dp(if (compactCards) 3 else 5))
+                setPadding(dp(2), dp(if (compactCards) 1 else 3), dp(2), dp(if (compactCards) 2 else 4))
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
+                    titleHeightPx
                 )
             }
 
