@@ -238,7 +238,7 @@ class RootAudioInjectorClient(context: android.content.Context? = null) {
         if (finalResult is InjectorStartResult.Ready) {
             synchronized(writeLock) {
                 process = spawned
-                outputStream = DataOutputStream(BufferedOutputStream(spawned.outputStream, 16384))
+                outputStream = DataOutputStream(BufferedOutputStream(spawned.outputStream, 32768))
                 readerThread = reader
                 running.set(true)
                 lastFailureReason = null
@@ -293,37 +293,64 @@ class RootAudioInjectorClient(context: android.content.Context? = null) {
             dstRate = activeSampleRate
         )
         if (resampled.isEmpty()) return
+        writePreparedMonoInternal(resampled, resampled.size, myVoiceEnabled, volumeGain)
+    }
 
+    /**
+     * Sends mono PCM16 frames already matched to [activeSampleRate] directly over the binary pipe,
+     * keeping chunks compact so CMD_CONFIG ("My Voice") toggles remain instantaneous.
+     */
+    fun sendPcmPrepared(
+        monoSamples: ShortArray,
+        sampleCount: Int,
+        myVoiceEnabled: Boolean,
+        volumeGain: Float
+    ) {
+        if (!isRunning || sampleCount <= 0) return
+        val safeCount = sampleCount.coerceAtMost(monoSamples.size)
+        if (safeCount <= 0) return
+        writePreparedMonoInternal(monoSamples, safeCount, myVoiceEnabled, volumeGain)
+    }
+
+    private fun writePreparedMonoInternal(
+        monoSamples: ShortArray,
+        sampleCount: Int,
+        myVoiceEnabled: Boolean,
+        volumeGain: Float
+    ) {
         val clampedGain = volumeGain.coerceIn(0f, 1.5f)
-        val total = resampled.size
-        val maxChunkShorts = 16384
+        val maxChunkShorts = 4096
+        val voiceByte = if (myVoiceEnabled) 1 else 0
+        var offset = 0
 
-        synchronized(writeLock) {
-            val out = outputStream ?: return
-            if (!running.get()) return
-            try {
-                var offset = 0
-                val voiceByte = if (myVoiceEnabled) 1 else 0
-                while (offset < total) {
-                    val chunkCount = minOf(maxChunkShorts, total - offset)
-                    val byteLen = chunkCount * 2
-                    val bb = ByteBuffer.allocate(byteLen).order(ByteOrder.LITTLE_ENDIAN)
-                    for (i in 0 until chunkCount) {
-                        val s = (resampled[offset + i].toFloat() * clampedGain)
-                            .roundToInt()
-                            .coerceIn(-32768, 32767)
-                            .toShort()
-                        bb.putShort(s)
-                    }
+        while (offset < sampleCount && running.get()) {
+            val chunkCount = minOf(maxChunkShorts, sampleCount - offset)
+            val byteLen = chunkCount * 2
+            val bb = ByteBuffer.allocate(byteLen).order(ByteOrder.LITTLE_ENDIAN)
+            for (i in 0 until chunkCount) {
+                val s = (monoSamples[offset + i].toFloat() * clampedGain)
+                    .roundToInt()
+                    .coerceIn(-32768, 32767)
+                    .toShort()
+                bb.putShort(s)
+            }
+            val payload = bb.array()
+            synchronized(writeLock) {
+                val out = outputStream ?: return
+                if (!running.get()) return
+                try {
                     out.writeByte(RootAudioPolicyProcess.CMD_PCM.toInt())
                     out.writeByte(voiceByte)
                     out.writeInt(byteLen)
-                    out.write(bb.array())
+                    out.write(payload)
                     offset += chunkCount
+                    if (offset >= sampleCount) {
+                        out.flush()
+                    }
+                } catch (_: Throwable) {
+                    running.set(false)
+                    return
                 }
-                out.flush()
-            } catch (_: Throwable) {
-                running.set(false)
             }
         }
     }

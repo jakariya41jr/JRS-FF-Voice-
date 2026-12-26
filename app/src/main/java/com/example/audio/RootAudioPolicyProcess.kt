@@ -19,6 +19,7 @@ import java.lang.ref.WeakReference
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.tanh
@@ -108,6 +109,9 @@ object RootAudioPolicyProcess {
             count -= toRead
             return toRead
         }
+
+        @Synchronized
+        fun available(): Int = count
 
         @Synchronized
         fun clear() {
@@ -453,26 +457,30 @@ object RootAudioPolicyProcess {
 
         val running = AtomicBoolean(true)
         val myVoiceEnabled = AtomicBoolean(false)
-        val ringBuffer = ShortRingBuffer(session.sampleRate * 4) // 4s lossless buffer prevents drops during TTS bursts
+        val clipResetSeq = AtomicInteger(0)
+        val ringBuffer = ShortRingBuffer(session.sampleRate * 4) // 4s lossless reserved ring buffer for clips, music & TTS
+        val micRingBuffer = ShortRingBuffer((session.sampleRate / 2).coerceAtLeast(8000)) // 500ms live mic jitter buffer
 
         emitLine("READY:AUDIOPOLICY:${session.sampleRate}:${session.excludeUidApplied}")
 
         val readerThread = Thread {
             try {
-                val dis = DataInputStream(BufferedInputStream(System.`in`, 16384))
+                runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_MORE_FAVORABLE) }
+                val dis = DataInputStream(BufferedInputStream(System.`in`, 32768))
                 while (running.get()) {
                     val cmd = dis.readByte()
                     val voiceFlag = dis.readByte()
                     val len = dis.readInt()
-                    myVoiceEnabled.set(voiceFlag.toInt() != 0)
 
                     when (cmd) {
                         CMD_CONFIG -> {
+                            myVoiceEnabled.set(voiceFlag.toInt() != 0)
                             if (len > 0 && len <= 1024) {
                                 dis.skipBytes(len)
                             }
                         }
                         CMD_PCM -> {
+                            // Never let an in-flight CMD_PCM overwrite a rapid My Voice toggle (CMD_CONFIG).
                             if (len in 2..262144) {
                                 val bytes = ByteArray(len)
                                 dis.readFully(bytes)
@@ -487,13 +495,16 @@ object RootAudioPolicyProcess {
                             }
                         }
                         CMD_STOP_CLIP -> {
+                            myVoiceEnabled.set(voiceFlag.toInt() != 0)
                             ringBuffer.clear()
+                            clipResetSeq.incrementAndGet()
                         }
                         CMD_SHUTDOWN -> {
                             running.set(false)
                             break
                         }
                         CMD_PING -> {
+                            myVoiceEnabled.set(voiceFlag.toInt() != 0)
                             if (len > 0 && len <= 1024) dis.skipBytes(len)
                             emitLine("PONG")
                         }
@@ -514,8 +525,17 @@ object RootAudioPolicyProcess {
         readerThread.isDaemon = true
         readerThread.start()
 
+        // Isolate AudioRecord open/read/close off the audio pump so toggling My Voice
+        // never stalls, starves, or mutes active clip/music uplink output.
+        val micCaptureThread = Thread {
+            runMicCaptureLoop(session, running, myVoiceEnabled, micRingBuffer)
+        }
+        micCaptureThread.name = "JrsRootMicCapture"
+        micCaptureThread.isDaemon = true
+        micCaptureThread.start()
+
         val pumpThread = Thread {
-            runPcmPump(session, running, myVoiceEnabled, ringBuffer)
+            runPcmPump(session, running, myVoiceEnabled, ringBuffer, micRingBuffer, clipResetSeq)
             mainLooper?.quitSafely()
         }
         pumpThread.name = "JrsRootAudioPump"
@@ -536,17 +556,85 @@ object RootAudioPolicyProcess {
             pumpThread.join(600L)
         } catch (_: Throwable) {
         }
+        try {
+            micCaptureThread.join(400L)
+        } catch (_: Throwable) {
+        }
 
         cleanupPolicySession(session)
         emitLine("STOPPED")
         System.exit(0)
     }
 
+    private fun runMicCaptureLoop(
+        session: PolicySession,
+        running: AtomicBoolean,
+        myVoiceEnabled: AtomicBoolean,
+        micRingBuffer: ShortRingBuffer
+    ) {
+        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) }
+        val frameSamples = (session.sampleRate / 50).coerceAtLeast(320)
+        val micBuf = ShortArray(frameSamples)
+        var micRecord: AudioRecord? = null
+
+        try {
+            while (running.get()) {
+                val wantMic = myVoiceEnabled.get()
+                if (!wantMic) {
+                    if (micRecord != null) {
+                        closeMicRecorder(micRecord)
+                        micRecord = null
+                        micRingBuffer.clear()
+                    }
+                    try {
+                        Thread.sleep(15L)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                    continue
+                }
+
+                if (micRecord == null) {
+                    micRecord = openMicRecorder(session.sampleRate, frameSamples, session.excludeUidApplied)
+                    if (micRecord == null) {
+                        try {
+                            Thread.sleep(120L)
+                        } catch (_: InterruptedException) {
+                            break
+                        }
+                        continue
+                    }
+                }
+
+                val read = runCatching {
+                    micRecord.read(micBuf, 0, frameSamples, AudioRecord.READ_BLOCKING)
+                }.getOrDefault(-1)
+
+                if (read > 0 && myVoiceEnabled.get()) {
+                    micRingBuffer.push(micBuf, read)
+                } else if (read < 0) {
+                    closeMicRecorder(micRecord)
+                    micRecord = null
+                    try {
+                        Thread.sleep(40L)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                }
+            }
+        } finally {
+            closeMicRecorder(micRecord)
+            micRingBuffer.clear()
+        }
+    }
+
     private fun runPcmPump(
         session: PolicySession,
         running: AtomicBoolean,
         myVoiceEnabled: AtomicBoolean,
-        ringBuffer: ShortRingBuffer
+        ringBuffer: ShortRingBuffer,
+        micRingBuffer: ShortRingBuffer,
+        clipResetSeq: AtomicInteger
     ) {
         try {
             Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
@@ -554,38 +642,122 @@ object RootAudioPolicyProcess {
         }
 
         val frameSamples = (session.sampleRate / 50).coerceAtLeast(320) // 20ms frame
+        val prebufferTarget = (session.sampleRate / 10).coerceAtLeast(frameSamples * 3) // 100ms cushion
         val clipFrame = ShortArray(frameSamples)
         val micFrame = ShortArray(frameSamples)
         val mixFrame = ShortArray(frameSamples)
         val zeroFrame = ShortArray(frameSamples)
 
-        var micRecord: AudioRecord? = null
+        val clipGuardrail = UnderrunGuardrail(sampleRate = session.sampleRate, channels = 1)
+        val micGuardrail = UnderrunGuardrail(sampleRate = session.sampleRate, channels = 1)
+        var clipActive = false
+        var prebufferWaitStartMs = 0L
+        var lastSeenResetSeq = clipResetSeq.get()
 
         try {
             session.virtualMicTrack.play()
 
             while (running.get()) {
-                val wantMic = myVoiceEnabled.get()
-                if (wantMic && micRecord == null) {
-                    micRecord = openMicRecorder(session.sampleRate, frameSamples, session.excludeUidApplied)
-                } else if (!wantMic && micRecord != null) {
-                    closeMicRecorder(micRecord)
-                    micRecord = null
+                val curResetSeq = clipResetSeq.get()
+                if (curResetSeq != lastSeenResetSeq) {
+                    lastSeenResetSeq = curResetSeq
+                    clipActive = false
+                    prebufferWaitStartMs = 0L
+                    clipGuardrail.reset()
                 }
 
-                val clipCount = ringBuffer.popInto(clipFrame, frameSamples)
-                val activeMic = micRecord
-                var micRead = 0
-                if (wantMic && activeMic != null) {
-                    micRead = activeMic.read(micFrame, 0, frameSamples, AudioRecord.READ_BLOCKING)
-                    if (micRead < 0) micRead = 0
+                // Wait briefly for a 100ms pre-buffer cushion before draining a new clip/music stream
+                // (never stalls more than 120ms so ultra-short pings still play immediately).
+                val availClip = ringBuffer.available()
+                var clipCount = 0
+                if (clipActive) {
+                    clipCount = ringBuffer.popInto(clipFrame, frameSamples)
+                    if (clipCount == 0 && availClip == 0) {
+                        clipGuardrail.fillUnderrunFade(
+                            dst = clipFrame,
+                            validSamples = 0,
+                            totalSamples = frameSamples,
+                            countAsUnderrun = true
+                        )
+                        // Exit active clip state once the ring stays dry past the soft decay window
+                        val hasTailEnergy = clipFrame.any { it != 0.toShort() }
+                        if (!hasTailEnergy) {
+                            clipActive = false
+                            prebufferWaitStartMs = 0L
+                        } else {
+                            clipCount = frameSamples
+                        }
+                    } else if (clipCount < frameSamples) {
+                        clipGuardrail.fillUnderrunFade(
+                            dst = clipFrame,
+                            validSamples = clipCount,
+                            totalSamples = frameSamples,
+                            countAsUnderrun = true
+                        )
+                        clipCount = frameSamples
+                    } else {
+                        clipGuardrail.onValidSamples(clipFrame, clipCount)
+                    }
+                } else if (availClip > 0) {
+                    val now = System.currentTimeMillis()
+                    if (prebufferWaitStartMs == 0L) prebufferWaitStartMs = now
+                    if (availClip >= prebufferTarget || (now - prebufferWaitStartMs) >= 120L) {
+                        clipActive = true
+                        prebufferWaitStartMs = 0L
+                        clipCount = ringBuffer.popInto(clipFrame, frameSamples)
+                        if (clipCount > 0) {
+                            if (clipCount < frameSamples) {
+                                clipGuardrail.fillUnderrunFade(
+                                    dst = clipFrame,
+                                    validSamples = clipCount,
+                                    totalSamples = frameSamples,
+                                    countAsUnderrun = false
+                                )
+                                clipCount = frameSamples
+                            } else {
+                                clipGuardrail.onValidSamples(clipFrame, clipCount)
+                            }
+                        }
+                    }
+                }
+
+                // Read live mic from the decoupled mic ring buffer (non-blocking — never stalls clips!).
+                val wantMic = myVoiceEnabled.get()
+                var micCount = 0
+                if (wantMic) {
+                    val poppedMic = micRingBuffer.popInto(micFrame, frameSamples)
+                    if (poppedMic > 0) {
+                        if (poppedMic < frameSamples) {
+                            micGuardrail.fillUnderrunFade(
+                                dst = micFrame,
+                                validSamples = poppedMic,
+                                totalSamples = frameSamples,
+                                countAsUnderrun = false
+                            )
+                        } else {
+                            micGuardrail.onValidSamples(micFrame, poppedMic)
+                        }
+                        micCount = frameSamples
+                    } else {
+                        micGuardrail.fillUnderrunFade(
+                            dst = micFrame,
+                            validSamples = 0,
+                            totalSamples = frameSamples,
+                            countAsUnderrun = false
+                        )
+                        if (micFrame.any { it != 0.toShort() }) {
+                            micCount = frameSamples
+                        }
+                    }
+                } else {
+                    micGuardrail.reset()
                 }
 
                 when {
-                    clipCount > 0 && micRead > 0 -> {
+                    clipCount > 0 && micCount > 0 -> {
                         for (i in 0 until frameSamples) {
-                            val c = if (i < clipCount) clipFrame[i].toFloat() / 32768f else 0f
-                            val m = if (i < micRead) micFrame[i].toFloat() / 32768f else 0f
+                            val c = clipFrame[i].toFloat() / 32768f
+                            val m = micFrame[i].toFloat() / 32768f
                             val sum = c + m
                             val limited = if (abs(sum) <= 0.85f) {
                                 sum
@@ -599,15 +771,9 @@ object RootAudioPolicyProcess {
                         writeAllBlocking(session.virtualMicTrack, mixFrame, frameSamples, running)
                     }
                     clipCount > 0 -> {
-                        if (clipCount < frameSamples) {
-                            clipFrame.fill(0, clipCount, frameSamples)
-                        }
                         writeAllBlocking(session.virtualMicTrack, clipFrame, frameSamples, running)
                     }
-                    micRead > 0 -> {
-                        if (micRead < frameSamples) {
-                            micFrame.fill(0, micRead, frameSamples)
-                        }
+                    micCount > 0 -> {
                         writeAllBlocking(session.virtualMicTrack, micFrame, frameSamples, running)
                     }
                     else -> {
@@ -616,8 +782,6 @@ object RootAudioPolicyProcess {
                 }
             }
         } catch (_: Throwable) {
-        } finally {
-            closeMicRecorder(micRecord)
         }
     }
 

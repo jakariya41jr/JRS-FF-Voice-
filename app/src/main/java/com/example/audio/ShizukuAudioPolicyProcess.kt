@@ -528,6 +528,23 @@ object ShizukuAudioPolicyProcess {
                     }
                     is ShizukuIpcCommand.StopClip -> {
                         myVoiceEnabled = parsed.myVoiceEnabled
+                        val hadActive = activeWavBytes != null && wavOffset > 0 && wavOffset < (activeWavBytes?.size ?: 0)
+                        if (hadActive) {
+                            val src = activeWavBytes!!
+                            val fadeBytes = min(frameBytes, src.size - wavOffset).let { it - (it % 2) }
+                            if (fadeBytes >= 4) {
+                                val fadeChunk = ByteArray(fadeBytes)
+                                val fadeShorts = fadeBytes / 2
+                                val srcBuf = ByteBuffer.wrap(src, wavOffset, fadeBytes).order(ByteOrder.LITTLE_ENDIAN)
+                                val dstBuf = ByteBuffer.wrap(fadeChunk).order(ByteOrder.LITTLE_ENDIAN)
+                                for (i in 0 until fadeShorts) {
+                                    val gain = 1f - ((i + 1).toFloat() / fadeShorts.toFloat())
+                                    val s = (srcBuf.short.toFloat() * gain).toInt().coerceIn(-32768, 32767).toShort()
+                                    dstBuf.putShort(s)
+                                }
+                                writeAllBytesBlocking(track, fadeChunk, 0, fadeBytes)
+                            }
+                        }
                         pendingWavPath = null
                         activeWavBytes = null
                         wavOffset = 0

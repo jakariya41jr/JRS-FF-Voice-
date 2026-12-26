@@ -67,6 +67,24 @@ interface AudioInjectorEngine {
     )
 
     /**
+     * Streams already-resampled mono PCM16 frames matched to [activeSampleRate], avoiding
+     * redundant per-chunk resampling and phase discontinuities.
+     */
+    fun sendPcmPrepared(
+        monoSamples: ShortArray,
+        sampleCount: Int,
+        myVoiceEnabled: Boolean,
+        volumeGain: Float
+    ) = sendPcm(
+        samples = monoSamples,
+        sampleCount = sampleCount,
+        srcSampleRate = activeSampleRate,
+        srcChannels = 1,
+        myVoiceEnabled = myVoiceEnabled,
+        volumeGain = volumeGain
+    )
+
+    /**
      * Optional file-based clip notification used by backends with command-file IPC (e.g. Shizuku).
      * Root uses stdin/stdout binary PCM streaming directly via [sendPcm].
      */

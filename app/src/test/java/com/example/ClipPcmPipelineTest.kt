@@ -1,0 +1,148 @@
+package com.example
+
+import com.example.audio.ClipPcmFormatter
+import com.example.audio.PcmResampler
+import com.example.audio.ReservedPcmRingBuffer
+import com.example.audio.StreamingLinearResampler
+import com.example.audio.UnderrunGuardrail
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.sin
+
+class ClipPcmPipelineTest {
+
+    @Test
+    fun reservedRingBuffer_wrapsAroundAndPreservesStereoAlignment() {
+        val ring = ReservedPcmRingBuffer(requestedCapacitySamples = 128, channels = 2)
+        assertEquals(128, ring.capacitySamples)
+
+        // Write odd count -> aligned down to stereo pair (10 samples)
+        val first = ShortArray(11) { (it + 1).toShort() }
+        assertEquals(10, ring.write(first, 0, first.size))
+        assertEquals(10, ring.availableSamples)
+
+        // Read 6 samples, write 120 to force wrap-around across ring boundary
+        val outA = ShortArray(6)
+        assertEquals(6, ring.readInto(outA, 0, 6))
+        assertArrayEquals(shortArrayOf(1, 2, 3, 4, 5, 6), outA)
+
+        val second = ShortArray(120) { (100 + it).toShort() }
+        assertEquals(120, ring.write(second, 0, second.size))
+        assertEquals(124, ring.availableSamples)
+
+        val drained = ShortArray(124)
+        assertEquals(124, ring.readInto(drained, 0, 124))
+        assertArrayEquals(shortArrayOf(7, 8, 9, 10), drained.copyOfRange(0, 4))
+        assertArrayEquals(second, drained.copyOfRange(4, 124))
+        assertEquals(0, ring.availableSamples)
+    }
+
+    @Test
+    fun reservedRingBuffer_waitForPrebufferReturnsTrueOnTargetOrEos() {
+        val ring = ReservedPcmRingBuffer(requestedCapacitySamples = 9600, channels = 1)
+        val writer = Thread {
+            Thread.sleep(25L)
+            ring.write(ShortArray(1000) { 42 }, 0, 1000)
+            ring.markEndOfStream()
+        }
+        writer.start()
+
+        val ready = ring.waitForPrebufferOrEos(targetSamples = 2000, timeoutMs = 400L)
+        writer.join(400L)
+        assertTrue(ready)
+        assertTrue(ring.isEndOfStream)
+        assertEquals(1000, ring.availableSamples)
+    }
+
+    @Test
+    fun underrunGuardrail_fadesOutSmoothlyAndRampsBackInWithoutHardDrops() {
+        val rate = 48000
+        val frameSize = ClipPcmFormatter.frameSamples(rate, 1, 20) // 960 samples
+        val guardrail = UnderrunGuardrail(sampleRate = rate, channels = 1)
+
+        // Feed a loud valid frame ending at amplitude +16000
+        val loud = ShortArray(frameSize) { 16000 }
+        guardrail.onValidSamples(loud, frameSize)
+        assertEquals(0L, guardrail.underrunEvents)
+
+        // Simulate a brief underrun: first fade frame must taper smoothly from 16000 toward 0 (not jump to 0!)
+        val decay1 = ShortArray(frameSize)
+        guardrail.fillUnderrunFade(decay1, validSamples = 0, totalSamples = frameSize, countAsUnderrun = true)
+        assertEquals(1L, guardrail.underrunEvents)
+        assertTrue("Expected non-zero smooth decay head, got ${decay1[0]}", decay1[0] > 14000)
+        assertTrue("Expected decay downward across frame", decay1[frameSize - 1] < decay1[0])
+
+        // Second fade frame completes the 32ms decay cleanly to 0
+        val decay2 = ShortArray(frameSize)
+        guardrail.fillUnderrunFade(decay2, validSamples = 0, totalSamples = frameSize, countAsUnderrun = false)
+        assertEquals(0.toShort(), decay2[frameSize - 1])
+
+        // Audio resumes: brief fade-in ramp prevents a pop/click at sample 0
+        val resumed = ShortArray(frameSize) { 16000 }
+        guardrail.onValidSamples(resumed, frameSize)
+        assertTrue("Expected soft fade-in start, got ${resumed[0]}", resumed[0] in 0..2000)
+        assertEquals(16000.toShort(), resumed[frameSize - 1])
+    }
+
+    @Test
+    fun streamingLinearResampler_preservesContinuousPhaseAcrossChunks() {
+        val srcRate = 44100
+        val dstRate = 48000
+        val totalMonoFrames = 4410 // 100ms
+        val stereo = ShortArray(totalMonoFrames * 2)
+        for (i in 0 until totalMonoFrames) {
+            val v = (sin(2.0 * PI * 440.0 * i / srcRate) * 14000.0).toInt().toShort()
+            stereo[i * 2] = v
+            stereo[i * 2 + 1] = v
+        }
+
+        val singlePass = PcmResampler.toMonoAndResample(stereo, stereo.size, srcRate, 2, dstRate)
+
+        val resampler = StreamingLinearResampler(srcRate, 2, dstRate)
+        val chunkedOut = ArrayList<Short>()
+        val chunkSize = 512 * 2 // 512 stereo frames per chunk
+        var offset = 0
+        while (offset < stereo.size) {
+            val take = minOf(chunkSize, stereo.size - offset)
+            val part = stereo.copyOfRange(offset, offset + take)
+            val res = resampler.processChunk(part, part.size)
+            for (s in res) chunkedOut.add(s)
+            offset += take
+        }
+
+        assertTrue(
+            "Expected matching output length within 4 samples, got ${chunkedOut.size} vs ${singlePass.size}",
+            abs(chunkedOut.size - singlePass.size) <= 4
+        )
+        // Verify smooth continuity across every chunk boundary (no phase-reset spikes)
+        var maxStep = 0
+        for (i in 1 until chunkedOut.size) {
+            val diff = abs(chunkedOut[i].toInt() - chunkedOut[i - 1].toInt())
+            if (diff > maxStep) maxStep = diff
+        }
+        assertTrue("Expected smooth 440Hz waveform without boundary clicks, maxStep=$maxStep", maxStep < 1200)
+    }
+
+    @Test
+    fun clipPcmFormatter_shapesSoftEdgesAndPadsLeadAndTail() {
+        val rate = 48000
+        val tone = ShortArray(rate / 10) { 12000 } // 100ms constant level
+
+        ClipPcmFormatter.applySoftEdges(tone, tone.size, rate, channels = 1)
+        assertTrue("Expected soft fade-in head, got ${tone[0]}", tone[0] < 1000)
+        assertEquals("Expected untouched center peak", 12000.toShort(), tone[tone.size / 2])
+        assertTrue("Expected soft fade-out tail, got ${tone.last()}", tone.last() < 1000)
+
+        val padded = ClipPcmFormatter.padLeadAndTail(tone, tone.size, rate, channels = 1)
+        val expectedLead = (rate * ClipPcmFormatter.CLIP_LEAD_IN_MS / 1000L).toInt()
+        val expectedTail = (rate * ClipPcmFormatter.CLIP_TAIL_PADDING_MS / 1000L).toInt()
+        assertEquals(expectedLead + tone.size + expectedTail, padded.size)
+        assertEquals(0.toShort(), padded[0])
+        assertEquals(0.toShort(), padded[padded.size - 1])
+        assertEquals(12000.toShort(), padded[expectedLead + tone.size / 2])
+    }
+}

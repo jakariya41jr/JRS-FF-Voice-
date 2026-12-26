@@ -9,6 +9,7 @@ import android.media.MediaPlayer
 import android.media.audiofx.DynamicsProcessing
 import android.media.audiofx.LoudnessEnhancer
 import android.os.Build
+import android.os.Process as AndroidProcess
 import com.example.data.db.SoundCardEntity
 import com.example.data.prefs.AppPreferences
 import com.example.system.ActivePrivilegeBackend
@@ -578,13 +579,16 @@ class SoundEngine(
             return false
         }
         _myVoiceEnabled.value = enabled
-        activeEngine.updateMyVoice(enabled)
+        // Dispatch control IPC off the UI/overlay thread so toggling My Voice never stalls frames or UI.
+        engineScope.launch(Dispatchers.IO) {
+            activeEngine.updateMyVoice(_myVoiceEnabled.value)
+        }
         if (_injectionStatus.value.mode == InjectionMode.ACTIVE_ALSA_LOOPBACK && rootChecker.isRootGranted) {
             val isSoundboardPlaying = _playingCardId.value != null
-            engineScope.launch {
+            engineScope.launch(Dispatchers.IO) {
                 rootChecker.applyAlsaUplinkState(
                     injecting = isSoundboardPlaying,
-                    keepLiveMicOn = enabled
+                    keepLiveMicOn = _myVoiceEnabled.value
                 )
             }
         }
@@ -859,7 +863,14 @@ class SoundEngine(
                     srcChannels = decodedForShizuku.channelCount,
                     dstRate = targetRate
                 )
-                PcmAudioDecoder.writeFullPcmShortsToWav(rendered, resampled, resampled.size, targetRate, 1)
+                ClipPcmFormatter.applySoftEdges(resampled, resampled.size, targetRate, 1)
+                val padded = ClipPcmFormatter.padLeadAndTail(
+                    samples = resampled,
+                    sampleCount = resampled.size,
+                    sampleRate = targetRate,
+                    channels = 1
+                )
+                PcmAudioDecoder.writeFullPcmShortsToWav(rendered, padded, padded.size, targetRate, 1)
             } else {
                 PcmAudioDecoder.renderNormalizedWav(file, rendered, gain) {
                     cancelled.get() || playbackGeneration.get() != generation
@@ -873,104 +884,411 @@ class SoundEngine(
             }
         }
 
-        var track: AudioTrack? = null
+        val backendType = activeEngine.backendType
+        val isRootActive = backendType == AudioBackendType.ROOT && activeEngine.isRunning
+        val targetRate = if (isRootActive || (backendType == AudioBackendType.SHIZUKU && activeEngine.isRunning)) {
+            activeEngine.activeSampleRate.coerceIn(16000, 48000)
+        } else {
+            0 // Match decoded stream native sample rate on Speaker-only mode
+        }
+
+        val isCancelledNow: () -> Boolean = { cancelled.get() || playbackGeneration.get() != generation }
         var totalDurMs = card.durationMs.coerceAtLeast(1L)
-        var detectedRate = 48000
-        var detectedChannels = 1
-        var totalWrittenFrames = 0L
-        var chunkCounter = 0
         val playbackStartMs = System.currentTimeMillis()
+        var ringRef: ReservedPcmRingBuffer? = null
+        var resolvedRate = if (targetRate > 0) targetRate else 48000
+        var resolvedChannels = if (targetRate > 0) 1 else 1
+        var formatError = false
+        var decodeSucceeded = false
+        val formatReadyLatch = java.util.concurrent.CountDownLatch(1)
 
-        val decodedInfo = PcmAudioDecoder.streamDecodedPcm(
-            file = file,
-            isCancelled = { cancelled.get() || playbackGeneration.get() != generation },
-            onFormatReady = { sampleRate, channelCount, probedDurMs ->
-                detectedRate = sampleRate
-                detectedChannels = channelCount
-                if (probedDurMs > 0L) totalDurMs = probedDurMs
-                val chConfig = if (channelCount <= 1) {
-                    AudioFormat.CHANNEL_OUT_MONO
-                } else {
-                    AudioFormat.CHANNEL_OUT_STEREO
-                }
-                val minBuf = AudioTrack.getMinBufferSize(
-                    sampleRate,
-                    chConfig,
-                    AudioFormat.ENCODING_PCM_16BIT
-                ).coerceAtLeast(4096)
+        // Producer thread decodes, limits, continuously resamples (zero phase jumps),
+        // shapes soft edges + tail silence, and fills the reserved 4s PCM ring buffer.
+        val producerThread = Thread {
+            try {
+                runCatching { AndroidProcess.setThreadPriority(AndroidProcess.THREAD_PRIORITY_MORE_FAVORABLE) }
 
-                // Local monitor plays on USAGE_MEDIA so Android VoIP AEC never suppresses it
-                // and AudioPolicy loopback capture (MIC / VOICE_COMMUNICATION) stays isolated.
-                val newTrack = AudioTrack.Builder()
-                    .setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_MEDIA)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                            .build()
-                    )
-                    .setAudioFormat(
-                        AudioFormat.Builder()
-                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                            .setSampleRate(sampleRate)
-                            .setChannelMask(chConfig)
-                            .build()
-                    )
-                    .setBufferSizeInBytes(minBuf * 2)
-                    .setTransferMode(AudioTrack.MODE_STREAM)
-                    .build()
-
-                newTrack.setVolume(steadyVolumeScalar())
-                newTrack.play()
-                track = newTrack
-                activeTrack = newTrack
-            },
-            onPcmChunk = { samples, count, posMs ->
-                val t = track ?: return@streamDecodedPcm
-                if (cancelled.get() || playbackGeneration.get() != generation) return@streamDecodedPcm
-                if (chunkCounter % 25 == 0 && !accessGateCheck()) {
-                    cancelled.set(true)
-                    engineScope.launch { shutdown() }
-                    return@streamDecodedPcm
-                }
-                chunkCounter++
-
-                PcmLimiterMath.applySteadyGainAndLimit(samples, count, clipLinearGain)
-                val volScalar = steadyVolumeScalar()
-
-                if (activeEngine.backendType == AudioBackendType.ROOT && activeEngine.isRunning) {
-                    activeEngine.sendPcm(
-                        samples = samples,
-                        sampleCount = count,
-                        srcSampleRate = detectedRate,
-                        srcChannels = detectedChannels,
-                        myVoiceEnabled = _myVoiceEnabled.value,
-                        volumeGain = volScalar
-                    )
-                }
-
-                try {
-                    t.setVolume(volScalar)
-                    val written = writeAllBlocking(t, samples, 0, count) {
-                        cancelled.get() || playbackGeneration.get() != generation
+                // Fast path: pre-buffer short/medium voice clips completely before starting uplink.
+                val preDecoded = PcmAudioDecoder.decodeAllPcm(
+                    file = file,
+                    maxSamples = ClipPcmFormatter.MAX_PREBUFFER_CLIP_SAMPLES,
+                    isCancelled = isCancelledNow
+                )
+                if (preDecoded != null && !isCancelledNow()) {
+                    val outRate = if (targetRate > 0) targetRate else preDecoded.sampleRate.coerceIn(8000, 48000)
+                    val outCh = if (targetRate > 0) 1 else preDecoded.channelCount.coerceIn(1, 2)
+                    PcmLimiterMath.applySteadyGainAndLimit(preDecoded.samples, preDecoded.samples.size, clipLinearGain)
+                    val matched = if (targetRate > 0) {
+                        PcmResampler.toMonoAndResample(
+                            samples = preDecoded.samples,
+                            sampleCount = preDecoded.samples.size,
+                            srcRate = preDecoded.sampleRate,
+                            srcChannels = preDecoded.channelCount,
+                            dstRate = outRate
+                        )
+                    } else {
+                        preDecoded.samples
                     }
-                    totalWrittenFrames += (written / detectedChannels.coerceAtLeast(1))
-                } catch (_: Throwable) {
-                    return@streamDecodedPcm
-                }
-                if (totalDurMs > 0L && playbackGeneration.get() == generation) {
-                    _playbackProgress.value = (posMs.toFloat() / totalDurMs.toFloat()).coerceIn(0f, 1f)
-                }
-            }
-        )
+                    if (matched.isNotEmpty() && !isCancelledNow()) {
+                        ClipPcmFormatter.applySoftEdges(matched, matched.size, outRate, outCh)
+                        val padded = ClipPcmFormatter.padLeadAndTail(
+                            samples = matched,
+                            sampleCount = matched.size,
+                            sampleRate = outRate,
+                            channels = outCh
+                        )
+                        val capSamples = ClipPcmFormatter.durationSamples(
+                            outRate,
+                            outCh,
+                            ClipPcmFormatter.RING_BUFFER_DURATION_MS
+                        )
+                        val ring = ReservedPcmRingBuffer(capSamples, outCh)
+                        resolvedRate = outRate
+                        resolvedChannels = outCh
+                        totalDurMs = maxOf(
+                            totalDurMs,
+                            ((padded.size / outCh) * 1000L) / outRate.coerceAtLeast(1)
+                        )
+                        ringRef = ring
+                        formatReadyLatch.countDown()
 
-        val finishedTrack = track
-        val completedNormally = !cancelled.get() && playbackGeneration.get() == generation
-        if (finishedTrack != null) {
+                        // Push pre-buffered clip into reserved ring buffer with smooth backpressure.
+                        ring.write(
+                            src = padded,
+                            offset = 0,
+                            sampleCount = padded.size,
+                            blockUntilSpaceMs = 15_000L,
+                            isCancelled = isCancelledNow
+                        )
+                        ring.markEndOfStream()
+                        decodeSucceeded = true
+                        return@Thread
+                    }
+                }
+
+                if (isCancelledNow()) {
+                    formatError = true
+                    formatReadyLatch.countDown()
+                    return@Thread
+                }
+
+                // Streaming path for long music tracks (>25s): continuous-phase resampler + 4s ring buffer.
+                var streamResampler: StreamingLinearResampler? = null
+                var streamRing: ReservedPcmRingBuffer? = null
+                var outRate = 48000
+                var outCh = 1
+                var fadeInFramePos = 0
+
+                val decodedInfo = PcmAudioDecoder.streamDecodedPcm(
+                    file = file,
+                    isCancelled = isCancelledNow,
+                    onFormatReady = { sr, ch, probedDurMs ->
+                        val safeSr = sr.coerceIn(8000, 48000)
+                        val safeCh = ch.coerceIn(1, 2)
+                        outRate = if (targetRate > 0) targetRate else safeSr
+                        outCh = if (targetRate > 0) 1 else safeCh
+                        if (probedDurMs > 0L) totalDurMs = probedDurMs
+                        if (targetRate > 0) {
+                            streamResampler = StreamingLinearResampler(safeSr, safeCh, outRate)
+                        }
+                        val capSamples = ClipPcmFormatter.durationSamples(
+                            outRate,
+                            outCh,
+                            ClipPcmFormatter.RING_BUFFER_DURATION_MS
+                        )
+                        val ring = ReservedPcmRingBuffer(capSamples, outCh)
+                        resolvedRate = outRate
+                        resolvedChannels = outCh
+                        streamRing = ring
+                        ringRef = ring
+                        formatReadyLatch.countDown()
+
+                        // Prepend brief lead-in silence so uplink gates open cleanly on the first beat.
+                        val leadSamples = ClipPcmFormatter.durationSamples(
+                            outRate,
+                            outCh,
+                            ClipPcmFormatter.CLIP_LEAD_IN_MS
+                        )
+                        if (leadSamples > 0) {
+                            ring.write(ShortArray(leadSamples), 0, leadSamples, 500L, isCancelledNow)
+                        }
+                    },
+                    onPcmChunk = { samples, count, _ ->
+                        val ring = streamRing ?: return@streamDecodedPcm
+                        if (isCancelledNow()) return@streamDecodedPcm
+                        PcmLimiterMath.applySteadyGainAndLimit(samples, count, clipLinearGain)
+                        val prepared = streamResampler?.processChunk(samples, count)
+                            ?: if (count == samples.size) samples else samples.copyOf(count)
+                        if (prepared.isNotEmpty()) {
+                            fadeInFramePos = ClipPcmFormatter.applyFadeInOnly(
+                                samples = prepared,
+                                sampleCount = prepared.size,
+                                sampleRate = outRate,
+                                channels = outCh,
+                                startOffsetFrames = fadeInFramePos
+                            )
+                            ring.write(
+                                src = prepared,
+                                offset = 0,
+                                sampleCount = prepared.size,
+                                blockUntilSpaceMs = 2000L,
+                                isCancelled = isCancelledNow
+                            )
+                        }
+                    }
+                )
+
+                val activeRing = streamRing
+                if (activeRing != null && decodedInfo != null && decodedInfo.totalFrames > 0L) {
+                    if (!isCancelledNow()) {
+                        val tailSamples = ClipPcmFormatter.durationSamples(
+                            outRate,
+                            outCh,
+                            ClipPcmFormatter.CLIP_TAIL_PADDING_MS
+                        )
+                        if (tailSamples > 0) {
+                            activeRing.write(ShortArray(tailSamples), 0, tailSamples, 1500L, isCancelledNow)
+                        }
+                    }
+                    activeRing.markEndOfStream()
+                    decodeSucceeded = true
+                } else {
+                    formatError = true
+                    activeRing?.markEndOfStream()
+                }
+            } catch (_: Throwable) {
+                formatError = true
+                ringRef?.markEndOfStream()
+            } finally {
+                formatReadyLatch.countDown()
+            }
+        }.apply {
+            name = "JrsClipDecodeProducer"
+            isDaemon = true
+            start()
+        }
+
+        // Wait for format probe & reserved ring buffer allocation (fast — happens in ms).
+        try {
+            formatReadyLatch.await(2500L, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            ringRef?.wakeAll()
+            return false
+        }
+
+        val ring = ringRef
+        if (formatError || ring == null || isCancelledNow()) {
+            ring?.wakeAll()
+            runCatching { producerThread.join(250L) }
+            if (shizukuClipTemp != null) {
+                runCatching { shizukuClipTemp.delete() }
+            }
+            return false
+        }
+
+        // Wait for 160ms pre-buffer cushion (or full EOS for ultra-short clips) before starting sink.
+        val prebufferSamples = ClipPcmFormatter.durationSamples(
+            resolvedRate,
+            resolvedChannels,
+            ClipPcmFormatter.PREBUFFER_DURATION_MS
+        )
+        ring.waitForPrebufferOrEos(prebufferSamples, timeoutMs = 450L, isCancelled = isCancelledNow)
+        if (isCancelledNow()) {
+            ring.wakeAll()
+            runCatching { producerThread.join(250L) }
+            if (shizukuClipTemp != null) {
+                runCatching { shizukuClipTemp.delete() }
+            }
+            return false
+        }
+
+        val chConfig = if (resolvedChannels <= 1) {
+            AudioFormat.CHANNEL_OUT_MONO
+        } else {
+            AudioFormat.CHANNEL_OUT_STEREO
+        }
+        val minBuf = AudioTrack.getMinBufferSize(
+            resolvedRate,
+            chConfig,
+            AudioFormat.ENCODING_PCM_16BIT
+        ).coerceAtLeast(4096)
+        val frameSamples = ClipPcmFormatter.frameSamples(resolvedRate, resolvedChannels, ClipPcmFormatter.FRAME_DURATION_MS)
+        val frameMs = ClipPcmFormatter.FRAME_DURATION_MS.toLong()
+
+        // Local monitor plays on USAGE_MEDIA so Android VoIP AEC never suppresses it
+        // and AudioPolicy loopback capture (MIC / VOICE_COMMUNICATION) stays isolated.
+        val track: AudioTrack? = runCatching {
+            AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(resolvedRate)
+                        .setChannelMask(chConfig)
+                        .build()
+                )
+                .setBufferSizeInBytes(maxOf(minBuf * 2, frameSamples * 8))
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
+                .also { newTrack ->
+                    newTrack.setVolume(steadyVolumeScalar())
+                    newTrack.play()
+                    activeTrack = newTrack
+                }
+        }.getOrNull()
+
+        // Isolated audio-priority mixer pump: reads exact 20ms frames from the reserved ring buffer,
+        // applies UnderrunGuardrail fade recovery, and feeds Root uplink without blocking on UI or My Voice.
+        var totalWrittenFrames = 0L
+        var totalConsumedSamples = 0L
+        var chunkCounter = 0
+        val expectedTotalSamples = ((totalDurMs * resolvedRate.toLong() * resolvedChannels.toLong()) / 1000L)
+            .coerceAtLeast(frameSamples.toLong())
+
+        val mixerFrame = ShortArray(frameSamples)
+        val guardrail = UnderrunGuardrail(sampleRate = resolvedRate, channels = resolvedChannels)
+        var dryAfterEos = false
+
+        val mixerThread = Thread {
+            runCatching { AndroidProcess.setThreadPriority(AndroidProcess.THREAD_PRIORITY_AUDIO) }
+            try {
+                var nextFrameDeadlineNs = System.nanoTime()
+                while (!isCancelledNow()) {
+                    if (chunkCounter % 25 == 0 && !accessGateCheck()) {
+                        cancelled.set(true)
+                        engineScope.launch { shutdown() }
+                        break
+                    }
+                    chunkCounter++
+
+                    val read = ring.readInto(mixerFrame, 0, frameSamples)
+                    val isEos = ring.isEndOfStream
+                    val hasSamplesToSend: Boolean
+
+                    if (read == frameSamples) {
+                        guardrail.onValidSamples(mixerFrame, read)
+                        totalConsumedSamples += read
+                        hasSamplesToSend = true
+                    } else if (read > 0) {
+                        guardrail.fillUnderrunFade(
+                            dst = mixerFrame,
+                            validSamples = read,
+                            totalSamples = frameSamples,
+                            countAsUnderrun = !isEos
+                        )
+                        totalConsumedSamples += read
+                        hasSamplesToSend = true
+                        if (isEos && ring.availableSamples == 0) dryAfterEos = true
+                    } else if (isEos && ring.availableSamples == 0) {
+                        guardrail.fillUnderrunFade(
+                            dst = mixerFrame,
+                            validSamples = 0,
+                            totalSamples = frameSamples,
+                            countAsUnderrun = false
+                        )
+                        val hasTailEnergy = mixerFrame.any { it != 0.toShort() }
+                        if (!hasTailEnergy) {
+                            dryAfterEos = true
+                            break
+                        }
+                        hasSamplesToSend = true
+                    } else {
+                        // Brief underrun mid-clip/music: smooth 32ms decay instead of hard frame drop.
+                        guardrail.fillUnderrunFade(
+                            dst = mixerFrame,
+                            validSamples = 0,
+                            totalSamples = frameSamples,
+                            countAsUnderrun = true
+                        )
+                        hasSamplesToSend = true
+                    }
+
+                    val volScalar = steadyVolumeScalar()
+                    if (hasSamplesToSend) {
+                        if (activeEngine.backendType == AudioBackendType.ROOT && activeEngine.isRunning) {
+                            activeEngine.sendPcmPrepared(
+                                monoSamples = mixerFrame,
+                                sampleCount = frameSamples,
+                                myVoiceEnabled = _myVoiceEnabled.value,
+                                volumeGain = volScalar
+                            )
+                        }
+
+                        if (track != null) {
+                            try {
+                                track.setVolume(volScalar)
+                                val written = if (activeEngine.backendType == AudioBackendType.ROOT && activeEngine.isRunning) {
+                                    // Non-blocking monitor write prevents a stalled VoIP/speaker route from starving Root uplink.
+                                    track.write(mixerFrame, 0, frameSamples, AudioTrack.WRITE_NON_BLOCKING).coerceAtLeast(0)
+                                } else {
+                                    writeAllBlocking(track, mixerFrame, 0, frameSamples, isCancelledNow)
+                                }
+                                totalWrittenFrames += (written / resolvedChannels.coerceAtLeast(1))
+                            } catch (_: Throwable) {
+                            }
+                        }
+                    }
+
+                    if (playbackGeneration.get() == generation && expectedTotalSamples > 0L) {
+                        _playbackProgress.value = (totalConsumedSamples.toFloat() / expectedTotalSamples.toFloat())
+                            .coerceIn(0f, 1f)
+                    }
+
+                    // Prime Root uplink with the initial pre-buffer cushion before engaging steady 20ms pacing.
+                    if ((activeEngine.backendType == AudioBackendType.ROOT && activeEngine.isRunning) || track == null) {
+                        if (totalConsumedSamples <= prebufferSamples.toLong()) {
+                            nextFrameDeadlineNs = System.nanoTime()
+                        } else {
+                            nextFrameDeadlineNs += frameMs * 1_000_000L
+                            val sleepNs = nextFrameDeadlineNs - System.nanoTime()
+                            if (sleepNs > 1_000_000L) {
+                                try {
+                                    Thread.sleep(sleepNs / 1_000_000L, (sleepNs % 1_000_000L).toInt())
+                                } catch (_: InterruptedException) {
+                                    break
+                                }
+                            } else if (sleepNs < -frameMs * 3_000_000L) {
+                                // Resync deadline cleanly after heavy system jitter rather than bursting.
+                                nextFrameDeadlineNs = System.nanoTime()
+                            }
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+        }.apply {
+            name = "JrsClipMixerPump"
+            start()
+        }
+
+        // Wait until mixer thread finishes (or cancels).
+        while (mixerThread.isAlive && !isCancelledNow()) {
+            try {
+                mixerThread.join(40L)
+            } catch (_: InterruptedException) {
+                break
+            }
+        }
+        ring.wakeAll()
+        if (isCancelledNow()) {
+            runCatching { producerThread.join(200L) }
+            runCatching { mixerThread.join(200L) }
+        } else {
+            runCatching { producerThread.join(500L) }
+        }
+
+        val completedNormally = !isCancelledNow()
+        if (track != null) {
             if (completedNormally) {
                 waitForTrackDrain(
-                    track = finishedTrack,
+                    track = track,
                     totalWrittenFrames = totalWrittenFrames,
-                    sampleRate = detectedRate,
+                    sampleRate = resolvedRate,
                     extraDrainMs = if (activeEngine.backendType == AudioBackendType.ROOT && activeEngine.isRunning) {
                         TtsAudioBufferingHelper.ROOT_RING_DRAIN_MS
                     } else {
@@ -980,10 +1298,10 @@ class SoundEngine(
                     generation = generation
                 )
             }
-            if (activeTrack === finishedTrack) {
+            if (activeTrack === track) {
                 activeTrack = null
             }
-            releaseTrack(finishedTrack, flushPending = !completedNormally)
+            releaseTrack(track, flushPending = !completedNormally)
         }
         val activeLoopProc = loopbackProcess
         if (completedNormally && activeLoopProc != null) {
@@ -1001,7 +1319,7 @@ class SoundEngine(
                 runCatching { cleanupTarget.delete() }
             }
         }
-        return decodedInfo != null && decodedInfo.totalFrames > 0L
+        return decodeSucceeded || dryAfterEos || totalConsumedSamples > 0L
     }
 
     /**

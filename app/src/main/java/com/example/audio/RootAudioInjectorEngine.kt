@@ -90,6 +90,20 @@ class RootAudioInjectorEngine(
         )
     }
 
+    override fun sendPcmPrepared(
+        monoSamples: ShortArray,
+        sampleCount: Int,
+        myVoiceEnabled: Boolean,
+        volumeGain: Float
+    ) {
+        client.sendPcmPrepared(
+            monoSamples = monoSamples,
+            sampleCount = sampleCount,
+            myVoiceEnabled = myVoiceEnabled,
+            volumeGain = volumeGain
+        )
+    }
+
     override fun stopClip(myVoiceEnabled: Boolean) {
         client.stopClip(myVoiceEnabled)
     }
