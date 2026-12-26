@@ -1,5 +1,7 @@
 package com.example.ui.screens
 
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
@@ -54,6 +56,7 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Equalizer
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
@@ -100,15 +103,18 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.dimensionResource
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import com.example.R
+import com.example.overlay.OverlaySizingPolicy
 import com.example.audio.AudioRouteState
 import com.example.audio.InjectionMode
 import com.example.audio.InjectionStatus
@@ -229,17 +235,23 @@ fun DashboardScreen(
             onOpenSettings = onOpenSettings
         )
 
+        val screenHorizontalPadding = dimensionResource(id = R.dimen.screen_horizontal_padding)
+        val screenVerticalPadding = dimensionResource(id = R.dimen.screen_vertical_padding)
+        val sectionGap = dimensionResource(id = R.dimen.section_gap)
+        val gridColumnGap = dimensionResource(id = R.dimen.grid_column_gap)
+        val gridRowGap = dimensionResource(id = R.dimen.grid_row_gap)
+
         LazyVerticalGrid(
             columns = GridCells.Fixed(3),
             modifier = Modifier
                 .fillMaxSize()
                 .navigationBarsPadding(),
-            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-            horizontalArrangement = Arrangement.spacedBy(7.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            contentPadding = PaddingValues(horizontal = screenHorizontalPadding, vertical = screenVerticalPadding),
+            horizontalArrangement = Arrangement.spacedBy(gridColumnGap),
+            verticalArrangement = Arrangement.spacedBy(gridRowGap)
         ) {
             item(key = "top_header_section", span = { GridItemSpan(maxLineSpan) }, contentType = "header") {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(sectionGap)) {
                     AnimatedVisibility(
                         visible = activeBackend == ActivePrivilegeBackend.NONE && !dismissNonRootNotice,
                         enter = fadeIn(tween(180)) + expandVertically(tween(200)),
@@ -485,7 +497,9 @@ private fun TopBarSection(
     onRetryRoot: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
+    val context = LocalContext.current
     val badgeInteraction = remember { MutableInteractionSource() }
+    val websiteInteraction = remember { MutableInteractionSource() }
     val settingsInteraction = remember { MutableInteractionSource() }
 
     val badgeTargetColor = when (activeBackend) {
@@ -515,7 +529,7 @@ private fun TopBarSection(
             modifier = Modifier
                 .fillMaxWidth()
                 .statusBarsPadding()
-                .padding(horizontal = 14.dp, vertical = 10.dp),
+                .padding(horizontal = dimensionResource(id = R.dimen.screen_horizontal_padding), vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
@@ -570,21 +584,48 @@ private fun TopBarSection(
                 }
             }
 
-            IconButton(
-                onClick = onOpenSettings,
-                interactionSource = settingsInteraction,
-                modifier = Modifier
-                    .size(48.dp)
-                    .pressScale(settingsInteraction, pressedScale = 0.90f)
-                    .clip(CircleShape)
-                    .background(MutedCard)
-                    .testTag("open_settings_button")
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Icon(
-                    imageVector = Icons.Filled.Settings,
-                    contentDescription = "Settings",
-                    tint = MaterialTheme.colorScheme.onSurface
-                )
+                IconButton(
+                    onClick = {
+                        runCatching {
+                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(OverlaySizingPolicy.DEVELOPER_WEBSITE_URL))
+                            context.startActivity(intent)
+                        }
+                    },
+                    interactionSource = websiteInteraction,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .pressScale(websiteInteraction, pressedScale = 0.90f)
+                        .clip(CircleShape)
+                        .background(MutedCard)
+                        .testTag("open_website_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Language,
+                        contentDescription = "Open Developer Website",
+                        tint = CyanVoice
+                    )
+                }
+
+                IconButton(
+                    onClick = onOpenSettings,
+                    interactionSource = settingsInteraction,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .pressScale(settingsInteraction, pressedScale = 0.90f)
+                        .clip(CircleShape)
+                        .background(MutedCard)
+                        .testTag("open_settings_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Settings,
+                        contentDescription = "Settings",
+                        tint = MaterialTheme.colorScheme.onSurface
+                    )
+                }
             }
         }
     }
@@ -918,16 +959,21 @@ private fun ControlDeckCard(
         InjectionMode.OFF -> if (isRootGranted) "Tap to enable" else "Tap to probe"
     }
 
+    val sectionGap = dimensionResource(id = R.dimen.section_gap)
+    val cardMinHeight = dimensionResource(id = R.dimen.control_card_min_height)
+    val cardPadH = dimensionResource(id = R.dimen.card_compact_padding_h)
+    val cardPadV = dimensionResource(id = R.dimen.card_compact_padding_v)
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .animateContentSize(animationSpec = tween(160)),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
+        verticalArrangement = Arrangement.spacedBy(sectionGap)
     ) {
         // Cards 1 & 2: Idle/Mic Status + Injection Toggle side-by-side
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(sectionGap)
         ) {
             // Card 1: Idle / Mic Status
             Surface(
@@ -936,12 +982,12 @@ private fun ControlDeckCard(
                 border = BorderStroke(1.dp, statusBorder),
                 modifier = Modifier
                     .weight(1f)
-                    .heightIn(min = 58.dp)
+                    .heightIn(min = cardMinHeight)
             ) {
                 ClampedFontScale {
                     Column(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                        modifier = Modifier.padding(horizontal = cardPadH, vertical = cardPadV),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -1027,7 +1073,7 @@ private fun ControlDeckCard(
                 border = BorderStroke(1.dp, injToggleBorder),
                 modifier = Modifier
                     .weight(1f)
-                    .heightIn(min = 58.dp)
+                    .heightIn(min = cardMinHeight)
                     .pressScale(injectionInteraction)
                     .clip(RoundedCornerShape(14.dp))
                     .clickable(
@@ -1042,7 +1088,7 @@ private fun ControlDeckCard(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                            .padding(horizontal = cardPadH, vertical = cardPadV),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(7.dp)
                     ) {
@@ -1100,7 +1146,7 @@ private fun ControlDeckCard(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                    .padding(horizontal = cardPadH, vertical = cardPadV),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
@@ -1163,8 +1209,8 @@ private fun ControlDeckCard(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        .padding(horizontal = cardPadH, vertical = cardPadV),
+                    horizontalArrangement = Arrangement.spacedBy(sectionGap)
                 ) {
                     Button(
                         onClick = onToggleOverlay,
@@ -1365,9 +1411,13 @@ private fun SoundLibraryHeader(
             .fillMaxWidth()
             .animateContentSize(tween(160))
     ) {
+        val libraryPad = dimensionResource(id = R.dimen.library_header_padding)
+        val libraryGap = dimensionResource(id = R.dimen.library_header_gap)
+        val volumeSliderHeight = dimensionResource(id = R.dimen.volume_slider_height)
+
         Column(
-            modifier = Modifier.padding(10.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+            modifier = Modifier.padding(libraryPad),
+            verticalArrangement = Arrangement.spacedBy(libraryGap)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1495,6 +1545,7 @@ private fun SoundLibraryHeader(
                     ),
                     modifier = Modifier
                         .weight(1f)
+                        .height(volumeSliderHeight)
                         .testTag("volume_slider")
                 )
             }

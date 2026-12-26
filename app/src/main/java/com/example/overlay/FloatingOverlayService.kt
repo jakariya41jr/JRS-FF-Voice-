@@ -13,6 +13,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
@@ -46,6 +47,7 @@ import androidx.core.app.NotificationCompat
 import com.example.JrsVoiceApp
 import com.example.MainActivity
 import com.example.R
+import com.example.audio.AudioBackendType
 import com.example.audio.AudioRouteState
 import com.example.audio.InjectionMode
 import com.example.audio.InjectionStatus
@@ -81,6 +83,7 @@ class FloatingOverlayService : Service() {
     private var activeTabKey: String = FolderTabOrderHelper.KEY_PINNED
 
     private var statusLabel: TextView? = null
+    private var engineBadgeLabel: TextView? = null
     private var injectionBtn: TextView? = null
     private var myVoiceBtn: TextView? = null
     private var ttsInputEt: EditText? = null
@@ -92,7 +95,10 @@ class FloatingOverlayService : Service() {
     private var tabScroll: HorizontalScrollView? = null
     private var tabContainer: LinearLayout? = null
     private val tabViewMap = LinkedHashMap<String, View>()
+    private var gridScrollView: ScrollView? = null
     private var soundGrid: GridLayout? = null
+    private var latestArtHeightPx: Int = 0
+    private var currentDims: OverlayWindowDimensions? = null
 
     private var latestCards: List<SoundCardEntity> = emptyList()
     private var latestFolders: List<SoundFolderEntity> = emptyList()
@@ -107,6 +113,7 @@ class FloatingOverlayService : Service() {
     private var lastRenderedKey: String = ""
     private var lastMyVoiceState: Boolean? = null
     private var lastInjectionMode: InjectionMode? = null
+    private var lastEngineBadgeTag: String? = null
 
     // Lightweight LRU bitmap cache so scrolling/toggling never re-decodes thumbnails on main thread
     private val thumbCache = object : LruCache<String, Bitmap>(24) {}
@@ -172,7 +179,103 @@ class FloatingOverlayService : Service() {
         super.onTaskRemoved(rootIntent)
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        applyResponsiveOverlayLayout(forceUpdateWindow = true, config = newConfig)
+    }
+
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    private fun computeCurrentOverlayDims(config: Configuration = resources.configuration): OverlayWindowDimensions {
+        val dm = resources.displayMetrics
+        val isLand = config.orientation == Configuration.ORIENTATION_LANDSCAPE || dm.widthPixels > dm.heightPixels
+        val widthDp = if (config.screenWidthDp > 0) config.screenWidthDp else (dm.widthPixels / dm.density).toInt()
+        val heightDp = if (config.screenHeightDp > 0) config.screenHeightDp else (dm.heightPixels / dm.density).toInt()
+        return OverlaySizingPolicy.calculateOverlayLayout(
+            screenWidthPx = dm.widthPixels,
+            screenHeightPx = dm.heightPixels,
+            screenWidthDp = widthDp,
+            screenHeightDp = heightDp,
+            density = dm.density,
+            isLandscape = isLand
+        )
+    }
+
+    private fun applyResponsiveOverlayLayout(
+        forceUpdateWindow: Boolean,
+        config: Configuration = resources.configuration
+    ) {
+        val dims = computeCurrentOverlayDims(config)
+        currentDims = dims
+        latestArtHeightPx = dims.artHeightPx
+        val panelPad = resources.getDimensionPixelSize(R.dimen.overlay_panel_padding)
+        val sectionGap = resources.getDimensionPixelSize(R.dimen.overlay_section_gap)
+        val bubbleSize = resources.getDimensionPixelSize(R.dimen.overlay_bubble_size)
+
+        bubbleView?.let { b ->
+            val lp = (b.layoutParams as? FrameLayout.LayoutParams) ?: FrameLayout.LayoutParams(bubbleSize, bubbleSize)
+            lp.width = bubbleSize
+            lp.height = bubbleSize
+            b.layoutParams = lp
+        }
+
+        expandedPanel?.let { p ->
+            p.setPadding(panelPad, panelPad, panelPad, panelPad)
+            val lp = (p.layoutParams as? FrameLayout.LayoutParams)
+                ?: FrameLayout.LayoutParams(dims.panelWidthPx, dims.panelHeightPx)
+            lp.width = dims.panelWidthPx
+            lp.height = dims.panelHeightPx
+            p.layoutParams = lp
+        }
+
+        gridScrollView?.let { gs ->
+            val lp = (gs.layoutParams as? LinearLayout.LayoutParams)
+                ?: LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+            lp.width = LinearLayout.LayoutParams.MATCH_PARENT
+            lp.height = 0
+            lp.weight = 1f
+            gs.minimumHeight = dims.minGridHeightPx
+            gs.layoutParams = lp
+        }
+
+        tabScroll?.let { ts ->
+            val lp = ts.layoutParams as? LinearLayout.LayoutParams
+            if (lp != null) {
+                lp.bottomMargin = sectionGap
+                ts.layoutParams = lp
+            }
+        }
+
+        val root = rootContainer
+        val params = layoutParams
+        if (params != null) {
+            val dm = resources.displayMetrics
+            val activeW = if (isExpanded) dims.panelWidthPx else bubbleSize
+            val activeH = if (isExpanded) dims.panelHeightPx else bubbleSize
+            params.width = if (isExpanded) dims.panelWidthPx else WindowManager.LayoutParams.WRAP_CONTENT
+            params.height = if (isExpanded) dims.panelHeightPx else WindowManager.LayoutParams.WRAP_CONTENT
+            val (clampedX, clampedY) = OverlaySizingPolicy.clampWindowPosition(
+                x = params.x,
+                y = params.y,
+                viewWidth = activeW,
+                viewHeight = activeH,
+                screenWidthPx = dm.widthPixels,
+                screenHeightPx = dm.heightPixels,
+                edgeMarginPx = dims.edgeMarginPx
+            )
+            params.x = clampedX
+            params.y = clampedY
+            if (forceUpdateWindow && root != null && root.isAttachedToWindow) {
+                runCatching { windowManager.updateViewLayout(root, params) }
+            }
+        }
+
+        // Re-render grid cards so art height stays synced to portrait/landscape/low-DPI changes.
+        if (soundGrid != null) {
+            lastRenderedKey = ""
+            renderSoundGrid(animateSwap = false)
+        }
+    }
 
     @SuppressLint("ClickableViewAccessibility")
     private fun attachPressScale(view: View, pressedScale: Float = 0.94f) {
@@ -198,6 +301,14 @@ class FloatingOverlayService : Service() {
         val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
         val root = FrameLayout(this)
 
+        val dims = computeCurrentOverlayDims()
+        currentDims = dims
+        latestArtHeightPx = dims.artHeightPx
+        val panelPad = resources.getDimensionPixelSize(R.dimen.overlay_panel_padding)
+        val sectionGap = resources.getDimensionPixelSize(R.dimen.overlay_section_gap)
+        val controlPadV = resources.getDimensionPixelSize(R.dimen.overlay_control_padding_v)
+        val bubbleSize = resources.getDimensionPixelSize(R.dimen.overlay_bubble_size)
+
         // 1. Minimized Floating Bubble (Draggable edge icon)
         val bubble = TextView(this).apply {
             text = "JRS"
@@ -205,7 +316,7 @@ class FloatingOverlayService : Service() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             paint.isFakeBoldText = true
             setTextColor(Color.parseColor("#9AA4B2"))
-            layoutParams = FrameLayout.LayoutParams(dp(54), dp(54))
+            layoutParams = FrameLayout.LayoutParams(bubbleSize, bubbleSize)
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(Color.parseColor("#1E242B"))
@@ -214,17 +325,15 @@ class FloatingOverlayService : Service() {
         }
         bubbleView = bubble
 
-        val panelWidth = minOf(dp(306), (resources.displayMetrics.widthPixels * 0.90f).toInt())
-
-        // 2. Expanded Compact Panel with 3-column Sound Grid
+        // 2. Expanded Responsive Panel with pinned header/controls & weight(1f) 3-column Sound Grid
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
             alpha = 0f
             scaleX = 0.88f
             scaleY = 0.88f
-            setPadding(dp(10), dp(10), dp(10), dp(10))
-            layoutParams = FrameLayout.LayoutParams(panelWidth, FrameLayout.LayoutParams.WRAP_CONTENT)
+            setPadding(panelPad, panelPad, panelPad, panelPad)
+            layoutParams = FrameLayout.LayoutParams(dims.panelWidthPx, dims.panelHeightPx)
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#F51E242B"))
                 cornerRadius = dp(18).toFloat()
@@ -233,11 +342,11 @@ class FloatingOverlayService : Service() {
         }
         expandedPanel = panel
 
-        // Header row: Drag handle, active sound/status label, Minimize button, Close button
+        // Header row: Drag handle, active sound/status + live engine badge, Minimize button, Close button
         val headerRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(2), 0, dp(2), dp(8))
+            setPadding(dp(2), 0, dp(2), sectionGap)
         }
 
         val dragHandle = TextView(this).apply {
@@ -245,19 +354,59 @@ class FloatingOverlayService : Service() {
             setTextColor(Color.parseColor("#9AA4B2"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             paint.isFakeBoldText = true
-            setPadding(dp(6), dp(4), dp(8), dp(4))
+            setPadding(dp(4), dp(2), dp(6), dp(2))
+        }
+
+        val statusColumn = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(4)
+            }
         }
 
         val statusTv = TextView(this).apply {
             text = "Mic Blocked"
             setTextColor(Color.parseColor("#9AA4B2"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (dims.isCompactHeight) 10.5f else 11.5f)
             paint.isFakeBoldText = true
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
         }
         statusLabel = statusTv
+
+        val initialEngineBadge = OverlaySizingPolicy.resolveEngineBadge(
+            activeBackendType = (application as JrsVoiceApp).container.soundEngine.activeEngineType.value,
+            injectionMode = (application as JrsVoiceApp).container.soundEngine.injectionStatus.value.mode
+        )
+        val engineBadgeTv = TextView(this).apply {
+            text = initialEngineBadge.tag
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 8.5f)
+            paint.isFakeBoldText = true
+            setTextColor(Color.parseColor(initialEngineBadge.colorHex))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(5), dp(1), dp(5), dp(1))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor(initialEngineBadge.bgColorHex))
+                cornerRadius = dp(5).toFloat()
+                setStroke(dp(1), Color.parseColor(initialEngineBadge.colorHex))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(2)
+            }
+        }
+        engineBadgeLabel = engineBadgeTv
+        lastEngineBadgeTag = initialEngineBadge.tag
+
+        statusColumn.addView(statusTv)
+        statusColumn.addView(engineBadgeTv)
 
         val minimizeBtn = TextView(this).apply {
             text = "—"
@@ -299,7 +448,7 @@ class FloatingOverlayService : Service() {
         }
 
         headerRow.addView(dragHandle)
-        headerRow.addView(statusTv)
+        headerRow.addView(statusColumn)
         headerRow.addView(minimizeBtn)
         headerRow.addView(closeSpacer)
         headerRow.addView(closeBtn)
@@ -308,15 +457,15 @@ class FloatingOverlayService : Service() {
         val injectionToggle = TextView(this).apply {
             text = "Injection: OFF"
             gravity = Gravity.CENTER
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (dims.isCompactHeight) 11f else 12f)
             paint.isFakeBoldText = true
             setTextColor(Color.parseColor("#9AA4B2"))
-            setPadding(dp(10), dp(9), dp(10), dp(9))
+            setPadding(dp(8), controlPadV, dp(8), controlPadV)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
-                bottomMargin = dp(6)
+                bottomMargin = sectionGap
             }
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#262B33"))
@@ -340,16 +489,16 @@ class FloatingOverlayService : Service() {
         val voiceStopRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, dp(8))
+            setPadding(0, 0, 0, sectionGap)
         }
 
         val voiceToggle = TextView(this).apply {
             text = "My Voice: OFF"
             gravity = Gravity.CENTER
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (dims.isCompactHeight) 11f else 12f)
             paint.isFakeBoldText = true
             setTextColor(Color.parseColor("#9AA4B2"))
-            setPadding(dp(10), dp(10), dp(10), dp(10))
+            setPadding(dp(8), controlPadV, dp(8), controlPadV)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.35f)
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#262B33"))
@@ -365,16 +514,16 @@ class FloatingOverlayService : Service() {
         myVoiceBtn = voiceToggle
 
         val rowGap = View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(8), dp(1))
+            layoutParams = LinearLayout.LayoutParams(dp(6), dp(1))
         }
 
         val stopBtn = TextView(this).apply {
             text = "STOP"
             gravity = Gravity.CENTER
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (dims.isCompactHeight) 11f else 12f)
             paint.isFakeBoldText = true
             setTextColor(Color.WHITE)
-            setPadding(dp(10), dp(10), dp(10), dp(10))
+            setPadding(dp(8), controlPadV, dp(8), controlPadV)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.85f)
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#EF4444"))
@@ -399,7 +548,7 @@ class FloatingOverlayService : Service() {
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
-                bottomMargin = dp(8)
+                bottomMargin = sectionGap
             }
         }
         val tabsRow = LinearLayout(this).apply {
@@ -414,14 +563,18 @@ class FloatingOverlayService : Service() {
         tabScroll = horizontalTabs
         tabContainer = tabsRow
 
-        // 3-Column Quick Sound Grid inside ScrollView
+        // 3-Column Quick Sound Grid fills remaining flexible height (weight = 1f)
         val gridScroll = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(210)
+                0,
+                1f
             )
+            minimumHeight = dims.minGridHeightPx
             isVerticalScrollBarEnabled = false
+            isFillViewport = false
         }
+        gridScrollView = gridScroll
         val grid = GridLayout(this).apply {
             columnCount = 3
             layoutParams = FrameLayout.LayoutParams(
@@ -457,8 +610,18 @@ class FloatingOverlayService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = dp(16)
-            y = dp(170)
+            val initialY = (resources.displayMetrics.heightPixels * 0.22f).toInt()
+            val (clampedX, clampedY) = OverlaySizingPolicy.clampWindowPosition(
+                x = dims.edgeMarginPx,
+                y = initialY,
+                viewWidth = bubbleSize,
+                viewHeight = bubbleSize,
+                screenWidthPx = resources.displayMetrics.widthPixels,
+                screenHeightPx = resources.displayMetrics.heightPixels,
+                edgeMarginPx = dims.edgeMarginPx
+            )
+            x = clampedX
+            y = clampedY
         }
 
         var startX = 0
@@ -485,8 +648,18 @@ class FloatingOverlayService : Service() {
                     if (abs(dx) > touchSlop || abs(dy) > touchSlop) {
                         moved = true
                     }
-                    params.x = startX + dx
-                    params.y = startY + dy
+                    val activeDims = currentDims ?: computeCurrentOverlayDims()
+                    val (nx, ny) = OverlaySizingPolicy.clampWindowPosition(
+                        x = startX + dx,
+                        y = startY + dy,
+                        viewWidth = bubble.width.coerceAtLeast(bubbleSize),
+                        viewHeight = bubble.height.coerceAtLeast(bubbleSize),
+                        screenWidthPx = resources.displayMetrics.widthPixels,
+                        screenHeightPx = resources.displayMetrics.heightPixels,
+                        edgeMarginPx = activeDims.edgeMarginPx
+                    )
+                    params.x = nx
+                    params.y = ny
                     windowManager.updateViewLayout(root, params)
                     true
                 }
@@ -517,8 +690,18 @@ class FloatingOverlayService : Service() {
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    params.x = startX + (event.rawX - downRawX).toInt()
-                    params.y = startY + (event.rawY - downRawY).toInt()
+                    val activeDims = currentDims ?: computeCurrentOverlayDims()
+                    val (nx, ny) = OverlaySizingPolicy.clampWindowPosition(
+                        x = startX + (event.rawX - downRawX).toInt(),
+                        y = startY + (event.rawY - downRawY).toInt(),
+                        viewWidth = activeDims.panelWidthPx,
+                        viewHeight = activeDims.panelHeightPx,
+                        screenWidthPx = resources.displayMetrics.widthPixels,
+                        screenHeightPx = resources.displayMetrics.heightPixels,
+                        edgeMarginPx = activeDims.edgeMarginPx
+                    )
+                    params.x = nx
+                    params.y = ny
                     windowManager.updateViewLayout(root, params)
                     true
                 }
@@ -530,6 +713,7 @@ class FloatingOverlayService : Service() {
         layoutParams = params
         renderTabStrip(forceUpdate = true)
         windowManager.addView(root, params)
+        applyResponsiveOverlayLayout(forceUpdateWindow = false)
     }
 
     private fun setExpandedMode(expanded: Boolean) {
@@ -548,9 +732,7 @@ class FloatingOverlayService : Service() {
             panel.alpha = 0f
             panel.scaleX = 0.88f
             panel.scaleY = 0.88f
-            if (root != null && params != null) {
-                windowManager.updateViewLayout(root, params)
-            }
+            applyResponsiveOverlayLayout(forceUpdateWindow = root != null && params != null)
             panel.animate()
                 .alpha(1f)
                 .scaleX(1f)
@@ -577,9 +759,7 @@ class FloatingOverlayService : Service() {
                             bubble.alpha = 0f
                             bubble.scaleX = 0.82f
                             bubble.scaleY = 0.82f
-                            if (root != null && params != null) {
-                                windowManager.updateViewLayout(root, params)
-                            }
+                            applyResponsiveOverlayLayout(forceUpdateWindow = root != null && params != null)
                             bubble.animate()
                                 .alpha(1f)
                                 .scaleX(1f)
@@ -645,14 +825,16 @@ class FloatingOverlayService : Service() {
             engine.playingCardTitle,
             engine.myVoiceEnabled,
             engine.routeState,
-            engine.injectionStatus
-        ) { playingId, playingTitle, myVoice, routeState, injStatus ->
+            engine.injectionStatus,
+            engine.activeEngineType
+        ) { values: Array<Any?> ->
             OverlayEngineData(
-                playingId = playingId,
-                playingTitle = playingTitle,
-                myVoice = myVoice,
-                routeState = routeState,
-                injectionStatus = injStatus
+                playingId = values[0] as Long?,
+                playingTitle = values[1] as String?,
+                myVoice = values[2] as Boolean,
+                routeState = values[3] as AudioRouteState,
+                injectionStatus = values[4] as InjectionStatus,
+                activeEngineType = values[5] as AudioBackendType
             )
         }
 
@@ -676,7 +858,8 @@ class FloatingOverlayService : Service() {
                     snap.eng.routeState,
                     snap.eng.playingTitle,
                     snap.eng.myVoice,
-                    snap.eng.injectionStatus
+                    snap.eng.injectionStatus,
+                    snap.eng.activeEngineType
                 )
                 renderTabStrip(forceUpdate = false)
                 renderSoundGrid(animateSwap = false)
@@ -696,7 +879,8 @@ class FloatingOverlayService : Service() {
         val playingTitle: String?,
         val myVoice: Boolean,
         val routeState: AudioRouteState,
-        val injectionStatus: InjectionStatus
+        val injectionStatus: InjectionStatus,
+        val activeEngineType: AudioBackendType
     )
 
     private data class OverlaySnapshot(
@@ -708,12 +892,29 @@ class FloatingOverlayService : Service() {
         routeState: AudioRouteState,
         playingTitle: String?,
         myVoice: Boolean,
-        injectionStatus: InjectionStatus
+        injectionStatus: InjectionStatus,
+        activeEngineType: AudioBackendType
     ) {
         val bubble = bubbleView
         val statusTv = statusLabel
+        val badgeTv = engineBadgeLabel
         val injBtn = injectionBtn
         val voiceBtn = myVoiceBtn
+
+        val engineBadge = OverlaySizingPolicy.resolveEngineBadge(
+            activeBackendType = activeEngineType,
+            injectionMode = injectionStatus.mode
+        )
+        if (badgeTv != null && lastEngineBadgeTag != engineBadge.tag) {
+            lastEngineBadgeTag = engineBadge.tag
+            badgeTv.text = engineBadge.tag
+            badgeTv.setTextColor(Color.parseColor(engineBadge.colorHex))
+            badgeTv.background = GradientDrawable().apply {
+                setColor(Color.parseColor(engineBadge.bgColorHex))
+                cornerRadius = dp(5).toFloat()
+                setStroke(dp(1), Color.parseColor(engineBadge.colorHex))
+            }
+        }
 
         when (routeState) {
             AudioRouteState.PLAYING_SOUNDBOARD -> {
@@ -1156,11 +1357,16 @@ class FloatingOverlayService : Service() {
                 }
             }
 
-            // Top artwork + Play indicator + Corner Pin button
+            // Top artwork + Play indicator + Corner Pin button (responsive height)
+            val resolvedArtH = if (latestArtHeightPx > 0) {
+                latestArtHeightPx
+            } else {
+                resources.getDimensionPixelSize(R.dimen.overlay_art_height)
+            }
             val artBox = FrameLayout(this).apply {
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
-                    dp(44)
+                    resolvedArtH
                 )
             }
 

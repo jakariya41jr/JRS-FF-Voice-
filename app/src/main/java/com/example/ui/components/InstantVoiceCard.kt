@@ -54,10 +54,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.dimensionResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.R
 import com.example.tts.TtsEngineType
 import com.example.tts.TtsSpeakState
 import com.example.tts.TtsVoiceProfile
@@ -148,8 +150,8 @@ fun InstantVoiceCard(
                         )
                     )
                 )
-                .padding(10.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+                .padding(dimensionResource(id = R.dimen.instant_voice_padding)),
+            verticalArrangement = Arrangement.spacedBy(dimensionResource(id = R.dimen.instant_voice_gap))
         ) {
             // Header row + compact auto-detected engine badge (clickable to open Settings AI card)
             Row(

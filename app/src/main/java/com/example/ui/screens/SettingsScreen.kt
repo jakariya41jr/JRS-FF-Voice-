@@ -1,5 +1,7 @@
 package com.example.ui.screens
 
+import android.content.Intent
+import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
@@ -38,6 +40,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Equalizer
 import androidx.compose.material.icons.filled.FolderZip
+import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Refresh
@@ -73,11 +76,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.BuildConfig
+import com.example.overlay.OverlaySizingPolicy
 import com.example.audio.InjectionMode
 import com.example.audio.InjectionStatus
 import com.example.auth.AuthSession
@@ -1055,38 +1060,67 @@ fun SettingsScreen(
             }
 
             // 5. App Version & Developer Credit Footer
+            val footerContext = LocalContext.current
             Surface(
                 shape = RoundedCornerShape(16.dp),
                 color = MutedCard.copy(alpha = 0.72f),
                 border = BorderStroke(1.dp, MutedBorder),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Column(
-                    modifier = Modifier.padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text(
-                        text = "JRS FF Voice v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})",
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.Bold,
-                        color = CyanVoice,
-                        modifier = Modifier.testTag("settings_app_version_text")
-                    )
-                    Text(
-                        text = "Main Developer: Md Jakariya Hasan (jakariya41jr)",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MutedText
-                    )
-                    Text(
-                        text = "Supported by: Mohammad Rishad",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MutedText
-                    )
-                    Text(
-                        text = "Access Key Auth • Root Audio Routing • BYOK Gemini TTS • .jrsff Packs",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MutedText.copy(alpha = 0.8f)
-                    )
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = "JRS FF Voice v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = CyanVoice,
+                            modifier = Modifier.testTag("settings_app_version_text")
+                        )
+                        Text(
+                            text = "Main Developer: Md Jakariya Hasan (jakariya41jr)",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MutedText
+                        )
+                        Text(
+                            text = "Supported by: Mohammad Rishad",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MutedText
+                        )
+                        Text(
+                            text = "Access Key Auth • Root Audio Routing • BYOK Gemini TTS • .jrsff Packs",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MutedText.copy(alpha = 0.8f)
+                        )
+                    }
+
+                    IconButton(
+                        onClick = {
+                            runCatching {
+                                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(OverlaySizingPolicy.DEVELOPER_WEBSITE_URL))
+                                footerContext.startActivity(intent)
+                            }
+                        },
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .background(MutedSurface)
+                            .testTag("settings_open_website_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Language,
+                            contentDescription = "Open Developer Website",
+                            tint = CyanVoice
+                        )
+                    }
                 }
             }
 

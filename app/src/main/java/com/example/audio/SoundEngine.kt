@@ -78,8 +78,16 @@ class SoundEngine(
     @Volatile
     private var activeEngine: AudioInjectorEngine = speakerEngine
 
+    private val _activeEngineType = MutableStateFlow(AudioBackendType.SPEAKER)
+    val activeEngineType: StateFlow<AudioBackendType> = _activeEngineType.asStateFlow()
+
     val activeBackendType: AudioBackendType
         get() = activeEngine.backendType
+
+    private fun setActiveEngine(engine: AudioInjectorEngine) {
+        activeEngine = engine
+        _activeEngineType.value = engine.backendType
+    }
 
     val lastShizukuError: String?
         get() = shizukuEngine.lastError
@@ -179,7 +187,7 @@ class SoundEngine(
             DiagnosticLogger.warn("AUDIO", "Switched safely to ALSA Loopback Card ${caps.loopbackCardIndex}")
         } else {
             restoreNormalAudioState()
-            activeEngine = speakerEngine
+            setActiveEngine(speakerEngine)
             _injectionStatus.value = InjectionStatus(
                 mode = InjectionMode.SPEAKER_FALLBACK,
                 label = "Fallback Active (Tap to Retry)",
@@ -193,7 +201,7 @@ class SoundEngine(
     private fun handleUnexpectedShizukuInjectorDrop(reason: String) {
         if (activeEngine.backendType != AudioBackendType.SHIZUKU) return
         DiagnosticLogger.warn("SHIZUKU", "Shizuku injector dropped; falling back to Speaker: $reason")
-        activeEngine = speakerEngine
+        setActiveEngine(speakerEngine)
         speakerEngine.start(AudioEngineStartConfig(apkPath = "", preferredSampleRate = 48000))
         _injectionStatus.value = InjectionStatus(
             mode = InjectionMode.SPEAKER_FALLBACK,
@@ -302,7 +310,7 @@ class SoundEngine(
                     }
                     when (result) {
                         is AudioEngineStartResult.Ready -> {
-                            activeEngine = shizukuEngine
+                            setActiveEngine(shizukuEngine)
                             shizukuEngine.updateMyVoice(_myVoiceEnabled.value)
                             runCatching { audioManager.isMicrophoneMute = false }
                             _injectionStatus.value = InjectionStatus(
@@ -313,7 +321,7 @@ class SoundEngine(
                         }
                         is AudioEngineStartResult.FallbackRequired -> {
                             restoreNormalAudioState()
-                            activeEngine = speakerEngine
+                            setActiveEngine(speakerEngine)
                             speakerEngine.start(AudioEngineStartConfig(apkPath = "", preferredSampleRate = 48000))
                             _injectionStatus.value = InjectionStatus(
                                 mode = InjectionMode.SPEAKER_FALLBACK,
@@ -323,7 +331,7 @@ class SoundEngine(
                         }
                         is AudioEngineStartResult.Failed -> {
                             restoreNormalAudioState()
-                            activeEngine = speakerEngine
+                            setActiveEngine(speakerEngine)
                             speakerEngine.start(AudioEngineStartConfig(apkPath = "", preferredSampleRate = 48000))
                             _injectionStatus.value = InjectionStatus(
                                 mode = InjectionMode.SPEAKER_FALLBACK,
@@ -334,7 +342,7 @@ class SoundEngine(
                     }
                 } else {
                     restoreNormalAudioState()
-                    activeEngine = speakerEngine
+                    setActiveEngine(speakerEngine)
                     speakerEngine.start(AudioEngineStartConfig(apkPath = "", preferredSampleRate = 48000))
                     val label: String
                     val reason: String
@@ -446,7 +454,7 @@ class SoundEngine(
 
             when (result) {
                 is AudioEngineStartResult.Ready -> {
-                    activeEngine = rootEngine
+                    setActiveEngine(rootEngine)
                     rootEngine.updateMyVoice(_myVoiceEnabled.value)
                     try {
                         audioManager.isMicrophoneMute = false
@@ -481,7 +489,7 @@ class SoundEngine(
                         DiagnosticLogger.warn("AUDIO", "Fell back to ALSA Loopback Card ${caps.loopbackCardIndex} ($envNote)")
                     } else {
                         restoreNormalAudioState()
-                        activeEngine = speakerEngine
+                        setActiveEngine(speakerEngine)
                         speakerEngine.start(AudioEngineStartConfig(apkPath = "", preferredSampleRate = 48000))
                         _injectionStatus.value = InjectionStatus(
                             mode = InjectionMode.SPEAKER_FALLBACK,
@@ -504,7 +512,7 @@ class SoundEngine(
     fun resetInjection(): Boolean {
         injectionGeneration.incrementAndGet()
         val prevBackend = activeEngine.backendType
-        activeEngine = speakerEngine
+        setActiveEngine(speakerEngine)
         _injectionStatus.value = InjectionStatus(
             mode = InjectionMode.OFF,
             label = "Injection OFF (Speaker Mode)",
@@ -593,7 +601,7 @@ class SoundEngine(
         if (mode == InjectionMode.OFF) return
         injectionGeneration.incrementAndGet()
         val prevBackend = activeEngine.backendType
-        activeEngine = speakerEngine
+        setActiveEngine(speakerEngine)
         if (prefs.privilegeMode.value == PrivilegeModePreference.SHIZUKU) {
             _injectionStatus.value = InjectionStatus(
                 mode = InjectionMode.SPEAKER_FALLBACK,
@@ -1125,7 +1133,7 @@ class SoundEngine(
         playbackJob = null
         _myVoiceEnabled.value = false
         stopPlaybackResources()
-        activeEngine = speakerEngine
+        setActiveEngine(speakerEngine)
         _injectionStatus.value = InjectionStatus(
             mode = InjectionMode.OFF,
             label = "Injection OFF (Speaker Mode)",

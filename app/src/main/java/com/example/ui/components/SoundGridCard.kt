@@ -66,10 +66,12 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.dimensionResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.R
 import com.example.data.db.SoundCardEntity
 import com.example.ui.theme.AmberHighlight
 import com.example.ui.theme.MutedCard
@@ -200,11 +202,11 @@ fun SoundGridCard(
             .testTag("sound_item_${card.id}")
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            // Compact artwork preview (56.dp) with format, duration & play/stop overlay
+            // Responsive artwork preview with format, duration & play/stop overlay
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(56.dp)
+                    .height(dimensionResource(id = R.dimen.grid_card_art_height))
                     .background(
                         Brush.verticalGradient(
                             colors = listOf(

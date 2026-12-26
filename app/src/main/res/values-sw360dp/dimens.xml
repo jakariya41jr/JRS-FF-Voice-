@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Balanced compact 360dp phone overrides -->
+    <dimen name="screen_horizontal_padding">8dp</dimen>
+    <dimen name="screen_vertical_padding">7dp</dimen>
+    <dimen name="section_gap">7dp</dimen>
+    <dimen name="card_inner_padding">9dp</dimen>
+    <dimen name="card_compact_padding_h">9dp</dimen>
+    <dimen name="card_compact_padding_v">6dp</dimen>
+    <dimen name="control_card_min_height">52dp</dimen>
+    <dimen name="instant_voice_padding">8dp</dimen>
+    <dimen name="instant_voice_gap">5dp</dimen>
+    <dimen name="library_header_padding">8dp</dimen>
+    <dimen name="library_header_gap">5dp</dimen>
+    <dimen name="volume_slider_height">32dp</dimen>
+    <dimen name="grid_column_gap">6dp</dimen>
+    <dimen name="grid_row_gap">6dp</dimen>
+    <dimen name="grid_card_art_height">48dp</dimen>
+    <dimen name="overlay_panel_padding">8dp</dimen>
+    <dimen name="overlay_section_gap">5dp</dimen>
+    <dimen name="overlay_control_padding_v">7dp</dimen>
+    <dimen name="overlay_art_height">40dp</dimen>
+    <dimen name="overlay_bubble_size">50dp</dimen>
+    <dimen name="overlay_edge_margin">8dp</dimen>
+</resources>
