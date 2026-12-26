@@ -362,7 +362,6 @@ object ShizukuAudioPolicyProcess {
 
         val ratesToTry = linkedSetOf(preferredRate, 48000, 44100, 16000)
         val presetAttempts = listOf(
-            AudioCapturePresetPolicy.extendedPolicyPresets(),
             AudioCapturePresetPolicy.primaryPolicyPresets()
         )
         var lastError: String = "AudioPolicy registration unsupported"

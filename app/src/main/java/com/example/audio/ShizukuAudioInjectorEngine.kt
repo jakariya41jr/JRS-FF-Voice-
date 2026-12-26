@@ -173,7 +173,9 @@ class ShizukuAudioInjectorEngine(
                                     lastPongAtMs = System.currentTimeMillis()
                                 }
                                 trimmed == "STOPPED" -> {
-                                    running.set(false)
+                                    if (collected.size < 8) {
+                                        collected.add("Shizuku process reported STOPPED")
+                                    }
                                 }
                                 trimmed.startsWith("LOG:") -> {
                                     appendLog("PROC", trimmed.removePrefix("LOG:").trim())
@@ -188,6 +190,7 @@ class ShizukuAudioInjectorEngine(
                 } catch (t: Throwable) {
                     appendLog("WARN", "Shizuku stdout reader error: ${t.javaClass.simpleName}: ${t.message}")
                 } finally {
+                    val wasReady = result is AudioEngineStartResult.Ready
                     val wasRunning = running.getAndSet(false)
                     if (result == null) {
                         val detail = if (collected.isNotEmpty()) {
@@ -200,7 +203,7 @@ class ShizukuAudioInjectorEngine(
                             reason = detail
                         )
                         readyLatch.countDown()
-                    } else if (wasRunning && !intentionalStop.get()) {
+                    } else if ((wasRunning || wasReady) && !intentionalStop.get()) {
                         val dropReason = collected.lastOrNull() ?: "Shizuku AudioPolicy process disconnected"
                         cachedError = dropReason
                         appendLog("WARN", "Unexpected Shizuku drop: $dropReason")

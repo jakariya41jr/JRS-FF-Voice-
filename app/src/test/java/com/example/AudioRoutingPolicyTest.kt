@@ -42,33 +42,31 @@ class AudioRoutingPolicyTest {
             AudioCapturePresetPolicy.buildMicCaptureFallbackOrder(apiLevel = 23, excludeUidApplied = false)
         )
 
-        // API >= 24 without UID exclusion: UNPROCESSED then VOICE_RECOGNITION
+        // API >= 24 without UID exclusion: VOICE_RECOGNITION first, then UNPROCESSED
         assertArrayEquals(
             intArrayOf(
-                AudioCapturePresetPolicy.SOURCE_UNPROCESSED,
-                AudioCapturePresetPolicy.SOURCE_VOICE_RECOGNITION
+                AudioCapturePresetPolicy.SOURCE_VOICE_RECOGNITION,
+                AudioCapturePresetPolicy.SOURCE_UNPROCESSED
             ),
             AudioCapturePresetPolicy.buildMicCaptureFallbackOrder(apiLevel = 24, excludeUidApplied = false)
         )
 
-        // API < 24 with UID exclusion: VOICE_RECOGNITION then MIC, CAMCORDER, DEFAULT
+        // API < 24 with UID exclusion: VOICE_RECOGNITION then MIC, DEFAULT (no CAMCORDER)
         assertArrayEquals(
             intArrayOf(
                 AudioCapturePresetPolicy.SOURCE_VOICE_RECOGNITION,
                 AudioCapturePresetPolicy.SOURCE_MIC,
-                AudioCapturePresetPolicy.SOURCE_CAMCORDER,
                 AudioCapturePresetPolicy.SOURCE_DEFAULT
             ),
             AudioCapturePresetPolicy.buildMicCaptureFallbackOrder(apiLevel = 23, excludeUidApplied = true)
         )
 
-        // API >= 24 with UID exclusion: full order
+        // API >= 24 with UID exclusion: full safe order without CAMCORDER
         assertArrayEquals(
             intArrayOf(
-                AudioCapturePresetPolicy.SOURCE_UNPROCESSED,
                 AudioCapturePresetPolicy.SOURCE_VOICE_RECOGNITION,
+                AudioCapturePresetPolicy.SOURCE_UNPROCESSED,
                 AudioCapturePresetPolicy.SOURCE_MIC,
-                AudioCapturePresetPolicy.SOURCE_CAMCORDER,
                 AudioCapturePresetPolicy.SOURCE_DEFAULT
             ),
             AudioCapturePresetPolicy.buildMicCaptureFallbackOrder(apiLevel = 34, excludeUidApplied = true)
@@ -210,7 +208,7 @@ class AudioRoutingPolicyTest {
         assertTrue(RootSessionRecoveryPolicy.shouldTreatWriteErrorAsFatal(consecutiveErrors = 3, writeCode = -6))
 
         assertFalse(RootSessionRecoveryPolicy.shouldTreatWriteErrorAsFatal(consecutiveErrors = 1, writeCode = -3))
-        assertFalse(RootSessionRecoveryPolicy.shouldTreatWriteErrorAsFatal(consecutiveErrors = 14, writeCode = -3))
-        assertTrue(RootSessionRecoveryPolicy.shouldTreatWriteErrorAsFatal(consecutiveErrors = 15, writeCode = -3))
+        assertFalse(RootSessionRecoveryPolicy.shouldTreatWriteErrorAsFatal(consecutiveErrors = 19, writeCode = -3))
+        assertTrue(RootSessionRecoveryPolicy.shouldTreatWriteErrorAsFatal(consecutiveErrors = 20, writeCode = -3))
     }
 }

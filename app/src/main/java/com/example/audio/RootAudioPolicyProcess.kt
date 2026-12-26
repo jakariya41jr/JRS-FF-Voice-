@@ -640,14 +640,15 @@ object RootAudioPolicyProcess {
                     }
                     read == 0 -> {
                         consecutiveZeroReads++
-                        // Recover stalled AudioRecord handle after VoIP/voice-note handoffs (IMO, WhatsApp, Messenger).
-                        if (consecutiveZeroReads >= 25) {
+                        // Recover stalled AudioRecord handle after VoIP/voice-note handoffs only after sustained silence (~500ms)
+                        // so brief route transitions do not churn the hardware mic.
+                        if (consecutiveZeroReads >= 50) {
                             emitLine("LOG:MicHandoffRecover reason=zero_reads($consecutiveZeroReads)")
                             closeMicRecorder(micRecord)
                             micRecord = null
                             consecutiveZeroReads = 0
                             try {
-                                Thread.sleep(40L)
+                                Thread.sleep(80L)
                             } catch (_: InterruptedException) {
                                 break
                             }
@@ -660,12 +661,20 @@ object RootAudioPolicyProcess {
                         }
                     }
                     read < 0 -> {
-                        emitLine("LOG:MicHandoffRecover reason=read_error($read)")
+                        openFailCount++
+                        if (openFailCount == 1 || openFailCount % 10 == 0) {
+                            emitLine("LOG:MicHandoffRecover reason=read_error($read) retry=$openFailCount")
+                        }
                         closeMicRecorder(micRecord)
                         micRecord = null
                         consecutiveZeroReads = 0
+                        val waitMs = when {
+                            openFailCount <= 2 -> 80L
+                            openFailCount <= 6 -> 160L
+                            else -> 300L
+                        }
                         try {
-                            Thread.sleep(40L)
+                            Thread.sleep(waitMs)
                         } catch (_: InterruptedException) {
                             break
                         }
@@ -701,6 +710,7 @@ object RootAudioPolicyProcess {
         val clipGuardrail = UnderrunGuardrail(sampleRate = session.sampleRate, channels = 1)
         val micGuardrail = UnderrunGuardrail(sampleRate = session.sampleRate, channels = 1)
         var clipActive = false
+        var dryFrames = 0
         var prebufferWaitStartMs = 0L
         var lastSeenResetSeq = clipResetSeq.get()
 
@@ -712,6 +722,7 @@ object RootAudioPolicyProcess {
                 if (curResetSeq != lastSeenResetSeq) {
                     lastSeenResetSeq = curResetSeq
                     clipActive = false
+                    dryFrames = 0
                     prebufferWaitStartMs = 0L
                     clipGuardrail.reset()
                 }
@@ -729,15 +740,22 @@ object RootAudioPolicyProcess {
                             totalSamples = frameSamples,
                             countAsUnderrun = true
                         )
-                        // Exit active clip state once the ring stays dry past the soft decay window
+                        // Exit active clip state only after sustained dry frames (~120ms) so minor jitter
+                        // or quiet pauses between words never trigger repeated 100ms prebuffer stalls.
                         val hasTailEnergy = clipFrame.any { it != 0.toShort() }
                         if (!hasTailEnergy) {
-                            clipActive = false
-                            prebufferWaitStartMs = 0L
+                            dryFrames++
+                            if (dryFrames >= 6) {
+                                clipActive = false
+                                dryFrames = 0
+                                prebufferWaitStartMs = 0L
+                            }
                         } else {
+                            dryFrames = 0
                             clipCount = frameSamples
                         }
                     } else if (clipCount < frameSamples) {
+                        dryFrames = 0
                         clipGuardrail.fillUnderrunFade(
                             dst = clipFrame,
                             validSamples = clipCount,
@@ -746,6 +764,7 @@ object RootAudioPolicyProcess {
                         )
                         clipCount = frameSamples
                     } else {
+                        dryFrames = 0
                         clipGuardrail.onValidSamples(clipFrame, clipCount)
                     }
                 } else if (availClip > 0) {
@@ -831,7 +850,8 @@ object RootAudioPolicyProcess {
                     }
                 }
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            emitLine("LOG:PcmPumpError ${formatThrowable(t)}")
         }
     }
 
@@ -843,14 +863,29 @@ object RootAudioPolicyProcess {
     ) {
         var offset = 0
         var consecutiveErrors = 0
+        var consecutiveZeros = 0
         while (offset < sampleCount && running.get()) {
             val written = runCatching {
                 track.write(samples, offset, sampleCount - offset, AudioTrack.WRITE_BLOCKING)
             }.getOrDefault(AudioTrack.ERROR_INVALID_OPERATION)
             if (written > 0) {
                 consecutiveErrors = 0
+                consecutiveZeros = 0
                 offset += written
+            } else if (written == 0) {
+                // Buffer momentarily full; yield briefly without treating it as a fatal route error.
+                consecutiveZeros++
+                if (consecutiveZeros >= 40) {
+                    emitLine("LOG:VirtualMicWriteWarn code=0 stalled=$consecutiveZeros")
+                    break
+                }
+                try {
+                    Thread.sleep(4L)
+                } catch (_: InterruptedException) {
+                    break
+                }
             } else {
+                consecutiveZeros = 0
                 consecutiveErrors++
                 if (consecutiveErrors == 1) {
                     emitLine("LOG:VirtualMicWriteWarn code=$written playState=${runCatching { track.playState }.getOrDefault(-1)}")
@@ -861,9 +896,11 @@ object RootAudioPolicyProcess {
                     break
                 }
                 // Try keeping the virtual mic track alive across transient VoIP/IMO route handoffs.
-                runCatching {
-                    if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
-                        track.play()
+                if (written != AudioTrack.ERROR_DEAD_OBJECT) {
+                    runCatching {
+                        if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                            track.play()
+                        }
                     }
                 }
                 try {
@@ -968,10 +1005,9 @@ object RootAudioPolicyProcess {
             Int::class.javaPrimitiveType
         )
 
-        // Keep Free Fire & SIM call presets first/untouched; add CAMCORDER for WhatsApp/Messenger/IMO/native recorder voice notes,
-        // and fall back automatically to baseline MIC+VOICE_COMMUNICATION if any ROM rejects the extended rule.
+        // Register the proven MIC + VOICE_COMMUNICATION loopback rule cleanly without CAMCORDER,
+        // preventing OEM HAL rejections, startup timeouts, and VoIP/recorder misrouting.
         val presetAttempts = listOf(
-            AudioCapturePresetPolicy.extendedPolicyPresets(),
             AudioCapturePresetPolicy.primaryPolicyPresets()
         )
 
@@ -994,7 +1030,7 @@ object RootAudioPolicyProcess {
                                 Int::class.javaPrimitiveType,
                                 Any::class.java
                             )
-                            addMixRuleMethod.invoke(ruleBuilder, ruleExcludeUid, Integer.valueOf(0))
+                            addMixRuleMethod.invoke(ruleBuilder, ruleExcludeUid, Integer.valueOf(Process.myUid()))
                             excludeApplied = true
                         } catch (_: Throwable) {
                         }

@@ -135,7 +135,7 @@ class RootAudioInjectorClient(context: android.content.Context? = null) {
         suBinary: String,
         apkPath: String,
         preferredSampleRate: Int = 48000,
-        timeoutMs: Long = 3800L,
+        timeoutMs: Long = 4500L,
         appPackage: String = "",
         modeTag: String = "permanent"
     ): InjectorStartResult {
@@ -197,7 +197,9 @@ class RootAudioInjectorClient(context: android.content.Context? = null) {
                         } else if (trimmed == "PONG") {
                             lastPongAtMs = System.currentTimeMillis()
                         } else if (trimmed == "STOPPED") {
-                            running.set(false)
+                            if (collectedLogs.size < 10) {
+                                collectedLogs.add("process reported STOPPED")
+                            }
                         } else if (collectedLogs.size < 10) {
                             collectedLogs.add(trimmed)
                         }
@@ -205,6 +207,7 @@ class RootAudioInjectorClient(context: android.content.Context? = null) {
                 }
             } catch (_: Throwable) {
             } finally {
+                val wasReady = startResult is InjectorStartResult.Ready
                 val wasRunning = running.getAndSet(false)
                 if (startResult == null) {
                     val detail = if (collectedLogs.isNotEmpty()) {
@@ -214,7 +217,7 @@ class RootAudioInjectorClient(context: android.content.Context? = null) {
                     }
                     startResult = InjectorStartResult.Failed(detail)
                     readyLatch.countDown()
-                } else if (wasRunning && !intentionalStop.get()) {
+                } else if ((wasRunning || wasReady) && !intentionalStop.get()) {
                     val dropDetail = if (collectedLogs.isNotEmpty()) {
                         collectedLogs.last().take(180)
                     } else {
@@ -393,6 +396,7 @@ class RootAudioInjectorClient(context: android.content.Context? = null) {
             msg.startsWith("MicCapture") ||
             msg.startsWith("MicHandoffRecover") ||
             msg.startsWith("VirtualMicWrite") ||
+            msg.startsWith("PcmPumpError") ||
             msg.startsWith("Config ")
     }
 

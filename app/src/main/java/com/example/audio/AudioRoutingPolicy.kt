@@ -34,21 +34,22 @@ object AudioCapturePresetPolicy {
 
     /**
      * Ordered physical mic sources for dual-mode live capture ("My Voice" ON).
-     * Only includes MIC / CAMCORDER / DEFAULT when UID exclusion is active so the virtual mic
-     * never feeds back into itself.
+     * Prefers VOICE_RECOGNITION first (consistent gain and low latency across OEM HALs), then
+     * UNPROCESSED (API 24+) as secondary. Only includes MIC / DEFAULT when UID exclusion is active
+     * so the virtual mic never feeds back into itself. Omits CAMCORDER to avoid video-mic
+     * attenuation or conflicts during Free Fire, SIM calls, and VoIP sessions.
      */
     fun buildMicCaptureFallbackOrder(
         apiLevel: Int,
         excludeUidApplied: Boolean
     ): IntArray {
-        val list = ArrayList<Int>(5)
+        val list = ArrayList<Int>(4)
+        list.add(SOURCE_VOICE_RECOGNITION)
         if (apiLevel >= 24) {
             list.add(SOURCE_UNPROCESSED)
         }
-        list.add(SOURCE_VOICE_RECOGNITION)
         if (excludeUidApplied) {
             list.add(SOURCE_MIC)
-            list.add(SOURCE_CAMCORDER)
             list.add(SOURCE_DEFAULT)
         }
         return list.toIntArray()
@@ -121,6 +122,6 @@ object RootSessionRecoveryPolicy {
     ): Boolean {
         if (consecutiveErrors <= 0) return false
         if (writeCode == -6 && consecutiveErrors >= 3) return true // AudioTrack.ERROR_DEAD_OBJECT
-        return consecutiveErrors >= 15
+        return consecutiveErrors >= 20
     }
 }

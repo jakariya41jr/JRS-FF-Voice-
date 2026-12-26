@@ -1573,6 +1573,9 @@ class SoundEngine(
         var totalWrittenFrames = 0L
         var chunkCounter = 0
         val startMs = System.currentTimeMillis()
+        var nextFrameDeadlineNs = System.nanoTime()
+        val chunkDurationNs = ((chunkSamples / targetChannels.coerceAtLeast(1)).toLong() * 1_000_000_000L) /
+            targetRate.coerceAtLeast(1)
         try {
             while (offset < paddedSamples.size && !cancelled.get() && playbackGeneration.get() == generation) {
                 if (chunkCounter % 25 == 0 && !accessGateCheck()) {
@@ -1584,8 +1587,9 @@ class SoundEngine(
 
                 val take = minOf(chunkSamples, paddedSamples.size - offset)
                 val volScalar = steadyVolumeScalar()
+                val rootUplinkActive = activeEngine.backendType == AudioBackendType.ROOT && activeEngine.isRunning
 
-                if (backendType == AudioBackendType.ROOT && activeEngine.isRunning) {
+                if (rootUplinkActive) {
                     val chunk = if (offset == 0 && take == paddedSamples.size) {
                         paddedSamples
                     } else {
@@ -1602,15 +1606,37 @@ class SoundEngine(
                 }
 
                 localTrack.setVolume(volScalar)
-                val written = writeAllBlocking(localTrack, paddedSamples, offset, take) {
-                    cancelled.get() || playbackGeneration.get() != generation
+                val written = if (rootUplinkActive) {
+                    // Never block or abort Root TTS uplink if the local speaker monitor route stalls
+                    // during a cellular/SIM call, VoIP call, or voice-note recording.
+                    runCatching {
+                        localTrack.write(paddedSamples, offset, take, AudioTrack.WRITE_NON_BLOCKING).coerceAtLeast(0)
+                    }.getOrDefault(0)
+                } else {
+                    writeAllBlocking(localTrack, paddedSamples, offset, take) {
+                        cancelled.get() || playbackGeneration.get() != generation
+                    }
                 }
-                if (written <= 0) break
-                offset += written
-                totalWrittenFrames += (written / targetChannels)
+                if (!rootUplinkActive && written <= 0) break
+                offset += take
+                totalWrittenFrames += (written / targetChannels.coerceAtLeast(1))
 
                 if (playbackGeneration.get() == generation && paddedSamples.isNotEmpty()) {
                     _playbackProgress.value = (offset.toFloat() / paddedSamples.size.toFloat()).coerceIn(0f, 1f)
+                }
+
+                if (rootUplinkActive) {
+                    nextFrameDeadlineNs += chunkDurationNs
+                    val sleepNs = nextFrameDeadlineNs - System.nanoTime()
+                    if (sleepNs > 1_000_000L) {
+                        try {
+                            Thread.sleep(sleepNs / 1_000_000L, (sleepNs % 1_000_000L).toInt())
+                        } catch (_: InterruptedException) {
+                            break
+                        }
+                    } else if (sleepNs < -chunkDurationNs * 3L) {
+                        nextFrameDeadlineNs = System.nanoTime()
+                    }
                 }
             }
         } finally {
