@@ -83,6 +83,7 @@ class RootAudioInjectorClient(context: android.content.Context? = null) {
     private val writeLock = Any()
     private val running = AtomicBoolean(false)
     private val intentionalStop = AtomicBoolean(false)
+    private val dropNotified = AtomicBoolean(false)
 
     @Volatile
     private var process: Process? = null
@@ -140,6 +141,7 @@ class RootAudioInjectorClient(context: android.content.Context? = null) {
     ): InjectorStartResult {
         resetStaleState()
         intentionalStop.set(false)
+        dropNotified.set(false)
 
         if (apkPath.isBlank()) {
             return InjectorStartResult.Failed("App APK path unavailable for root app_process")
@@ -185,8 +187,12 @@ class RootAudioInjectorClient(context: android.content.Context? = null) {
                             startResult = InjectorStartResult.Failed(reason)
                             readyLatch.countDown()
                         } else if (trimmed.startsWith("LOG:")) {
+                            val logMsg = trimmed.removePrefix("LOG:").trim()
                             if (collectedLogs.size < 10) {
-                                collectedLogs.add(trimmed.removePrefix("LOG:").trim())
+                                collectedLogs.add(logMsg)
+                            }
+                            if (shouldForwardDiagLog(logMsg)) {
+                                DiagnosticLogger.info("AUDIO", "RootPipe: $logMsg")
                             }
                         } else if (trimmed == "PONG") {
                             lastPongAtMs = System.currentTimeMillis()
@@ -214,7 +220,7 @@ class RootAudioInjectorClient(context: android.content.Context? = null) {
                     } else {
                         "Root AudioPolicy process terminated unexpectedly"
                     }
-                    onUnexpectedDrop?.invoke(dropDetail)
+                    notifyUnexpectedDropOnce(dropDetail)
                 }
             }
         }.apply {
@@ -347,8 +353,13 @@ class RootAudioInjectorClient(context: android.content.Context? = null) {
                     if (offset >= sampleCount) {
                         out.flush()
                     }
-                } catch (_: Throwable) {
-                    running.set(false)
+                } catch (t: Throwable) {
+                    val wasRunning = running.getAndSet(false)
+                    if (wasRunning && !intentionalStop.get()) {
+                        val reason = "PCM pipe write failed (${t.javaClass.simpleName}: ${t.message ?: "closed"})"
+                        DiagnosticLogger.warn("AUDIO", reason)
+                        notifyUnexpectedDropOnce(reason)
+                    }
                     return
                 }
             }
@@ -365,10 +376,29 @@ class RootAudioInjectorClient(context: android.content.Context? = null) {
                 out.writeInt(0)
                 out.flush()
                 true
-            } catch (_: Throwable) {
-                running.set(false)
+            } catch (t: Throwable) {
+                val wasRunning = running.getAndSet(false)
+                if (wasRunning && !intentionalStop.get()) {
+                    val reason = "Control pipe cmd=$cmd failed (${t.javaClass.simpleName}: ${t.message ?: "closed"})"
+                    DiagnosticLogger.warn("AUDIO", reason)
+                    notifyUnexpectedDropOnce(reason)
+                }
                 false
             }
+        }
+    }
+
+    private fun shouldForwardDiagLog(msg: String): Boolean {
+        return msg.startsWith("PolicyPresets=") ||
+            msg.startsWith("MicCapture") ||
+            msg.startsWith("MicHandoffRecover") ||
+            msg.startsWith("VirtualMicWrite") ||
+            msg.startsWith("Config ")
+    }
+
+    private fun notifyUnexpectedDropOnce(reason: String) {
+        if (dropNotified.compareAndSet(false, true)) {
+            onUnexpectedDrop?.invoke(reason)
         }
     }
 

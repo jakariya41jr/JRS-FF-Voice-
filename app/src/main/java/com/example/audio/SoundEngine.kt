@@ -97,6 +97,8 @@ class SoundEngine(
 
     private val playbackGeneration = AtomicLong(0L)
     private val injectionGeneration = AtomicLong(0L)
+    private val isRecoveringRoot = AtomicBoolean(false)
+    private var rootRecoveryJob: Job? = null
 
     @Volatile
     private var activeTrack: AudioTrack? = null
@@ -172,31 +174,119 @@ class SoundEngine(
     private suspend fun handleUnexpectedRootInjectorDrop(reason: String) {
         if (activeEngine.backendType != AudioBackendType.ROOT) return
         val prevMode = _injectionStatus.value.mode
-        if (prevMode != InjectionMode.ACTIVE_AUDIOPOLICY) return
-        DiagnosticLogger.error("AUDIO", "Root injector dropped mid-session: $reason")
-        val caps = withContext(Dispatchers.IO) { rootChecker.probeAudioRoutingCapabilities() }
-        if (rootChecker.isRootGranted && caps.loopbackCardIndex != null && caps.tinyplayPath != null) {
-            rootChecker.applyAlsaUplinkState(
-                injecting = _playingCardId.value != null,
-                keepLiveMicOn = _myVoiceEnabled.value
-            )
-            _injectionStatus.value = InjectionStatus(
-                mode = InjectionMode.ACTIVE_ALSA_LOOPBACK,
-                label = "Fallback Active (ALSA Loopback)",
-                diagnosticReason = "AudioPolicy dropped ($reason); switched safely to ALSA Card ${caps.loopbackCardIndex}"
-            )
-            DiagnosticLogger.warn("AUDIO", "Switched safely to ALSA Loopback Card ${caps.loopbackCardIndex}")
-        } else {
-            restoreNormalAudioState()
-            setActiveEngine(speakerEngine)
-            _injectionStatus.value = InjectionStatus(
-                mode = InjectionMode.SPEAKER_FALLBACK,
-                label = "Fallback Active (Tap to Retry)",
-                diagnosticReason = "Injector dropped ($reason) • SELinux=${caps.selinuxMode}, Binder=${if (caps.binderReady) "OK" else "FAIL"}. Soundboard ready — tap Retry/Re-probe."
-            )
-            DiagnosticLogger.warn("AUDIO", "Switched safely to Speaker Fallback after drop (SELinux=${caps.selinuxMode})")
+        if (prevMode != InjectionMode.ACTIVE_AUDIOPOLICY && prevMode != InjectionMode.STARTING) return
+        if (!isRecoveringRoot.compareAndSet(false, true)) return
+
+        val injGen = injectionGeneration.get()
+        DiagnosticLogger.warn("AUDIO", "Root injector interrupted mid-session: $reason")
+        logActiveRoutingSnapshot("root_drop_detected")
+
+        rootRecoveryJob?.cancel()
+        rootRecoveryJob = engineScope.launch {
+            try {
+                // Attempt bounded automatic Root AudioPolicy recovery before ever falling back,
+                // so IMO/WhatsApp/Messenger handoffs never silently downgrade Injection to Speaker Mode.
+                val suReady = rootChecker.isRootGranted || (
+                    rootChecker.checkRootAccessWithBackoff(reason = "Auto-recovery after drop") ==
+                        com.example.system.RootAccessState.GRANTED
+                    )
+                if (injectionGeneration.get() != injGen) return@launch
+
+                for (attempt in 1..RootSessionRecoveryPolicy.MAX_AUTO_RECOVERY_ATTEMPTS) {
+                    if (!RootSessionRecoveryPolicy.shouldAttemptAutoRecovery(
+                            currentMode = _injectionStatus.value.mode,
+                            isRootGranted = suReady,
+                            attemptNumber = attempt,
+                            isManualShutdown = injectionGeneration.get() != injGen
+                        )
+                    ) {
+                        break
+                    }
+
+                    _injectionStatus.value = InjectionStatus(
+                        mode = InjectionMode.ACTIVE_AUDIOPOLICY,
+                        label = "Recovering Root AudioPolicy ($attempt/${RootSessionRecoveryPolicy.MAX_AUTO_RECOVERY_ATTEMPTS})...",
+                        diagnosticReason = "Session handoff detected ($reason) — re-registering automatically"
+                    )
+
+                    delay(RootSessionRecoveryPolicy.backoffDelayMs(attempt))
+                    if (injectionGeneration.get() != injGen) return@launch
+
+                    val suBinary = rootChecker.resolvedSuPath ?: "su"
+                    val result = withContext(Dispatchers.IO) {
+                        val apkPath = rootChecker.getAppApkPath()
+                        rootEngine.resetStaleState()
+                        rootEngine.start(
+                            AudioEngineStartConfig(
+                                apkPath = apkPath,
+                                preferredSampleRate = 48000,
+                                appPackage = appContext.packageName,
+                                suBinary = suBinary,
+                                modeTag = "permanent"
+                            )
+                        )
+                    }
+                    if (injectionGeneration.get() != injGen) {
+                        if (result is AudioEngineStartResult.Ready) {
+                            withContext(Dispatchers.IO) { rootEngine.stop() }
+                        }
+                        return@launch
+                    }
+
+                    if (result is AudioEngineStartResult.Ready) {
+                        setActiveEngine(rootEngine)
+                        rootEngine.updateMyVoice(_myVoiceEnabled.value)
+                        runCatching { audioManager.isMicrophoneMute = false }
+                        _injectionStatus.value = InjectionStatus(
+                            mode = InjectionMode.ACTIVE_AUDIOPOLICY,
+                            label = "Injection ON (Root AudioPolicy)",
+                            diagnosticReason = "Recovered automatically (#$attempt) • ${result.detail}"
+                        )
+                        DiagnosticLogger.ok("AUDIO", "Root AudioPolicy recovered on attempt #$attempt (${result.detail})")
+                        logActiveRoutingSnapshot("root_recovered")
+                        updateRouteState()
+                        return@launch
+                    } else {
+                        val err = when (result) {
+                            is AudioEngineStartResult.Failed -> result.reason
+                            is AudioEngineStartResult.FallbackRequired -> result.reason
+                            else -> "unknown"
+                        }
+                        DiagnosticLogger.warn("AUDIO", "Root auto-recovery attempt #$attempt failed: $err")
+                    }
+                }
+
+                if (injectionGeneration.get() != injGen) return@launch
+
+                // Exhausted automatic recovery retries; fall back cleanly to ALSA Loopback or Speaker Fallback.
+                val caps = withContext(Dispatchers.IO) { rootChecker.probeAudioRoutingCapabilities() }
+                if (rootChecker.isRootGranted && caps.loopbackCardIndex != null && caps.tinyplayPath != null) {
+                    rootChecker.applyAlsaUplinkState(
+                        injecting = _playingCardId.value != null,
+                        keepLiveMicOn = _myVoiceEnabled.value
+                    )
+                    _injectionStatus.value = InjectionStatus(
+                        mode = InjectionMode.ACTIVE_ALSA_LOOPBACK,
+                        label = "Fallback Active (ALSA Loopback)",
+                        diagnosticReason = "AudioPolicy dropped ($reason); switched safely to ALSA Card ${caps.loopbackCardIndex}"
+                    )
+                    DiagnosticLogger.warn("AUDIO", "Switched safely to ALSA Loopback Card ${caps.loopbackCardIndex}")
+                } else {
+                    restoreNormalAudioState()
+                    setActiveEngine(speakerEngine)
+                    _injectionStatus.value = InjectionStatus(
+                        mode = InjectionMode.SPEAKER_FALLBACK,
+                        label = "Fallback Active (Tap to Retry)",
+                        diagnosticReason = "Injector dropped after retries ($reason) • SELinux=${caps.selinuxMode}, Binder=${if (caps.binderReady) "OK" else "FAIL"}. Tap Retry/Re-probe."
+                    )
+                    DiagnosticLogger.error("AUDIO", "Switched safely to Speaker Fallback after recovery retries (SELinux=${caps.selinuxMode})")
+                }
+                logActiveRoutingSnapshot("root_drop_fallback")
+                updateRouteState()
+            } finally {
+                isRecoveringRoot.set(false)
+            }
         }
-        updateRouteState()
     }
 
     private fun handleUnexpectedShizukuInjectorDrop(reason: String) {
@@ -209,21 +299,23 @@ class SoundEngine(
             label = "Speaker Fallback (Shizuku Dropped)",
             diagnosticReason = "Shizuku stopped ($reason). Soundboard & Speaker playback remain active."
         )
+        logActiveRoutingSnapshot("shizuku_drop")
         updateRouteState()
     }
 
     fun sendHeartbeatCheck(): Boolean {
+        if (isRecoveringRoot.get()) return true
         return when (_injectionStatus.value.mode) {
             InjectionMode.ACTIVE_AUDIOPOLICY -> {
                 when (activeEngine.backendType) {
                     AudioBackendType.ROOT -> {
                         val alive = rootEngine.sendPing(_myVoiceEnabled.value)
-                        if (!alive) {
+                        if (!alive && !isRecoveringRoot.get()) {
                             engineScope.launch {
                                 handleUnexpectedRootInjectorDrop("Heartbeat ping failed (process exited)")
                             }
                         }
-                        alive
+                        alive || isRecoveringRoot.get()
                     }
                     AudioBackendType.SHIZUKU -> {
                         val alive = shizukuEngine.sendPing(_myVoiceEnabled.value)
@@ -272,6 +364,10 @@ class SoundEngine(
             shutdown()
             return false
         }
+
+        rootRecoveryJob?.cancel()
+        rootRecoveryJob = null
+        isRecoveringRoot.set(false)
 
         val modePref = prefs.privilegeMode.value
         val isTempShizukuMode = modePref == PrivilegeModePreference.SHIZUKU
@@ -512,6 +608,9 @@ class SoundEngine(
      */
     fun resetInjection(): Boolean {
         injectionGeneration.incrementAndGet()
+        rootRecoveryJob?.cancel()
+        rootRecoveryJob = null
+        isRecoveringRoot.set(false)
         val prevBackend = activeEngine.backendType
         setActiveEngine(speakerEngine)
         _injectionStatus.value = InjectionStatus(
@@ -519,6 +618,7 @@ class SoundEngine(
             label = "Injection OFF (Speaker Mode)",
             diagnosticReason = null
         )
+        logActiveRoutingSnapshot("reset_injection")
         updateRouteState()
         engineScope.launch(Dispatchers.IO) {
             when (prevBackend) {
@@ -582,6 +682,7 @@ class SoundEngine(
         // Dispatch control IPC off the UI/overlay thread so toggling My Voice never stalls frames or UI.
         engineScope.launch(Dispatchers.IO) {
             activeEngine.updateMyVoice(_myVoiceEnabled.value)
+            logActiveRoutingSnapshot("my_voice_${if (_myVoiceEnabled.value) "on" else "off"}")
         }
         if (_injectionStatus.value.mode == InjectionMode.ACTIVE_ALSA_LOOPBACK && rootChecker.isRootGranted) {
             val isSoundboardPlaying = _playingCardId.value != null
@@ -604,6 +705,9 @@ class SoundEngine(
         val mode = _injectionStatus.value.mode
         if (mode == InjectionMode.OFF) return
         injectionGeneration.incrementAndGet()
+        rootRecoveryJob?.cancel()
+        rootRecoveryJob = null
+        isRecoveringRoot.set(false)
         val prevBackend = activeEngine.backendType
         setActiveEngine(speakerEngine)
         if (prefs.privilegeMode.value == PrivilegeModePreference.SHIZUKU) {
@@ -885,12 +989,14 @@ class SoundEngine(
         }
 
         val backendType = activeEngine.backendType
-        val isRootActive = backendType == AudioBackendType.ROOT && activeEngine.isRunning
-        val targetRate = if (isRootActive || (backendType == AudioBackendType.SHIZUKU && activeEngine.isRunning)) {
+        val isRootActiveOrRecovering = backendType == AudioBackendType.ROOT &&
+            (activeEngine.isRunning || isRecoveringRoot.get())
+        val targetRate = if (isRootActiveOrRecovering || (backendType == AudioBackendType.SHIZUKU && activeEngine.isRunning)) {
             activeEngine.activeSampleRate.coerceIn(16000, 48000)
         } else {
             0 // Match decoded stream native sample rate on Speaker-only mode
         }
+        logActiveRoutingSnapshot("clip_start")
 
         val isCancelledNow: () -> Boolean = { cancelled.get() || playbackGeneration.get() != generation }
         var totalDurMs = card.durationMs.coerceAtLeast(1L)
@@ -1744,8 +1850,13 @@ class SoundEngine(
         if (playbackGeneration.get() != generation) return
         stopPlaybackResources()
         // Never send CMD_STOP_CLIP after natural EOF — let Root ring buffer & Shizuku/Sui tail drain naturally.
+        // Never downgrade ACTIVE_AUDIOPOLICY on clip completion.
         if (!naturalCompletion && activeEngine.isRunning) {
-            activeEngine.stopClip(_myVoiceEnabled.value)
+            val engine = activeEngine
+            val keepMyVoice = _myVoiceEnabled.value
+            engineScope.launch(Dispatchers.IO) {
+                engine.stopClip(keepMyVoice)
+            }
         }
         updateRouteState()
         if (_injectionStatus.value.mode == InjectionMode.ACTIVE_ALSA_LOOPBACK) {
@@ -1765,8 +1876,13 @@ class SoundEngine(
         playbackJob = null
         stopPlaybackResources()
         if (activeEngine.isRunning) {
-            activeEngine.stopClip(_myVoiceEnabled.value)
+            val engine = activeEngine
+            val keepMyVoice = _myVoiceEnabled.value
+            engineScope.launch(Dispatchers.IO) {
+                engine.stopClip(keepMyVoice)
+            }
         }
+        logActiveRoutingSnapshot("clip_stop")
         updateRouteState()
         if (_injectionStatus.value.mode == InjectionMode.ACTIVE_ALSA_LOOPBACK) {
             engineScope.launch {
@@ -1786,14 +1902,19 @@ class SoundEngine(
         _myVoiceEnabled.value = false
         stopPlaybackResources()
         if (activeEngine.isRunning) {
-            activeEngine.stopClip(false)
+            val engine = activeEngine
+            engineScope.launch(Dispatchers.IO) {
+                engine.stopClip(false)
+            }
         }
         updateRouteState()
         engineScope.launch(Dispatchers.IO) {
             if (_injectionStatus.value.mode == InjectionMode.ACTIVE_ALSA_LOOPBACK) {
                 rootChecker.restoreHardwareMicCleanly()
             }
-            if (!rootEngine.isRunning && !shizukuEngine.isRunning) {
+            val elevatedActive = _injectionStatus.value.mode == InjectionMode.ACTIVE_AUDIOPOLICY ||
+                rootEngine.isRunning || shizukuEngine.isRunning || isRecoveringRoot.get()
+            if (!elevatedActive) {
                 restoreNormalAudioState()
             }
         }
@@ -1806,6 +1927,9 @@ class SoundEngine(
     fun shutdown() {
         playbackGeneration.incrementAndGet()
         injectionGeneration.incrementAndGet()
+        rootRecoveryJob?.cancel()
+        rootRecoveryJob = null
+        isRecoveringRoot.set(false)
         cancelFlag.set(true)
         playbackJob?.cancel()
         playbackJob = null
@@ -1875,8 +1999,36 @@ class SoundEngine(
     private fun restoreNormalAudioState() {
         try {
             audioManager.isMicrophoneMute = false
-            audioManager.mode = AudioManager.MODE_NORMAL
+            val currentMode = audioManager.mode
+            val elevatedActive = _injectionStatus.value.mode == InjectionMode.ACTIVE_AUDIOPOLICY ||
+                isRecoveringRoot.get() || rootEngine.isRunning || shizukuEngine.isRunning
+            if (RootSessionRecoveryPolicy.shouldResetAudioModeToNormal(currentMode, elevatedActive)) {
+                audioManager.mode = AudioManager.MODE_NORMAL
+            }
         } catch (_: Throwable) {
+        }
+    }
+
+    private fun logActiveRoutingSnapshot(trigger: String) {
+        runCatching {
+            val activeSources = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                runCatching {
+                    audioManager.activeRecordingConfigurations
+                        .map { cfg -> AudioCapturePresetPolicy.sourceName(cfg.clientAudioSource) }
+                        .distinct()
+                        .joinToString(",")
+                        .ifBlank { "none" }
+                }.getOrDefault("restricted")
+            } else {
+                "api<24"
+            }
+            DiagnosticLogger.info(
+                "AUDIO",
+                "Route[$trigger] pkg=${appContext.packageName} engine=${activeEngine.backendType} " +
+                    "mode=${_injectionStatus.value.mode} myVoice=${_myVoiceEnabled.value} " +
+                    "playing=${_playingCardId.value != null} audioMode=${audioManager.mode} " +
+                    "micMute=${audioManager.isMicrophoneMute} sources=[$activeSources]"
+            )
         }
     }
 

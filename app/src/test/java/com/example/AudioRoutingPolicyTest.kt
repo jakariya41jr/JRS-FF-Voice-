@@ -1,0 +1,216 @@
+package com.example
+
+import com.example.audio.AudioCapturePresetPolicy
+import com.example.audio.InjectionMode
+import com.example.audio.RootSessionRecoveryPolicy
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class AudioRoutingPolicyTest {
+
+    @Test
+    fun primaryPolicyPresets_keepsFreeFireAndSimCallHooksIntact() {
+        assertArrayEquals(
+            intArrayOf(
+                AudioCapturePresetPolicy.SOURCE_MIC,
+                AudioCapturePresetPolicy.SOURCE_VOICE_COMMUNICATION
+            ),
+            AudioCapturePresetPolicy.primaryPolicyPresets()
+        )
+    }
+
+    @Test
+    fun extendedPolicyPresets_keepsPrimaryHooksFirstAndAddsCamcorder() {
+        assertArrayEquals(
+            intArrayOf(
+                AudioCapturePresetPolicy.SOURCE_MIC,
+                AudioCapturePresetPolicy.SOURCE_VOICE_COMMUNICATION,
+                AudioCapturePresetPolicy.SOURCE_CAMCORDER
+            ),
+            AudioCapturePresetPolicy.extendedPolicyPresets()
+        )
+    }
+
+    @Test
+    fun micCaptureFallbackOrder_gatesUnprocessedByApiAndLoopbackSourcesByExcludeUid() {
+        // API < 24 without UID exclusion: only VOICE_RECOGNITION (no feedback sources, no UNPROCESSED)
+        assertArrayEquals(
+            intArrayOf(AudioCapturePresetPolicy.SOURCE_VOICE_RECOGNITION),
+            AudioCapturePresetPolicy.buildMicCaptureFallbackOrder(apiLevel = 23, excludeUidApplied = false)
+        )
+
+        // API >= 24 without UID exclusion: UNPROCESSED then VOICE_RECOGNITION
+        assertArrayEquals(
+            intArrayOf(
+                AudioCapturePresetPolicy.SOURCE_UNPROCESSED,
+                AudioCapturePresetPolicy.SOURCE_VOICE_RECOGNITION
+            ),
+            AudioCapturePresetPolicy.buildMicCaptureFallbackOrder(apiLevel = 24, excludeUidApplied = false)
+        )
+
+        // API < 24 with UID exclusion: VOICE_RECOGNITION then MIC, CAMCORDER, DEFAULT
+        assertArrayEquals(
+            intArrayOf(
+                AudioCapturePresetPolicy.SOURCE_VOICE_RECOGNITION,
+                AudioCapturePresetPolicy.SOURCE_MIC,
+                AudioCapturePresetPolicy.SOURCE_CAMCORDER,
+                AudioCapturePresetPolicy.SOURCE_DEFAULT
+            ),
+            AudioCapturePresetPolicy.buildMicCaptureFallbackOrder(apiLevel = 23, excludeUidApplied = true)
+        )
+
+        // API >= 24 with UID exclusion: full order
+        assertArrayEquals(
+            intArrayOf(
+                AudioCapturePresetPolicy.SOURCE_UNPROCESSED,
+                AudioCapturePresetPolicy.SOURCE_VOICE_RECOGNITION,
+                AudioCapturePresetPolicy.SOURCE_MIC,
+                AudioCapturePresetPolicy.SOURCE_CAMCORDER,
+                AudioCapturePresetPolicy.SOURCE_DEFAULT
+            ),
+            AudioCapturePresetPolicy.buildMicCaptureFallbackOrder(apiLevel = 34, excludeUidApplied = true)
+        )
+    }
+
+    @Test
+    fun sourceNameAndPresetsSummary_formatReadableLabels() {
+        assertEquals("DEFAULT", AudioCapturePresetPolicy.sourceName(AudioCapturePresetPolicy.SOURCE_DEFAULT))
+        assertEquals("MIC", AudioCapturePresetPolicy.sourceName(AudioCapturePresetPolicy.SOURCE_MIC))
+        assertEquals("CAMCORDER", AudioCapturePresetPolicy.sourceName(AudioCapturePresetPolicy.SOURCE_CAMCORDER))
+        assertEquals("VOICE_RECOGNITION", AudioCapturePresetPolicy.sourceName(AudioCapturePresetPolicy.SOURCE_VOICE_RECOGNITION))
+        assertEquals("VOICE_COMMUNICATION", AudioCapturePresetPolicy.sourceName(AudioCapturePresetPolicy.SOURCE_VOICE_COMMUNICATION))
+        assertEquals("UNPROCESSED", AudioCapturePresetPolicy.sourceName(AudioCapturePresetPolicy.SOURCE_UNPROCESSED))
+        assertEquals("SOURCE(99)", AudioCapturePresetPolicy.sourceName(99))
+
+        assertEquals(
+            "[MIC,VOICE_COMMUNICATION,CAMCORDER]",
+            AudioCapturePresetPolicy.formatPresetsSummary(AudioCapturePresetPolicy.extendedPolicyPresets())
+        )
+    }
+
+    @Test
+    fun shouldAttemptAutoRecovery_respectsModeRootAttemptAndManualShutdown() {
+        assertTrue(
+            RootSessionRecoveryPolicy.shouldAttemptAutoRecovery(
+                currentMode = InjectionMode.ACTIVE_AUDIOPOLICY,
+                isRootGranted = true,
+                attemptNumber = 1,
+                isManualShutdown = false
+            )
+        )
+        assertTrue(
+            RootSessionRecoveryPolicy.shouldAttemptAutoRecovery(
+                currentMode = InjectionMode.STARTING,
+                isRootGranted = true,
+                attemptNumber = RootSessionRecoveryPolicy.MAX_AUTO_RECOVERY_ATTEMPTS,
+                isManualShutdown = false
+            )
+        )
+        assertFalse(
+            RootSessionRecoveryPolicy.shouldAttemptAutoRecovery(
+                currentMode = InjectionMode.ACTIVE_AUDIOPOLICY,
+                isRootGranted = true,
+                attemptNumber = RootSessionRecoveryPolicy.MAX_AUTO_RECOVERY_ATTEMPTS + 1,
+                isManualShutdown = false
+            )
+        )
+        assertFalse(
+            RootSessionRecoveryPolicy.shouldAttemptAutoRecovery(
+                currentMode = InjectionMode.ACTIVE_AUDIOPOLICY,
+                isRootGranted = true,
+                attemptNumber = 0,
+                isManualShutdown = false
+            )
+        )
+        assertFalse(
+            RootSessionRecoveryPolicy.shouldAttemptAutoRecovery(
+                currentMode = InjectionMode.ACTIVE_AUDIOPOLICY,
+                isRootGranted = false,
+                attemptNumber = 1,
+                isManualShutdown = false
+            )
+        )
+        assertFalse(
+            RootSessionRecoveryPolicy.shouldAttemptAutoRecovery(
+                currentMode = InjectionMode.ACTIVE_AUDIOPOLICY,
+                isRootGranted = true,
+                attemptNumber = 1,
+                isManualShutdown = true
+            )
+        )
+        assertFalse(
+            RootSessionRecoveryPolicy.shouldAttemptAutoRecovery(
+                currentMode = InjectionMode.SPEAKER_FALLBACK,
+                isRootGranted = true,
+                attemptNumber = 1,
+                isManualShutdown = false
+            )
+        )
+        assertFalse(
+            RootSessionRecoveryPolicy.shouldAttemptAutoRecovery(
+                currentMode = InjectionMode.OFF,
+                isRootGranted = true,
+                attemptNumber = 1,
+                isManualShutdown = false
+            )
+        )
+    }
+
+    @Test
+    fun backoffDelayMs_returnsBoundedProgressiveDelays() {
+        assertEquals(250L, RootSessionRecoveryPolicy.backoffDelayMs(0))
+        assertEquals(250L, RootSessionRecoveryPolicy.backoffDelayMs(1))
+        assertEquals(600L, RootSessionRecoveryPolicy.backoffDelayMs(2))
+        assertEquals(1200L, RootSessionRecoveryPolicy.backoffDelayMs(3))
+        assertEquals(1200L, RootSessionRecoveryPolicy.backoffDelayMs(99))
+    }
+
+    @Test
+    fun shouldResetAudioModeToNormal_protectsActiveCallsVoipAndElevatedSessions() {
+        assertFalse(
+            RootSessionRecoveryPolicy.shouldResetAudioModeToNormal(
+                currentAudioMode = RootSessionRecoveryPolicy.AUDIO_MODE_RINGTONE,
+                isElevatedSessionActive = false
+            )
+        )
+        assertFalse(
+            RootSessionRecoveryPolicy.shouldResetAudioModeToNormal(
+                currentAudioMode = RootSessionRecoveryPolicy.AUDIO_MODE_IN_CALL,
+                isElevatedSessionActive = false
+            )
+        )
+        assertFalse(
+            RootSessionRecoveryPolicy.shouldResetAudioModeToNormal(
+                currentAudioMode = RootSessionRecoveryPolicy.AUDIO_MODE_IN_COMMUNICATION,
+                isElevatedSessionActive = false
+            )
+        )
+        assertFalse(
+            RootSessionRecoveryPolicy.shouldResetAudioModeToNormal(
+                currentAudioMode = RootSessionRecoveryPolicy.AUDIO_MODE_NORMAL,
+                isElevatedSessionActive = true
+            )
+        )
+        assertTrue(
+            RootSessionRecoveryPolicy.shouldResetAudioModeToNormal(
+                currentAudioMode = RootSessionRecoveryPolicy.AUDIO_MODE_NORMAL,
+                isElevatedSessionActive = false
+            )
+        )
+    }
+
+    @Test
+    fun shouldTreatWriteErrorAsFatal_ignoresTransientErrorsAndFlagsSustainedFailures() {
+        assertFalse(RootSessionRecoveryPolicy.shouldTreatWriteErrorAsFatal(consecutiveErrors = 0, writeCode = -6))
+        assertFalse(RootSessionRecoveryPolicy.shouldTreatWriteErrorAsFatal(consecutiveErrors = 1, writeCode = -6))
+        assertFalse(RootSessionRecoveryPolicy.shouldTreatWriteErrorAsFatal(consecutiveErrors = 2, writeCode = -6))
+        assertTrue(RootSessionRecoveryPolicy.shouldTreatWriteErrorAsFatal(consecutiveErrors = 3, writeCode = -6))
+
+        assertFalse(RootSessionRecoveryPolicy.shouldTreatWriteErrorAsFatal(consecutiveErrors = 1, writeCode = -3))
+        assertFalse(RootSessionRecoveryPolicy.shouldTreatWriteErrorAsFatal(consecutiveErrors = 14, writeCode = -3))
+        assertTrue(RootSessionRecoveryPolicy.shouldTreatWriteErrorAsFatal(consecutiveErrors = 15, writeCode = -3))
+    }
+}

@@ -361,134 +361,138 @@ object ShizukuAudioPolicyProcess {
             }
 
         val ratesToTry = linkedSetOf(preferredRate, 48000, 44100, 16000)
+        val presetAttempts = listOf(
+            AudioCapturePresetPolicy.extendedPolicyPresets(),
+            AudioCapturePresetPolicy.primaryPolicyPresets()
+        )
         var lastError: String = "AudioPolicy registration unsupported"
 
         for (rate in ratesToTry) {
-            try {
-                val mixingRuleClass = Class.forName("android.media.audiopolicy.AudioMixingRule")
-                val mixingRuleBuilderClass = Class.forName("android.media.audiopolicy.AudioMixingRule\$Builder")
-                val audioMixClass = Class.forName("android.media.audiopolicy.AudioMix")
-                val audioMixBuilderClass = Class.forName("android.media.audiopolicy.AudioMix\$Builder")
-                val audioPolicyClass = Class.forName("android.media.audiopolicy.AudioPolicy")
-                val audioPolicyBuilderClass = Class.forName("android.media.audiopolicy.AudioPolicy\$Builder")
+            for (presets in presetAttempts) {
+                try {
+                    val mixingRuleClass = Class.forName("android.media.audiopolicy.AudioMixingRule")
+                    val mixingRuleBuilderClass = Class.forName("android.media.audiopolicy.AudioMixingRule\$Builder")
+                    val audioMixClass = Class.forName("android.media.audiopolicy.AudioMix")
+                    val audioMixBuilderClass = Class.forName("android.media.audiopolicy.AudioMix\$Builder")
+                    val audioPolicyClass = Class.forName("android.media.audiopolicy.AudioPolicy")
+                    val audioPolicyBuilderClass = Class.forName("android.media.audiopolicy.AudioPolicy\$Builder")
 
-                val ruleMatchCapturePreset = mixingRuleClass.getField("RULE_MATCH_ATTRIBUTE_CAPTURE_PRESET").getInt(null)
-                val routeFlagLoopback = audioMixClass.getField("ROUTE_FLAG_LOOP_BACK").getInt(null)
+                    val ruleMatchCapturePreset = mixingRuleClass.getField("RULE_MATCH_ATTRIBUTE_CAPTURE_PRESET").getInt(null)
+                    val routeFlagLoopback = audioMixClass.getField("ROUTE_FLAG_LOOP_BACK").getInt(null)
 
-                val ruleBuilder = mixingRuleBuilderClass.getConstructor().newInstance()
-                val addRuleMethod = mixingRuleBuilderClass.getMethod(
-                    "addRule",
-                    AudioAttributes::class.java,
-                    Int::class.javaPrimitiveType
-                )
-                val setCapturePresetMethod = AudioAttributes.Builder::class.java
-                    .getMethod("setCapturePreset", Int::class.javaPrimitiveType)
-                val micAttrBuilder = AudioAttributes.Builder()
-                setCapturePresetMethod.invoke(micAttrBuilder, android.media.MediaRecorder.AudioSource.MIC)
-                val micAttr = micAttrBuilder.build()
-                val vcAttrBuilder = AudioAttributes.Builder()
-                setCapturePresetMethod.invoke(vcAttrBuilder, android.media.MediaRecorder.AudioSource.VOICE_COMMUNICATION)
-                val vcAttr = vcAttrBuilder.build()
-                addRuleMethod.invoke(ruleBuilder, micAttr, ruleMatchCapturePreset)
-                addRuleMethod.invoke(ruleBuilder, vcAttr, ruleMatchCapturePreset)
-                val mixingRule = mixingRuleBuilderClass.getMethod("build").invoke(ruleBuilder)
-
-                val mixFormat = AudioFormat.Builder()
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(rate)
-                    .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
-                    .build()
-
-                val mixBuilder = audioMixBuilderClass.getConstructor(mixingRuleClass).newInstance(mixingRule)
-                audioMixBuilderClass.getMethod("setFormat", AudioFormat::class.java).invoke(mixBuilder, mixFormat)
-                audioMixBuilderClass.getMethod("setRouteFlags", Int::class.javaPrimitiveType).invoke(mixBuilder, routeFlagLoopback)
-                val audioMix = audioMixBuilderClass.getMethod("build").invoke(mixBuilder)
-
-                val policyBuilder = audioPolicyBuilderClass.getConstructor(Context::class.java).newInstance(context)
-                audioPolicyBuilderClass.getMethod("addMix", audioMixClass).invoke(policyBuilder, audioMix)
-
-                val targetLooper = handlerThread?.looper ?: Looper.getMainLooper()
-                if (targetLooper != null) {
-                    runCatching {
-                        audioPolicyBuilderClass.getMethod("setLooper", Looper::class.java)
-                            .invoke(policyBuilder, targetLooper)
+                    val ruleBuilder = mixingRuleBuilderClass.getConstructor().newInstance()
+                    val addRuleMethod = mixingRuleBuilderClass.getMethod(
+                        "addRule",
+                        AudioAttributes::class.java,
+                        Int::class.javaPrimitiveType
+                    )
+                    val setCapturePresetMethod = AudioAttributes.Builder::class.java
+                        .getMethod("setCapturePreset", Int::class.javaPrimitiveType)
+                    for (preset in presets) {
+                        val attrBuilder = AudioAttributes.Builder()
+                        setCapturePresetMethod.invoke(attrBuilder, preset)
+                        addRuleMethod.invoke(ruleBuilder, attrBuilder.build(), ruleMatchCapturePreset)
                     }
-                }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    runCatching {
-                        val handler = if (targetLooper != null) Handler(targetLooper) else null
-                        if (handler != null) {
-                            audioPolicyBuilderClass.getMethod("setIsAudioFocusPolicy", Boolean::class.javaPrimitiveType)
-                                .invoke(policyBuilder, false)
+                    val mixingRule = mixingRuleBuilderClass.getMethod("build").invoke(ruleBuilder)
+
+                    val mixFormat = AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(rate)
+                        .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                        .build()
+
+                    val mixBuilder = audioMixBuilderClass.getConstructor(mixingRuleClass).newInstance(mixingRule)
+                    audioMixBuilderClass.getMethod("setFormat", AudioFormat::class.java).invoke(mixBuilder, mixFormat)
+                    audioMixBuilderClass.getMethod("setRouteFlags", Int::class.javaPrimitiveType).invoke(mixBuilder, routeFlagLoopback)
+                    val audioMix = audioMixBuilderClass.getMethod("build").invoke(mixBuilder)
+
+                    val policyBuilder = audioPolicyBuilderClass.getConstructor(Context::class.java).newInstance(context)
+                    audioPolicyBuilderClass.getMethod("addMix", audioMixClass).invoke(policyBuilder, audioMix)
+
+                    val targetLooper = handlerThread?.looper ?: Looper.getMainLooper()
+                    if (targetLooper != null) {
+                        runCatching {
+                            audioPolicyBuilderClass.getMethod("setLooper", Looper::class.java)
+                                .invoke(policyBuilder, targetLooper)
                         }
                     }
-                }
-
-                val policy = audioPolicyBuilderClass.getMethod("build").invoke(policyBuilder)
-                val regStatus = AudioManager::class.java
-                    .getMethod("registerAudioPolicy", audioPolicyClass)
-                    .invoke(audioManager, policy) as? Int ?: -1
-
-                val attemptSummary = ShizukuDiagFormatter.formatPolicyAttemptSummary(
-                    sdkInt = Build.VERSION.SDK_INT,
-                    uid = uid,
-                    rateHz = rate,
-                    status = regStatus
-                )
-                writeLog("INFO", "AudioPolicy register attempt: $attemptSummary")
-
-                if (regStatus != 0) {
-                    lastError = "registerAudioPolicy failed ($attemptSummary)"
-                    writeLog("WARN", lastError)
-                    continue
-                }
-
-                val track = runCatching {
-                    audioPolicyClass.getMethod("createAudioTrackSource", audioMixClass)
-                        .invoke(policy, audioMix) as? AudioTrack
-                }.onFailure {
-                    writeLog("WARN", "createAudioTrackSource error: ${ShizukuDiagFormatter.formatExceptionSummary(it, 3)}")
-                }.getOrNull()
-
-                if (track == null) {
-                    runCatching {
-                        AudioManager::class.java
-                            .getMethod("unregisterAudioPolicy", audioPolicyClass)
-                            .invoke(audioManager, policy)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        runCatching {
+                            val handler = if (targetLooper != null) Handler(targetLooper) else null
+                            if (handler != null) {
+                                audioPolicyBuilderClass.getMethod("setIsAudioFocusPolicy", Boolean::class.javaPrimitiveType)
+                                    .invoke(policyBuilder, false)
+                            }
+                        }
                     }
-                    lastError = "createAudioTrackSource returned null ($attemptSummary)"
-                    writeLog("WARN", lastError)
-                    continue
-                }
 
-                return ShizukuPolicySession(
-                    audioManager = audioManager,
-                    policy = policy,
-                    virtualMicTrack = track,
-                    sampleRate = rate,
-                    handlerThread = handlerThread
-                )
-            } catch (ite: java.lang.reflect.InvocationTargetException) {
-                val cause = ite.targetException ?: ite
-                val summary = ShizukuDiagFormatter.formatExceptionSummary(cause)
-                if (cause is SecurityException) {
+                    val policy = audioPolicyBuilderClass.getMethod("build").invoke(policyBuilder)
+                    val regStatus = AudioManager::class.java
+                        .getMethod("registerAudioPolicy", audioPolicyClass)
+                        .invoke(audioManager, policy) as? Int ?: -1
+
+                    val presetSummary = AudioCapturePresetPolicy.formatPresetsSummary(presets)
+                    val attemptSummary = ShizukuDiagFormatter.formatPolicyAttemptSummary(
+                        sdkInt = Build.VERSION.SDK_INT,
+                        uid = uid,
+                        rateHz = rate,
+                        status = regStatus
+                    ) + " presets=$presetSummary"
+                    writeLog("INFO", "AudioPolicy register attempt: $attemptSummary")
+
+                    if (regStatus != 0) {
+                        lastError = "registerAudioPolicy failed ($attemptSummary)"
+                        writeLog("WARN", lastError)
+                        continue
+                    }
+
+                    val track = runCatching {
+                        audioPolicyClass.getMethod("createAudioTrackSource", audioMixClass)
+                            .invoke(policy, audioMix) as? AudioTrack
+                    }.onFailure {
+                        writeLog("WARN", "createAudioTrackSource error: ${ShizukuDiagFormatter.formatExceptionSummary(it, 3)}")
+                    }.getOrNull()
+
+                    if (track == null) {
+                        runCatching {
+                            AudioManager::class.java
+                                .getMethod("unregisterAudioPolicy", audioPolicyClass)
+                                .invoke(audioManager, policy)
+                        }
+                        lastError = "createAudioTrackSource returned null ($attemptSummary)"
+                        writeLog("WARN", lastError)
+                        continue
+                    }
+
+                    return ShizukuPolicySession(
+                        audioManager = audioManager,
+                        policy = policy,
+                        virtualMicTrack = track,
+                        sampleRate = rate,
+                        handlerThread = handlerThread
+                    )
+                } catch (ite: java.lang.reflect.InvocationTargetException) {
+                    val cause = ite.targetException ?: ite
+                    val summary = ShizukuDiagFormatter.formatExceptionSummary(cause)
+                    if (cause is SecurityException) {
+                        val msg = "OS denied registerAudioPolicy (SDK=${Build.VERSION.SDK_INT}, uid=$uid): $summary"
+                        writeLog("ERROR", msg)
+                        emitLine("FAILED:SECURITY:$msg")
+                        return null
+                    }
+                    lastError = "SDK=${Build.VERSION.SDK_INT} uid=$uid rate=${rate}Hz $summary"
+                    writeLog("WARN", "AudioPolicy attempt failed: $lastError")
+                } catch (se: SecurityException) {
+                    val summary = ShizukuDiagFormatter.formatExceptionSummary(se)
                     val msg = "OS denied registerAudioPolicy (SDK=${Build.VERSION.SDK_INT}, uid=$uid): $summary"
                     writeLog("ERROR", msg)
                     emitLine("FAILED:SECURITY:$msg")
                     return null
+                } catch (t: Throwable) {
+                    val summary = ShizukuDiagFormatter.formatExceptionSummary(t)
+                    lastError = "SDK=${Build.VERSION.SDK_INT} uid=$uid rate=${rate}Hz $summary"
+                    writeLog("WARN", "AudioPolicy attempt failed: $lastError")
                 }
-                lastError = "SDK=${Build.VERSION.SDK_INT} uid=$uid rate=${rate}Hz $summary"
-                writeLog("WARN", "AudioPolicy attempt failed: $lastError")
-            } catch (se: SecurityException) {
-                val summary = ShizukuDiagFormatter.formatExceptionSummary(se)
-                val msg = "OS denied registerAudioPolicy (SDK=${Build.VERSION.SDK_INT}, uid=$uid): $summary"
-                writeLog("ERROR", msg)
-                emitLine("FAILED:SECURITY:$msg")
-                return null
-            } catch (t: Throwable) {
-                val summary = ShizukuDiagFormatter.formatExceptionSummary(t)
-                lastError = "SDK=${Build.VERSION.SDK_INT} uid=$uid rate=${rate}Hz $summary"
-                writeLog("WARN", "AudioPolicy attempt failed: $lastError")
             }
         }
 

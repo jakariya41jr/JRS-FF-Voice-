@@ -132,6 +132,9 @@ object RootAudioPolicyProcess {
         val virtualMicTrack: AudioTrack,
         val sampleRate: Int,
         val excludeUidApplied: Boolean,
+        val presetsSummary: String = AudioCapturePresetPolicy.formatPresetsSummary(
+            AudioCapturePresetPolicy.primaryPolicyPresets()
+        ),
         val handlerThread: HandlerThread? = null
     )
 
@@ -462,6 +465,7 @@ object RootAudioPolicyProcess {
         val micRingBuffer = ShortRingBuffer((session.sampleRate / 2).coerceAtLeast(8000)) // 500ms live mic jitter buffer
 
         emitLine("READY:AUDIOPOLICY:${session.sampleRate}:${session.excludeUidApplied}")
+        emitLine("LOG:PolicyPresets=${session.presetsSummary} rate=${session.sampleRate}Hz exclUid=${session.excludeUidApplied}")
 
         val readerThread = Thread {
             try {
@@ -474,7 +478,11 @@ object RootAudioPolicyProcess {
 
                     when (cmd) {
                         CMD_CONFIG -> {
-                            myVoiceEnabled.set(voiceFlag.toInt() != 0)
+                            val newVoice = voiceFlag.toInt() != 0
+                            val changed = myVoiceEnabled.getAndSet(newVoice) != newVoice
+                            if (changed) {
+                                emitLine("LOG:Config myVoice=$newVoice ringAvail=${ringBuffer.available()}")
+                            }
                             if (len > 0 && len <= 1024) {
                                 dis.skipBytes(len)
                             }
@@ -576,6 +584,8 @@ object RootAudioPolicyProcess {
         val frameSamples = (session.sampleRate / 50).coerceAtLeast(320)
         val micBuf = ShortArray(frameSamples)
         var micRecord: AudioRecord? = null
+        var consecutiveZeroReads = 0
+        var openFailCount = 0
 
         try {
             while (running.get()) {
@@ -586,6 +596,8 @@ object RootAudioPolicyProcess {
                         micRecord = null
                         micRingBuffer.clear()
                     }
+                    consecutiveZeroReads = 0
+                    openFailCount = 0
                     try {
                         Thread.sleep(15L)
                     } catch (_: InterruptedException) {
@@ -596,29 +608,67 @@ object RootAudioPolicyProcess {
 
                 if (micRecord == null) {
                     micRecord = openMicRecorder(session.sampleRate, frameSamples, session.excludeUidApplied)
+                    consecutiveZeroReads = 0
                     if (micRecord == null) {
+                        openFailCount++
+                        if (openFailCount == 1 || openFailCount % 10 == 0) {
+                            emitLine("LOG:MicCaptureUnavailable retry=$openFailCount exclUid=${session.excludeUidApplied}")
+                        }
+                        val waitMs = when {
+                            openFailCount <= 2 -> 40L
+                            openFailCount <= 6 -> 100L
+                            else -> 200L
+                        }
                         try {
-                            Thread.sleep(120L)
+                            Thread.sleep(waitMs)
                         } catch (_: InterruptedException) {
                             break
                         }
                         continue
                     }
+                    openFailCount = 0
                 }
 
                 val read = runCatching {
                     micRecord.read(micBuf, 0, frameSamples, AudioRecord.READ_BLOCKING)
                 }.getOrDefault(-1)
 
-                if (read > 0 && myVoiceEnabled.get()) {
-                    micRingBuffer.push(micBuf, read)
-                } else if (read < 0) {
-                    closeMicRecorder(micRecord)
-                    micRecord = null
-                    try {
-                        Thread.sleep(40L)
-                    } catch (_: InterruptedException) {
-                        break
+                when {
+                    read > 0 && myVoiceEnabled.get() -> {
+                        consecutiveZeroReads = 0
+                        micRingBuffer.push(micBuf, read)
+                    }
+                    read == 0 -> {
+                        consecutiveZeroReads++
+                        // Recover stalled AudioRecord handle after VoIP/voice-note handoffs (IMO, WhatsApp, Messenger).
+                        if (consecutiveZeroReads >= 25) {
+                            emitLine("LOG:MicHandoffRecover reason=zero_reads($consecutiveZeroReads)")
+                            closeMicRecorder(micRecord)
+                            micRecord = null
+                            consecutiveZeroReads = 0
+                            try {
+                                Thread.sleep(40L)
+                            } catch (_: InterruptedException) {
+                                break
+                            }
+                        } else {
+                            try {
+                                Thread.sleep(10L)
+                            } catch (_: InterruptedException) {
+                                break
+                            }
+                        }
+                    }
+                    read < 0 -> {
+                        emitLine("LOG:MicHandoffRecover reason=read_error($read)")
+                        closeMicRecorder(micRecord)
+                        micRecord = null
+                        consecutiveZeroReads = 0
+                        try {
+                            Thread.sleep(40L)
+                        } catch (_: InterruptedException) {
+                            break
+                        }
                     }
                 }
             }
@@ -792,10 +842,36 @@ object RootAudioPolicyProcess {
         running: AtomicBoolean
     ) {
         var offset = 0
+        var consecutiveErrors = 0
         while (offset < sampleCount && running.get()) {
-            val written = track.write(samples, offset, sampleCount - offset, AudioTrack.WRITE_BLOCKING)
-            if (written <= 0) break
-            offset += written
+            val written = runCatching {
+                track.write(samples, offset, sampleCount - offset, AudioTrack.WRITE_BLOCKING)
+            }.getOrDefault(AudioTrack.ERROR_INVALID_OPERATION)
+            if (written > 0) {
+                consecutiveErrors = 0
+                offset += written
+            } else {
+                consecutiveErrors++
+                if (consecutiveErrors == 1) {
+                    emitLine("LOG:VirtualMicWriteWarn code=$written playState=${runCatching { track.playState }.getOrDefault(-1)}")
+                }
+                if (RootSessionRecoveryPolicy.shouldTreatWriteErrorAsFatal(consecutiveErrors, written)) {
+                    emitLine("LOG:VirtualMicWriteFatal code=$written streak=$consecutiveErrors")
+                    running.set(false)
+                    break
+                }
+                // Try keeping the virtual mic track alive across transient VoIP/IMO route handoffs.
+                runCatching {
+                    if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                        track.play()
+                    }
+                }
+                try {
+                    Thread.sleep(10L)
+                } catch (_: InterruptedException) {
+                    break
+                }
+            }
         }
     }
 
@@ -804,15 +880,10 @@ object RootAudioPolicyProcess {
         frameSamples: Int,
         excludeUidApplied: Boolean
     ): AudioRecord? {
-        val sources = buildList {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                add(MediaRecorder.AudioSource.UNPROCESSED)
-            }
-            add(MediaRecorder.AudioSource.VOICE_RECOGNITION)
-            if (excludeUidApplied) {
-                add(MediaRecorder.AudioSource.MIC)
-            }
-        }
+        val sources = AudioCapturePresetPolicy.buildMicCaptureFallbackOrder(
+            apiLevel = Build.VERSION.SDK_INT,
+            excludeUidApplied = excludeUidApplied
+        )
         val minBuf = AudioRecord.getMinBufferSize(
             sampleRate,
             AudioFormat.CHANNEL_IN_MONO,
@@ -830,7 +901,13 @@ object RootAudioPolicyProcess {
                 )
                 if (rec.state == AudioRecord.STATE_INITIALIZED) {
                     rec.startRecording()
-                    return rec
+                    if (rec.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                        emitLine(
+                            "LOG:MicCaptureSource=${AudioCapturePresetPolicy.sourceName(src)} " +
+                                "rate=${sampleRate}Hz exclUid=$excludeUidApplied"
+                        )
+                        return rec
+                    }
                 }
                 rec.release()
             } catch (_: Throwable) {
@@ -891,102 +968,110 @@ object RootAudioPolicyProcess {
             Int::class.javaPrimitiveType
         )
 
+        // Keep Free Fire & SIM call presets first/untouched; add CAMCORDER for WhatsApp/Messenger/IMO/native recorder voice notes,
+        // and fall back automatically to baseline MIC+VOICE_COMMUNICATION if any ROM rejects the extended rule.
+        val presetAttempts = listOf(
+            AudioCapturePresetPolicy.extendedPolicyPresets(),
+            AudioCapturePresetPolicy.primaryPolicyPresets()
+        )
+
         for (rate in sampleRates) {
             for (chMask in channelMasks) {
-                var registeredPolicy: Any? = null
-                try {
-                    val ruleBuilder = mixingRuleBuilderClass.getConstructor().newInstance()
-
-                    val micAttrBuilder = AudioAttributes.Builder()
-                    setCapturePresetMethod.invoke(micAttrBuilder, MediaRecorder.AudioSource.MIC)
-                    addRuleMethod.invoke(ruleBuilder, micAttrBuilder.build(), ruleMatchCapturePreset)
-
-                    val commAttrBuilder = AudioAttributes.Builder()
-                    setCapturePresetMethod.invoke(commAttrBuilder, MediaRecorder.AudioSource.VOICE_COMMUNICATION)
-                    addRuleMethod.invoke(ruleBuilder, commAttrBuilder.build(), ruleMatchCapturePreset)
-
-                    var excludeApplied = false
+                for (presets in presetAttempts) {
+                    var registeredPolicy: Any? = null
                     try {
-                        val addMixRuleMethod = mixingRuleBuilderClass.getMethod(
-                            "addMixRule",
-                            Int::class.javaPrimitiveType,
-                            Any::class.java
-                        )
-                        addMixRuleMethod.invoke(ruleBuilder, ruleExcludeUid, Integer.valueOf(0))
-                        excludeApplied = true
-                    } catch (_: Throwable) {
-                    }
-
-                    val mixingRule = mixingRuleBuilderClass.getMethod("build").invoke(ruleBuilder)
-
-                    val audioFormat = AudioFormat.Builder()
-                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                        .setSampleRate(rate)
-                        .setChannelMask(chMask)
-                        .build()
-
-                    val mixBuilder = audioMixBuilderClass
-                        .getConstructor(mixingRuleClass)
-                        .newInstance(mixingRule)
-                    audioMixBuilderClass.getMethod("setFormat", AudioFormat::class.java)
-                        .invoke(mixBuilder, audioFormat)
-                    audioMixBuilderClass.getMethod("setRouteFlags", Int::class.javaPrimitiveType)
-                        .invoke(mixBuilder, routeFlagLoopback)
-                    val audioMix = audioMixBuilderClass.getMethod("build").invoke(mixBuilder)
-
-                    val policyBuilder = audioPolicyBuilderClass
-                        .getConstructor(Context::class.java)
-                        .newInstance(context)
-                    audioPolicyBuilderClass.getMethod("addMix", audioMixClass)
-                        .invoke(policyBuilder, audioMix)
-                    val safeLooper = policyLooper
-                        ?: runCatching { Looper.myLooper() }.getOrNull()
-                        ?: runCatching { Looper.getMainLooper() }.getOrNull()
-                    if (safeLooper != null) {
-                        runCatching {
-                            audioPolicyBuilderClass.getMethod("setLooper", Looper::class.java)
-                                .invoke(policyBuilder, safeLooper)
+                        val ruleBuilder = mixingRuleBuilderClass.getConstructor().newInstance()
+                        for (preset in presets) {
+                            val attrBuilder = AudioAttributes.Builder()
+                            setCapturePresetMethod.invoke(attrBuilder, preset)
+                            addRuleMethod.invoke(ruleBuilder, attrBuilder.build(), ruleMatchCapturePreset)
                         }
-                    }
-                    val policy = audioPolicyBuilderClass.getMethod("build").invoke(policyBuilder)
 
-                    val regCode = AudioManager::class.java
-                        .getMethod("registerAudioPolicy", audioPolicyClass)
-                        .invoke(audioManager, policy) as Int
-
-                    if (regCode != 0) {
-                        lastError = "registerAudioPolicy returned error code $regCode"
-                        continue
-                    }
-                    registeredPolicy = policy
-
-                    val track = audioPolicyClass
-                        .getMethod("createAudioTrackSource", audioMixClass)
-                        .invoke(policy, audioMix) as AudioTrack
-
-                    if (track.state != AudioTrack.STATE_INITIALIZED) {
-                        lastError = "createAudioTrackSource returned uninitialized AudioTrack"
-                        runCatching {
-                            AudioManager::class.java.getMethod("unregisterAudioPolicy", audioPolicyClass)
-                                .invoke(audioManager, policy)
+                        var excludeApplied = false
+                        try {
+                            val addMixRuleMethod = mixingRuleBuilderClass.getMethod(
+                                "addMixRule",
+                                Int::class.javaPrimitiveType,
+                                Any::class.java
+                            )
+                            addMixRuleMethod.invoke(ruleBuilder, ruleExcludeUid, Integer.valueOf(0))
+                            excludeApplied = true
+                        } catch (_: Throwable) {
                         }
-                        continue
-                    }
 
-                    return PolicySession(
-                        audioManager = audioManager,
-                        policy = policy,
-                        virtualMicTrack = track,
-                        sampleRate = rate,
-                        excludeUidApplied = excludeApplied,
-                        handlerThread = handlerThread
-                    ) to "OK"
-                } catch (t: Throwable) {
-                    lastError = formatThrowable(t)
-                    if (registeredPolicy != null) {
-                        runCatching {
-                            AudioManager::class.java.getMethod("unregisterAudioPolicy", audioPolicyClass)
-                                .invoke(audioManager, registeredPolicy)
+                        val mixingRule = mixingRuleBuilderClass.getMethod("build").invoke(ruleBuilder)
+
+                        val audioFormat = AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(rate)
+                            .setChannelMask(chMask)
+                            .build()
+
+                        val mixBuilder = audioMixBuilderClass
+                            .getConstructor(mixingRuleClass)
+                            .newInstance(mixingRule)
+                        audioMixBuilderClass.getMethod("setFormat", AudioFormat::class.java)
+                            .invoke(mixBuilder, audioFormat)
+                        audioMixBuilderClass.getMethod("setRouteFlags", Int::class.javaPrimitiveType)
+                            .invoke(mixBuilder, routeFlagLoopback)
+                        val audioMix = audioMixBuilderClass.getMethod("build").invoke(mixBuilder)
+
+                        val policyBuilder = audioPolicyBuilderClass
+                            .getConstructor(Context::class.java)
+                            .newInstance(context)
+                        audioPolicyBuilderClass.getMethod("addMix", audioMixClass)
+                            .invoke(policyBuilder, audioMix)
+                        val safeLooper = policyLooper
+                            ?: runCatching { Looper.myLooper() }.getOrNull()
+                            ?: runCatching { Looper.getMainLooper() }.getOrNull()
+                        if (safeLooper != null) {
+                            runCatching {
+                                audioPolicyBuilderClass.getMethod("setLooper", Looper::class.java)
+                                    .invoke(policyBuilder, safeLooper)
+                            }
+                        }
+                        val policy = audioPolicyBuilderClass.getMethod("build").invoke(policyBuilder)
+
+                        val regCode = AudioManager::class.java
+                            .getMethod("registerAudioPolicy", audioPolicyClass)
+                            .invoke(audioManager, policy) as Int
+
+                        if (regCode != 0) {
+                            lastError = "registerAudioPolicy returned error code $regCode"
+                            continue
+                        }
+                        registeredPolicy = policy
+
+                        val track = audioPolicyClass
+                            .getMethod("createAudioTrackSource", audioMixClass)
+                            .invoke(policy, audioMix) as AudioTrack
+
+                        if (track.state != AudioTrack.STATE_INITIALIZED) {
+                            lastError = "createAudioTrackSource returned uninitialized AudioTrack"
+                            runCatching {
+                                AudioManager::class.java.getMethod("unregisterAudioPolicy", audioPolicyClass)
+                                    .invoke(audioManager, policy)
+                            }
+                            continue
+                        }
+
+                        val summary = AudioCapturePresetPolicy.formatPresetsSummary(presets)
+                        return PolicySession(
+                            audioManager = audioManager,
+                            policy = policy,
+                            virtualMicTrack = track,
+                            sampleRate = rate,
+                            excludeUidApplied = excludeApplied,
+                            presetsSummary = summary,
+                            handlerThread = handlerThread
+                        ) to "OK"
+                    } catch (t: Throwable) {
+                        lastError = formatThrowable(t)
+                        if (registeredPolicy != null) {
+                            runCatching {
+                                AudioManager::class.java.getMethod("unregisterAudioPolicy", audioPolicyClass)
+                                    .invoke(audioManager, registeredPolicy)
+                            }
                         }
                     }
                 }

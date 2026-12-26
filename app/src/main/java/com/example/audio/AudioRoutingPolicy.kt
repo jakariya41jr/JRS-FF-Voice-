@@ -1,0 +1,126 @@
+package com.example.audio
+
+/**
+ * Pure-Kotlin AudioPolicy capture-preset, mic fallback ordering, and session-recovery policy.
+ * Shared across RootAudioPolicyProcess, ShizukuAudioPolicyProcess, and SoundEngine, and directly
+ * unit-testable on the JVM with zero Android framework dependencies.
+ */
+object AudioCapturePresetPolicy {
+    // Stable android.media.MediaRecorder.AudioSource integer constants
+    const val SOURCE_DEFAULT = 0
+    const val SOURCE_MIC = 1
+    const val SOURCE_CAMCORDER = 5
+    const val SOURCE_VOICE_RECOGNITION = 6
+    const val SOURCE_VOICE_COMMUNICATION = 7
+    const val SOURCE_UNPROCESSED = 9
+
+    /**
+     * Untouched baseline presets used for Free Fire game audio & cellular/SIM/VoIP calls.
+     */
+    fun primaryPolicyPresets(): IntArray = intArrayOf(
+        SOURCE_MIC,
+        SOURCE_VOICE_COMMUNICATION
+    )
+
+    /**
+     * Extended presets keeping Free Fire & SIM call hooks first and unchanged, while adding
+     * CAMCORDER capture matching used by WhatsApp, Messenger, IMO voice notes, and native phone recorders.
+     */
+    fun extendedPolicyPresets(): IntArray = intArrayOf(
+        SOURCE_MIC,
+        SOURCE_VOICE_COMMUNICATION,
+        SOURCE_CAMCORDER
+    )
+
+    /**
+     * Ordered physical mic sources for dual-mode live capture ("My Voice" ON).
+     * Only includes MIC / CAMCORDER / DEFAULT when UID exclusion is active so the virtual mic
+     * never feeds back into itself.
+     */
+    fun buildMicCaptureFallbackOrder(
+        apiLevel: Int,
+        excludeUidApplied: Boolean
+    ): IntArray {
+        val list = ArrayList<Int>(5)
+        if (apiLevel >= 24) {
+            list.add(SOURCE_UNPROCESSED)
+        }
+        list.add(SOURCE_VOICE_RECOGNITION)
+        if (excludeUidApplied) {
+            list.add(SOURCE_MIC)
+            list.add(SOURCE_CAMCORDER)
+            list.add(SOURCE_DEFAULT)
+        }
+        return list.toIntArray()
+    }
+
+    fun sourceName(source: Int): String = when (source) {
+        SOURCE_DEFAULT -> "DEFAULT"
+        SOURCE_MIC -> "MIC"
+        SOURCE_CAMCORDER -> "CAMCORDER"
+        SOURCE_VOICE_RECOGNITION -> "VOICE_RECOGNITION"
+        SOURCE_VOICE_COMMUNICATION -> "VOICE_COMMUNICATION"
+        SOURCE_UNPROCESSED -> "UNPROCESSED"
+        else -> "SOURCE($source)"
+    }
+
+    fun formatPresetsSummary(presets: IntArray): String {
+        return presets.joinToString(prefix = "[", postfix = "]", separator = ",") { sourceName(it) }
+    }
+}
+
+object RootSessionRecoveryPolicy {
+    const val MAX_AUTO_RECOVERY_ATTEMPTS = 3
+    private val BACKOFF_DELAYS_MS = longArrayOf(250L, 600L, 1200L)
+
+    // Stable android.media.AudioManager mode constants
+    const val AUDIO_MODE_NORMAL = 0
+    const val AUDIO_MODE_RINGTONE = 1
+    const val AUDIO_MODE_IN_CALL = 2
+    const val AUDIO_MODE_IN_COMMUNICATION = 3
+
+    fun shouldAttemptAutoRecovery(
+        currentMode: InjectionMode,
+        isRootGranted: Boolean,
+        attemptNumber: Int,
+        isManualShutdown: Boolean
+    ): Boolean {
+        if (isManualShutdown || !isRootGranted) return false
+        if (attemptNumber !in 1..MAX_AUTO_RECOVERY_ATTEMPTS) return false
+        return currentMode == InjectionMode.ACTIVE_AUDIOPOLICY || currentMode == InjectionMode.STARTING
+    }
+
+    fun backoffDelayMs(attemptNumber: Int): Long {
+        if (BACKOFF_DELAYS_MS.isEmpty()) return 300L
+        val idx = (attemptNumber - 1).coerceIn(0, BACKOFF_DELAYS_MS.lastIndex)
+        return BACKOFF_DELAYS_MS[idx]
+    }
+
+    /**
+     * Protects active cellular/SIM calls, Free Fire voice chat, and WhatsApp/Messenger/IMO VoIP calls
+     * from having AudioManager.mode forced back to MODE_NORMAL during clip cleanup or transient recovery.
+     */
+    fun shouldResetAudioModeToNormal(
+        currentAudioMode: Int,
+        isElevatedSessionActive: Boolean
+    ): Boolean {
+        if (isElevatedSessionActive) return false
+        return currentAudioMode != AUDIO_MODE_RINGTONE &&
+            currentAudioMode != AUDIO_MODE_IN_CALL &&
+            currentAudioMode != AUDIO_MODE_IN_COMMUNICATION
+    }
+
+    /**
+     * Guards against killing Root AudioPolicy on a single transient AudioTrack write error during
+     * an IMO / Messenger / WhatsApp session handoff. Only treats sustained failures or repeated
+     * DEAD_OBJECT (-6) errors as fatal so recovery can re-register cleanly.
+     */
+    fun shouldTreatWriteErrorAsFatal(
+        consecutiveErrors: Int,
+        writeCode: Int
+    ): Boolean {
+        if (consecutiveErrors <= 0) return false
+        if (writeCode == -6 && consecutiveErrors >= 3) return true // AudioTrack.ERROR_DEAD_OBJECT
+        return consecutiveErrors >= 15
+    }
+}
