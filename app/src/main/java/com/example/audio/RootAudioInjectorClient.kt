@@ -398,6 +398,7 @@ class RootAudioInjectorClient(context: android.content.Context? = null) {
             msg.startsWith("MicCapture") ||
             msg.startsWith("MicWarmupFilled") ||
             msg.startsWith("MicHandoffRecover") ||
+            msg.startsWith("ExcludeUidApplied") ||
             msg.startsWith("ExcludeUidSkip") ||
             msg.startsWith("VirtualMicWrite") ||
             msg.startsWith("PcmPumpError") ||

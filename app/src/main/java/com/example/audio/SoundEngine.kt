@@ -381,113 +381,125 @@ class SoundEngine(
         val isTempShizukuMode = modePref == PrivilegeModePreference.SHIZUKU
 
         if (isTempShizukuMode) {
-            val injGen = injectionGeneration.incrementAndGet()
-            _injectionStatus.value = InjectionStatus(
-                mode = InjectionMode.STARTING,
-                label = "Starting isolated Shizuku backend...",
-                diagnosticReason = null
-            )
-            updateRouteState()
+            return enableShizukuIpcBackend()
+        }
+        return enableRootAudioPolicyBackend(modePref)
+    }
 
-            engineScope.launch {
-                val shizuku = withContext(Dispatchers.IO) { shizukuStatusProvider() }
-                if (injectionGeneration.get() != injGen) return@launch
+    /**
+     * Strictly isolated Shizuku IPC backend startup (`filesDir/shizuku_ipc/` file bridge, uid=2000).
+     * Never shares pipes, recovery jobs, or status handling with Root AudioPolicy.
+     */
+    private fun enableShizukuIpcBackend(): Boolean {
+        val injGen = injectionGeneration.incrementAndGet()
+        _injectionStatus.value = InjectionStatus(
+            mode = InjectionMode.STARTING,
+            label = "Starting isolated Shizuku backend...",
+            diagnosticReason = null
+        )
+        updateRouteState()
 
-                // Strictly isolate Shizuku backend from Root pipes and state (stop Root if still active).
-                if (shizuku.isRunning && shizuku.isPermissionGranted) {
-                    val result = withContext(Dispatchers.IO) {
-                        if (rootEngine.isRunning) {
-                            DiagnosticLogger.info("AUDIO", "Stopping active Root engine before starting isolated Shizuku engine")
-                            rootEngine.stop()
-                            rootEngine.resetStaleState()
-                            stopLoopbackProcessOnly()
-                        }
-                        val apkPath = rootChecker.getAppApkPath()
-                        shizukuEngine.resetStaleState()
-                        shizukuEngine.start(
-                            AudioEngineStartConfig(
-                                apkPath = apkPath,
-                                preferredSampleRate = 48000,
-                                appPackage = appContext.packageName,
-                                modeTag = "shizuku"
-                            )
+        engineScope.launch {
+            val shizuku = withContext(Dispatchers.IO) { shizukuStatusProvider() }
+            if (injectionGeneration.get() != injGen) return@launch
+
+            if (shizuku.isRunning && shizuku.isPermissionGranted) {
+                val result = withContext(Dispatchers.IO) {
+                    if (rootEngine.isRunning) {
+                        DiagnosticLogger.info("AUDIO", "Stopping active Root engine before starting isolated Shizuku engine")
+                        rootEngine.stop()
+                        rootEngine.resetStaleState()
+                        stopLoopbackProcessOnly()
+                    }
+                    val apkPath = rootChecker.getAppApkPath()
+                    shizukuEngine.resetStaleState()
+                    shizukuEngine.start(
+                        AudioEngineStartConfig(
+                            apkPath = apkPath,
+                            preferredSampleRate = 48000,
+                            appPackage = appContext.packageName,
+                            modeTag = "shizuku"
                         )
-                    }
-                    if (injectionGeneration.get() != injGen) {
-                        if (result is AudioEngineStartResult.Ready) {
-                            withContext(Dispatchers.IO) { shizukuEngine.stop() }
-                        }
-                        return@launch
-                    }
-                    when (result) {
-                        is AudioEngineStartResult.Ready -> {
-                            setActiveEngine(shizukuEngine)
-                            shizukuEngine.updateMyVoice(_myVoiceEnabled.value)
-                            runCatching { audioManager.isMicrophoneMute = false }
-                            _injectionStatus.value = InjectionStatus(
-                                mode = InjectionMode.ACTIVE_AUDIOPOLICY,
-                                label = "Injection ON (Shizuku AudioPolicy)",
-                                diagnosticReason = result.detail
-                            )
-                        }
-                        is AudioEngineStartResult.FallbackRequired -> {
-                            restoreNormalAudioState()
-                            setActiveEngine(speakerEngine)
-                            speakerEngine.start(AudioEngineStartConfig(apkPath = "", preferredSampleRate = 48000))
-                            _injectionStatus.value = InjectionStatus(
-                                mode = InjectionMode.SPEAKER_FALLBACK,
-                                label = "Shizuku Fallback (Speaker Mode)",
-                                diagnosticReason = "${result.reason} • See shizuku_inject.log. Speaker/Soundboard mode remains active."
-                            )
-                        }
-                        is AudioEngineStartResult.Failed -> {
-                            restoreNormalAudioState()
-                            setActiveEngine(speakerEngine)
-                            speakerEngine.start(AudioEngineStartConfig(apkPath = "", preferredSampleRate = 48000))
-                            _injectionStatus.value = InjectionStatus(
-                                mode = InjectionMode.SPEAKER_FALLBACK,
-                                label = "Shizuku Fallback (Speaker Mode)",
-                                diagnosticReason = "${result.reason} • Speaker/Soundboard mode remains active."
-                            )
-                        }
-                    }
-                } else {
-                    restoreNormalAudioState()
-                    setActiveEngine(speakerEngine)
-                    speakerEngine.start(AudioEngineStartConfig(apkPath = "", preferredSampleRate = 48000))
-                    val label: String
-                    val reason: String
-                    when {
-                        shizuku.isRunning && shizuku.isPermissionExplicitlyDenied -> {
-                            label = "Speaker Fallback (Shizuku Denied)"
-                            reason = "Shizuku binder permission denied. Grant it in Settings → Shizuku, or keep using Speaker mode."
-                            DiagnosticLogger.warn("SHIZUKU", "Shizuku permission denied; using Speaker fallback")
-                        }
-                        shizuku.isRunning -> {
-                            label = "Speaker Fallback (Perm Required)"
-                            reason = "Shizuku is running but needs permission. Speaker & Soundboard controls remain active."
-                            DiagnosticLogger.warn("SHIZUKU", "Shizuku permission required; using Speaker fallback")
-                        }
-                        else -> {
-                            label = "Speaker Fallback (Shizuku Off)"
-                            reason = "Shizuku is not running. Start Shizuku for elevated routing, or use Speaker mode normally."
-                            DiagnosticLogger.warn("SHIZUKU", "Shizuku daemon not running; using Speaker fallback")
-                        }
-                    }
-                    _injectionStatus.value = InjectionStatus(
-                        mode = InjectionMode.SPEAKER_FALLBACK,
-                        label = label,
-                        diagnosticReason = reason
                     )
                 }
-                logActiveRoutingSnapshot("shizuku_enable_complete")
-                updateRouteState()
+                if (injectionGeneration.get() != injGen) {
+                    if (result is AudioEngineStartResult.Ready) {
+                        withContext(Dispatchers.IO) { shizukuEngine.stop() }
+                    }
+                    return@launch
+                }
+                when (result) {
+                    is AudioEngineStartResult.Ready -> {
+                        setActiveEngine(shizukuEngine)
+                        shizukuEngine.updateMyVoice(_myVoiceEnabled.value)
+                        runCatching { audioManager.isMicrophoneMute = false }
+                        _injectionStatus.value = InjectionStatus(
+                            mode = InjectionMode.ACTIVE_AUDIOPOLICY,
+                            label = "Injection ON (Shizuku AudioPolicy)",
+                            diagnosticReason = result.detail
+                        )
+                    }
+                    is AudioEngineStartResult.FallbackRequired -> {
+                        restoreNormalAudioState()
+                        setActiveEngine(speakerEngine)
+                        speakerEngine.start(AudioEngineStartConfig(apkPath = "", preferredSampleRate = 48000))
+                        _injectionStatus.value = InjectionStatus(
+                            mode = InjectionMode.SPEAKER_FALLBACK,
+                            label = "Shizuku Fallback (Speaker Mode)",
+                            diagnosticReason = "${result.reason} • See shizuku_inject.log. Speaker/Soundboard mode remains active."
+                        )
+                    }
+                    is AudioEngineStartResult.Failed -> {
+                        restoreNormalAudioState()
+                        setActiveEngine(speakerEngine)
+                        speakerEngine.start(AudioEngineStartConfig(apkPath = "", preferredSampleRate = 48000))
+                        _injectionStatus.value = InjectionStatus(
+                            mode = InjectionMode.SPEAKER_FALLBACK,
+                            label = "Shizuku Fallback (Speaker Mode)",
+                            diagnosticReason = "${result.reason} • Speaker/Soundboard mode remains active."
+                        )
+                    }
+                }
+            } else {
+                restoreNormalAudioState()
+                setActiveEngine(speakerEngine)
+                speakerEngine.start(AudioEngineStartConfig(apkPath = "", preferredSampleRate = 48000))
+                val label: String
+                val reason: String
+                when {
+                    shizuku.isRunning && shizuku.isPermissionExplicitlyDenied -> {
+                        label = "Speaker Fallback (Shizuku Denied)"
+                        reason = "Shizuku binder permission denied. Grant it in Settings → Shizuku, or keep using Speaker mode."
+                        DiagnosticLogger.warn("SHIZUKU", "Shizuku permission denied; using Speaker fallback")
+                    }
+                    shizuku.isRunning -> {
+                        label = "Speaker Fallback (Perm Required)"
+                        reason = "Shizuku is running but needs permission. Speaker & Soundboard controls remain active."
+                        DiagnosticLogger.warn("SHIZUKU", "Shizuku permission required; using Speaker fallback")
+                    }
+                    else -> {
+                        label = "Speaker Fallback (Shizuku Off)"
+                        reason = "Shizuku is not running. Start Shizuku for elevated routing, or use Speaker mode normally."
+                        DiagnosticLogger.warn("SHIZUKU", "Shizuku daemon not running; using Speaker fallback")
+                    }
+                }
+                _injectionStatus.value = InjectionStatus(
+                    mode = InjectionMode.SPEAKER_FALLBACK,
+                    label = label,
+                    diagnosticReason = reason
+                )
             }
-            return true
+            logActiveRoutingSnapshot("shizuku_enable_complete")
+            updateRouteState()
         }
+        return true
+    }
 
-        // Permanent Root / Auto-Detect flow: re-attempt su readiness with backoff if not granted yet
-        // so transient startup races never permanently latch SPEAKER_FALLBACK or FAILED.
+    /**
+     * Strictly isolated Root AudioPolicy backend startup (`su` + `app_process` binary PCM pipe, uid=0).
+     * Never probes, depends on, or shares state with Shizuku IPC bridging.
+     */
+    private fun enableRootAudioPolicyBackend(modePref: PrivilegeModePreference): Boolean {
         val injGen = injectionGeneration.incrementAndGet()
         _injectionStatus.value = InjectionStatus(
             mode = InjectionMode.STARTING,
@@ -509,17 +521,11 @@ class SoundEngine(
             if (!suReady) {
                 val caps = rootChecker.audioCapabilities.value
                 if (modePref == PrivilegeModePreference.AUTO) {
-                    val shizuku = withContext(Dispatchers.IO) { shizukuStatusProvider() }
-                    val label = when {
-                        shizuku.isRunning && shizuku.isPermissionGranted -> "Shizuku Mode (Tap to Retry Root)"
-                        shizuku.isRunning -> "Soundboard Fallback (Tap to Retry)"
-                        else -> "Soundboard Fallback (Tap to Retry)"
-                    }
-                    val reason = "Root (su) not ready after retries (SELinux=${caps.selinuxMode}). Tap Retry/Re-probe anytime."
+                    val reason = "Root (su) not ready after retries (SELinux=${caps.selinuxMode}). Select Shizuku explicitly in Settings or tap Retry."
                     DiagnosticLogger.warn("AUDIO", reason)
                     _injectionStatus.value = InjectionStatus(
                         mode = InjectionMode.SPEAKER_FALLBACK,
-                        label = label,
+                        label = "Soundboard Fallback (Tap to Retry)",
                         diagnosticReason = reason
                     )
                 } else {

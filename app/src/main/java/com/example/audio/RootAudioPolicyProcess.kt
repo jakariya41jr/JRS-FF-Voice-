@@ -939,10 +939,17 @@ object RootAudioPolicyProcess {
         var consecutiveErrors = 0
         var consecutiveZeros = 0
         while (offset < sampleCount && running.get()) {
+            // Proactively resume if an incoming call/focus blip paused the virtual mic track.
+            if (runCatching { track.playState }.getOrDefault(AudioTrack.PLAYSTATE_PLAYING) != AudioTrack.PLAYSTATE_PLAYING) {
+                runCatching { track.play() }
+            }
             val written = runCatching {
                 track.write(samples, offset, sampleCount - offset, AudioTrack.WRITE_BLOCKING)
             }.getOrDefault(AudioTrack.ERROR_INVALID_OPERATION)
             if (written > 0) {
+                if (consecutiveErrors > 0) {
+                    emitLine("LOG:VirtualMicWriteRecovered afterErrors=$consecutiveErrors")
+                }
                 consecutiveErrors = 0
                 consecutiveZeros = 0
                 offset += written
@@ -1079,10 +1086,22 @@ object RootAudioPolicyProcess {
             Int::class.javaPrimitiveType
         )
 
-        // Register the proven MIC + VOICE_COMMUNICATION loopback rule cleanly without CAMCORDER,
-        // preventing OEM HAL rejections, startup timeouts, and VoIP/recorder misrouting.
-        val presetAttempts = listOf(
-            AudioCapturePresetPolicy.primaryPolicyPresets()
+        // Determine once whether this ROM supports UID exclusion so we pick the widest
+        // feedback-safe capture preset list for Free Fire & all mic-using apps.
+        val probeUidResult = tryApplyExcludeUidRule(
+            mixingRuleClass = mixingRuleClass,
+            mixingRuleBuilderClass = mixingRuleBuilderClass,
+            ruleBuilder = mixingRuleBuilderClass.getConstructor().newInstance(),
+            ruleExcludeUid = ruleExcludeUid,
+            uid = Process.myUid()
+        )
+        if (probeUidResult.applied) {
+            emitLine("LOG:ExcludeUidApplied method=${probeUidResult.method} uid=${Process.myUid()}")
+        } else {
+            emitLine("LOG:ExcludeUidSkip ${probeUidResult.detail.take(180)}")
+        }
+        val presetAttempts = AudioCapturePresetPolicy.buildRootPolicyPresetAttempts(
+            excludeUidApplied = probeUidResult.applied
         )
 
         for (rate in sampleRates) {
@@ -1097,36 +1116,16 @@ object RootAudioPolicyProcess {
                             addRuleMethod.invoke(ruleBuilder, attrBuilder.build(), ruleMatchCapturePreset)
                         }
 
-                        var excludeApplied = false
-                        var excludeSkipReason: String? = null
-                        val myUid = Integer.valueOf(Process.myUid())
-                        try {
-                            val addMixRuleMethod = mixingRuleBuilderClass.getMethod(
-                                "addMixRule",
-                                Int::class.javaPrimitiveType,
-                                Any::class.java
-                            )
-                            addMixRuleMethod.invoke(ruleBuilder, ruleExcludeUid, myUid)
-                            excludeApplied = true
-                        } catch (t1: Throwable) {
-                            excludeSkipReason = "addMixRule:${formatThrowable(t1)}"
-                            // Android 14+ fallback: try excludeMixRule(RULE_MATCH_UID, uid) if available.
-                            try {
-                                val ruleMatchUid = mixingRuleClass.getField("RULE_MATCH_UID").getInt(null)
-                                val excludeMixRuleMethod = mixingRuleBuilderClass.getMethod(
-                                    "excludeMixRule",
-                                    Int::class.javaPrimitiveType,
-                                    Any::class.java
-                                )
-                                excludeMixRuleMethod.invoke(ruleBuilder, ruleMatchUid, myUid)
-                                excludeApplied = true
-                                excludeSkipReason = null
-                            } catch (t2: Throwable) {
-                                excludeSkipReason = "$excludeSkipReason|excludeMixRule:${formatThrowable(t2)}"
-                            }
-                        }
-                        if (!excludeApplied && excludeSkipReason != null) {
-                            emitLine("LOG:ExcludeUidSkip ${excludeSkipReason.take(180)}")
+                        val excludeApplied = if (probeUidResult.applied) {
+                            tryApplyExcludeUidRule(
+                                mixingRuleClass = mixingRuleClass,
+                                mixingRuleBuilderClass = mixingRuleBuilderClass,
+                                ruleBuilder = ruleBuilder,
+                                ruleExcludeUid = ruleExcludeUid,
+                                uid = Process.myUid()
+                            ).applied
+                        } else {
+                            false
                         }
 
                         val mixingRule = mixingRuleBuilderClass.getMethod("build").invoke(ruleBuilder)
@@ -1234,6 +1233,67 @@ object RootAudioPolicyProcess {
             session.handlerThread?.quitSafely()
         } catch (_: Throwable) {
         }
+    }
+
+    private data class ExcludeUidResult(
+        val applied: Boolean,
+        val method: String = "none",
+        val detail: String = ""
+    )
+
+    private fun tryApplyExcludeUidRule(
+        mixingRuleClass: Class<*>,
+        mixingRuleBuilderClass: Class<*>,
+        ruleBuilder: Any,
+        ruleExcludeUid: Int,
+        uid: Int
+    ): ExcludeUidResult {
+        val uidObj = Integer.valueOf(uid)
+        val errors = ArrayList<String>(3)
+
+        // 1. Android 13/14+ canonical hidden API: excludeMixRule(RULE_MATCH_UID, uid)
+        try {
+            val ruleMatchUid = mixingRuleClass.getField("RULE_MATCH_UID").getInt(null)
+            val m = mixingRuleBuilderClass.getMethod(
+                "excludeMixRule",
+                Int::class.javaPrimitiveType,
+                Any::class.java
+            )
+            m.invoke(ruleBuilder, ruleMatchUid, uidObj)
+            return ExcludeUidResult(applied = true, method = "excludeMixRule")
+        } catch (t: Throwable) {
+            errors.add("excludeMixRule:${formatThrowable(t)}")
+        }
+
+        // 2. Android 10-14 hidden API: addMixRule(RULE_EXCLUDE_UID, uid)
+        try {
+            val m = mixingRuleBuilderClass.getMethod(
+                "addMixRule",
+                Int::class.javaPrimitiveType,
+                Any::class.java
+            )
+            m.invoke(ruleBuilder, ruleExcludeUid, uidObj)
+            return ExcludeUidResult(applied = true, method = "addMixRule(RULE_EXCLUDE_UID)")
+        } catch (t: Throwable) {
+            errors.add("addMixRule:${formatThrowable(t)}")
+        }
+
+        // 3. Bitmask fallback: addMixRule(RULE_MATCH_UID | 0x8000, uid)
+        try {
+            val ruleMatchUid = mixingRuleClass.getField("RULE_MATCH_UID").getInt(null)
+            val exclMask = 0x8000
+            val m = mixingRuleBuilderClass.getMethod(
+                "addMixRule",
+                Int::class.javaPrimitiveType,
+                Any::class.java
+            )
+            m.invoke(ruleBuilder, ruleMatchUid or exclMask, uidObj)
+            return ExcludeUidResult(applied = true, method = "addMixRule(MASK)")
+        } catch (t: Throwable) {
+            errors.add("mask:${formatThrowable(t)}")
+        }
+
+        return ExcludeUidResult(applied = false, detail = errors.joinToString("|"))
     }
 
     private fun emitLine(msg: String) {

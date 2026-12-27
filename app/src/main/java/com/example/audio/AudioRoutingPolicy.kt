@@ -55,6 +55,45 @@ object AudioCapturePresetPolicy {
         return list.toIntArray()
     }
 
+    /**
+     * Ordered AudioPolicy capture-preset registration attempts exclusively for the isolated Root
+     * handler (`RootAudioPolicyProcess`).
+     * - When UID exclusion is active (`uid=0` excluded), safely registers all major mic-using
+     *   capture presets so Free Fire, SIM/VoIP calls, browsers/WebRTC, and recorders all receive
+     *   injected audio without self-feedback.
+     * - When UID exclusion is unavailable, omits VOICE_RECOGNITION and UNPROCESSED so Root's
+     *   own live mic recorder never loops back into itself.
+     * Always omits CAMCORDER to prevent OEM video-mic HAL rejections.
+     */
+    fun buildRootPolicyPresetAttempts(excludeUidApplied: Boolean): List<IntArray> {
+        return if (excludeUidApplied) {
+            listOf(
+                intArrayOf(
+                    SOURCE_MIC,
+                    SOURCE_VOICE_COMMUNICATION,
+                    SOURCE_DEFAULT,
+                    SOURCE_VOICE_RECOGNITION,
+                    SOURCE_UNPROCESSED
+                ),
+                intArrayOf(
+                    SOURCE_MIC,
+                    SOURCE_VOICE_COMMUNICATION,
+                    SOURCE_DEFAULT
+                ),
+                primaryPolicyPresets()
+            )
+        } else {
+            listOf(
+                intArrayOf(
+                    SOURCE_MIC,
+                    SOURCE_VOICE_COMMUNICATION,
+                    SOURCE_DEFAULT
+                ),
+                primaryPolicyPresets()
+            )
+        }
+    }
+
     const val DEFAULT_MIX_SAMPLE_RATE = 48000
 
     /**

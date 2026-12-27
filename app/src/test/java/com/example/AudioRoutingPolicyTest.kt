@@ -368,4 +368,39 @@ class AudioRoutingPolicyTest {
             )
         )
     }
+
+    @Test
+    fun rootPolicyPresetAttempts_expandsSafelyWithExcludeUidAndOmitsCamcorder() {
+        val withExcl = AudioCapturePresetPolicy.buildRootPolicyPresetAttempts(excludeUidApplied = true)
+        assertEquals(3, withExcl.size)
+        assertArrayEquals(
+            intArrayOf(
+                AudioCapturePresetPolicy.SOURCE_MIC,
+                AudioCapturePresetPolicy.SOURCE_VOICE_COMMUNICATION,
+                AudioCapturePresetPolicy.SOURCE_DEFAULT,
+                AudioCapturePresetPolicy.SOURCE_VOICE_RECOGNITION,
+                AudioCapturePresetPolicy.SOURCE_UNPROCESSED
+            ),
+            withExcl[0]
+        )
+        withExcl.forEach { attempt ->
+            assertFalse(attempt.contains(AudioCapturePresetPolicy.SOURCE_CAMCORDER))
+        }
+
+        val withoutExcl = AudioCapturePresetPolicy.buildRootPolicyPresetAttempts(excludeUidApplied = false)
+        assertEquals(2, withoutExcl.size)
+        assertArrayEquals(
+            intArrayOf(
+                AudioCapturePresetPolicy.SOURCE_MIC,
+                AudioCapturePresetPolicy.SOURCE_VOICE_COMMUNICATION,
+                AudioCapturePresetPolicy.SOURCE_DEFAULT
+            ),
+            withoutExcl[0]
+        )
+        withoutExcl.forEach { attempt ->
+            assertFalse(attempt.contains(AudioCapturePresetPolicy.SOURCE_VOICE_RECOGNITION))
+            assertFalse(attempt.contains(AudioCapturePresetPolicy.SOURCE_UNPROCESSED))
+            assertFalse(attempt.contains(AudioCapturePresetPolicy.SOURCE_CAMCORDER))
+        }
+    }
 }
