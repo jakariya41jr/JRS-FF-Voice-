@@ -34,21 +34,20 @@ object AudioCapturePresetPolicy {
     )
 
     /**
-     * Ordered physical mic sources for dual-mode live capture ("My Voice" ON).
-     * Prefers VOICE_RECOGNITION first (consistent gain and low latency across OEM HALs), then
-     * UNPROCESSED (API 24+) as secondary. Only includes MIC / DEFAULT when UID exclusion is active
-     * so the virtual mic never feeds back into itself. Omits CAMCORDER to avoid video-mic
-     * attenuation or conflicts during Free Fire, SIM calls, and VoIP sessions.
+     * Ordered native physical hardware mic sources for dual-mode live capture ("My Voice" ON).
+     * Prefers UNPROCESSED first on API 24+ (raw hardware capture with zero OS AGC/NS/AEC),
+     * then VOICE_RECOGNITION as secondary. Only includes MIC / DEFAULT when UID exclusion is
+     * active so the virtual mic never feeds back into itself.
      */
     fun buildMicCaptureFallbackOrder(
         apiLevel: Int,
         excludeUidApplied: Boolean
     ): IntArray {
         val list = ArrayList<Int>(4)
-        list.add(SOURCE_VOICE_RECOGNITION)
         if (apiLevel >= 24) {
             list.add(SOURCE_UNPROCESSED)
         }
+        list.add(SOURCE_VOICE_RECOGNITION)
         if (excludeUidApplied) {
             list.add(SOURCE_MIC)
             list.add(SOURCE_DEFAULT)
@@ -420,5 +419,86 @@ object AudioserverVerifyParser {
         )
     }
 }
+
+/**
+ * Pure-Kotlin enforcement policy for native Root microphone capture:
+ * - Bypasses local AudioTrack(USAGE_MEDIA) ear-speaker playback and MediaPlayer fallbacks whenever
+ *   Root AudioPolicy or ALSA Loopback is active.
+ * - Encodes and mixes PCM16 directly without AGC, loudness normalization, or dynamic limiting.
+ */
+object DirectUplinkPolicy {
+    fun shouldBypassLocalMonitorTrack(
+        backendType: AudioBackendType,
+        injectionMode: InjectionMode,
+        isRecoveringRoot: Boolean
+    ): Boolean {
+        if (injectionMode == InjectionMode.ACTIVE_ALSA_LOOPBACK) return true
+        if (backendType == AudioBackendType.ROOT) {
+            return injectionMode == InjectionMode.ACTIVE_AUDIOPOLICY ||
+                injectionMode == InjectionMode.STARTING ||
+                isRecoveringRoot
+        }
+        return false
+    }
+
+    fun shouldDisallowMediaPlayerFallback(
+        backendType: AudioBackendType,
+        injectionMode: InjectionMode,
+        userRequestedInjection: Boolean,
+        isShizukuPreference: Boolean
+    ): Boolean {
+        if (injectionMode == InjectionMode.ACTIVE_ALSA_LOOPBACK) return true
+        if (backendType == AudioBackendType.ROOT &&
+            (injectionMode == InjectionMode.ACTIVE_AUDIOPOLICY || injectionMode == InjectionMode.STARTING)
+        ) {
+            return true
+        }
+        return userRequestedInjection && !isShizukuPreference
+    }
+
+    fun encodeDirectPcm16LittleEndian(
+        samples: ShortArray,
+        offset: Int,
+        count: Int,
+        volumeGain: Float
+    ): ByteArray {
+        val safeOffset = offset.coerceIn(0, samples.size)
+        val safeCount = count.coerceIn(0, samples.size - safeOffset)
+        val out = ByteArray(safeCount * 2)
+        if (safeCount <= 0) return out
+        val gain = volumeGain.coerceIn(0f, 1.5f)
+        val unity = gain in 0.999f..1.001f
+
+        var outIdx = 0
+        for (i in 0 until safeCount) {
+            val s = samples[safeOffset + i]
+            val scaled = if (unity) {
+                s.toInt()
+            } else {
+                kotlin.math.round(s.toFloat() * gain).toInt().coerceIn(-32768, 32767)
+            }
+            out[outIdx++] = (scaled and 0xFF).toByte()
+            out[outIdx++] = ((scaled ushr 8) and 0xFF).toByte()
+        }
+        return out
+    }
+
+    fun mixLinearDirect(
+        clipSamples: ShortArray,
+        clipCount: Int,
+        micSamples: ShortArray,
+        micCount: Int,
+        outSamples: ShortArray
+    ): Int {
+        val outCount = minOf(maxOf(clipCount, micCount), outSamples.size)
+        for (i in 0 until outCount) {
+            val c = if (i < clipCount) clipSamples[i].toInt() else 0
+            val m = if (i < micCount) micSamples[i].toInt() else 0
+            outSamples[i] = (c + m).coerceIn(-32768, 32767).toShort()
+        }
+        return outCount
+    }
+}
+
 
 

@@ -341,7 +341,11 @@ class RootChecker(
     private fun probeAudioRoutingCapabilitiesInternal(): RootAudioCapabilities {
         val suBin = resolvedSuPath ?: resolveSuBinary().also { resolvedSuPath = it } ?: "su"
         val pkg = context?.packageName ?: "com.jrs.ffvoice"
-        executeSuCommand("appops set $pkg MODIFY_AUDIO_SETTINGS allow 2>/dev/null; true")
+        executeSuCommand(
+            "appops set $pkg RECORD_AUDIO allow 2>/dev/null; " +
+                "appops set $pkg MODIFY_AUDIO_SETTINGS allow 2>/dev/null; " +
+                "appops set $pkg MODIFY_AUDIO_ROUTING allow 2>/dev/null; true"
+        )
 
         // Environment health checks: SELinux, /dev/binder, and AudioService registration
         val selinuxRaw = executeSuCommand("getenforce 2>/dev/null || cat /sys/fs/selinux/enforce 2>/dev/null").second
