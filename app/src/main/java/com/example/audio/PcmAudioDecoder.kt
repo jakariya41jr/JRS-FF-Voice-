@@ -34,6 +34,20 @@ object PcmLimiterMath {
     fun dbToLinear(db: Float): Float = 10f.pow(db / 20f)
 
     /**
+     * Soft peak limiter returning a value in [-1f, 1f] using smooth tanh saturation above [threshold].
+     * Preserves full-bandwidth low-frequency music and non-speech audio without hard clipping.
+     */
+    fun softLimitNormalized(normalized: Float, threshold: Float = 0.85f): Float {
+        val safeThresh = threshold.coerceIn(0.5f, 0.98f)
+        val headroom = 1f - safeThresh
+        val mag = abs(normalized)
+        if (mag <= safeThresh) return normalized
+        val sign = if (normalized >= 0f) 1f else -1f
+        val excess = (mag - safeThresh) / headroom
+        return sign * (safeThresh + headroom * tanh(excess.toDouble()).toFloat())
+    }
+
+    /**
      * Soft peak limiter using smooth tanh saturation above -1.5 dBFS (~0.841)
      * so clips stay consistent without harsh digital clipping.
      */
@@ -42,17 +56,9 @@ object PcmLimiterMath {
         sampleCount: Int,
         linearGain: Float
     ) {
-        val threshold = 0.84f
-        val headroom = 1f - threshold
         for (i in 0 until sampleCount) {
             val normalized = (samples[i].toFloat() / 32768f) * linearGain
-            val limited = if (abs(normalized) <= threshold) {
-                normalized
-            } else {
-                val sign = if (normalized >= 0f) 1f else -1f
-                val excess = (abs(normalized) - threshold) / headroom
-                sign * (threshold + headroom * tanh(excess.toDouble()).toFloat())
-            }
+            val limited = softLimitNormalized(normalized, threshold = 0.84f)
             val scaled = (limited * 32767f).roundToInt().coerceIn(-32768, 32767)
             samples[i] = scaled.toShort()
         }

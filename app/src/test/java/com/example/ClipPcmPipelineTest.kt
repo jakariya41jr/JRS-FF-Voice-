@@ -145,4 +145,16 @@ class ClipPcmPipelineTest {
         assertEquals(0.toShort(), padded[padded.size - 1])
         assertEquals(12000.toShort(), padded[expectedLead + tone.size / 2])
     }
+
+    @Test
+    fun softLimitNormalized_passesLinearBelowThresholdAndLimitsPeaksSmoothly() {
+        assertEquals(0.4f, com.example.audio.PcmLimiterMath.softLimitNormalized(0.4f, 0.85f), 1e-5f)
+        assertEquals(-0.75f, com.example.audio.PcmLimiterMath.softLimitNormalized(-0.75f, 0.85f), 1e-5f)
+
+        val loudPos = com.example.audio.PcmLimiterMath.softLimitNormalized(1.5f, 0.85f)
+        val loudNeg = com.example.audio.PcmLimiterMath.softLimitNormalized(-1.5f, 0.85f)
+        assertTrue("Expected positive peak smoothly compressed below 1.0, got $loudPos", loudPos > 0.86f && loudPos < 1.0f)
+        assertEquals(-loudPos, loudNeg, 1e-5f)
+        assertTrue("Expected higher input to stay strictly higher before saturation", com.example.audio.PcmLimiterMath.softLimitNormalized(1.2f, 0.85f) < loudPos)
+    }
 }

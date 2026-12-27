@@ -234,11 +234,11 @@ class KeepAliveService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        // Keep foreground Keep-Alive service and active audio injection session alive across Recents dismissal.
-        DiagnosticLogger.info("KEEPALIVE", "Task removed from Recents — preserving active session & Keep-Alive service")
-        serviceScope.launch {
-            runRecoveryCheck(reason = "TaskRemoved", forceShizukuRebind = true)
-        }
+        // Strictly stop Keep-Alive, floating overlay, and Root AudioPolicy/app_process on Recents dismissal.
+        DiagnosticLogger.info("KEEPALIVE", "Task removed from Recents — stopping Keep-Alive & invalidating session")
+        val container = (application as? JrsVoiceApp)?.container
+        container?.invalidateSessionForRecentsDismissal("KeepAliveService.onTaskRemoved")
+        stopSelf()
         super.onTaskRemoved(rootIntent)
     }
 

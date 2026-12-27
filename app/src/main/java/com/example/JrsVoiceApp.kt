@@ -80,17 +80,27 @@ class AppContainer(private val app: Application) {
     }
 
     /**
-     * Immediately locks session auth state on Recents dismissal (even if Keep-Alive is ON),
-     * while preserving saved battery/overlay/notification preferences, .jrsff packs, and key.
+     * Immediately locks session auth state and cleanly stops KeepAliveService, FloatingOverlayService,
+     * and Root/Shizuku AudioPolicy processes on Recents dismissal so the app does not linger in the
+     * background and reopening always requires a fresh login.
      */
     fun invalidateSessionForRecentsDismissal(source: String) {
-        DiagnosticLogger.info(
-            "AUTH",
-            "Recents dismissal detected ($source) — invalidating active session; login required on next open."
-        )
+        val hadActiveOrRunning = authGuard.hasValidAccess() ||
+            !prefs.requireReauthOnNextOpen ||
+            soundEngine.activeBackendType != com.example.audio.AudioBackendType.SPEAKER ||
+            com.example.system.KeepAliveService.isRunning.value
+
+        prefs.requireReauthOnNextOpen = true
         sessionManager.invalidateForTaskRemoved()
+        if (hadActiveOrRunning) {
+            DiagnosticLogger.info(
+                "AUTH",
+                "Recents dismissal detected ($source) — stopping KeepAliveService, overlay, and audio injection; login required on next open."
+            )
+        }
         ttsController.stopSpeaking()
-        soundEngine.shutdown()
+        soundEngine.shutdown(waitForStopMs = if (hadActiveOrRunning) 900L else 0L)
+        com.example.system.KeepAliveService.stop(app)
         runCatching {
             app.stopService(Intent(app, FloatingOverlayService::class.java))
         }

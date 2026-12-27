@@ -221,9 +221,11 @@ class FloatingOverlayService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        // Preserve active overlay and audio injection session when app is dismissed from Recents.
-        DiagnosticLogger.info("OVERLAY", "Task removed from Recents — keeping overlay & active session alive")
-        (application as? JrsVoiceApp)?.container?.soundEngine?.ensureActiveInjectionAttached("overlay_task_removed")
+        // Strictly stop overlay, Keep-Alive, and Root AudioPolicy/app_process on Recents dismissal.
+        DiagnosticLogger.info("OVERLAY", "Task removed from Recents — stopping overlay & invalidating session")
+        val container = (application as? JrsVoiceApp)?.container
+        container?.invalidateSessionForRecentsDismissal("FloatingOverlayService.onTaskRemoved")
+        stopSelf()
         super.onTaskRemoved(rootIntent)
     }
 

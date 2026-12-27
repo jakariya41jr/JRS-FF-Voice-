@@ -1692,6 +1692,12 @@ class SoundEngine(
         var nextFrameDeadlineNs = System.nanoTime()
         val chunkDurationNs = ((chunkSamples / targetChannels.coerceAtLeast(1)).toLong() * 1_000_000_000L) /
             targetRate.coerceAtLeast(1)
+        val prebufferSamples = ClipPcmFormatter.durationSamples(
+            targetRate,
+            targetChannels,
+            ClipPcmFormatter.PREBUFFER_DURATION_MS
+        )
+        var sentSamples = 0L
         try {
             while (offset < paddedSamples.size && !cancelled.get() && playbackGeneration.get() == generation) {
                 if (chunkCounter % 25 == 0 && !accessGateCheck()) {
@@ -1713,14 +1719,23 @@ class SoundEngine(
                     } else {
                         paddedSamples.copyOfRange(offset, offset + take)
                     }
-                    activeEngine.sendPcm(
-                        samples = chunk,
-                        sampleCount = take,
-                        srcSampleRate = targetRate,
-                        srcChannels = targetChannels,
-                        myVoiceEnabled = _myVoiceEnabled.value,
-                        volumeGain = volScalar
-                    )
+                    if (targetChannels == 1) {
+                        activeEngine.sendPcmPrepared(
+                            monoSamples = chunk,
+                            sampleCount = take,
+                            myVoiceEnabled = _myVoiceEnabled.value,
+                            volumeGain = volScalar
+                        )
+                    } else {
+                        activeEngine.sendPcm(
+                            samples = chunk,
+                            sampleCount = take,
+                            srcSampleRate = targetRate,
+                            srcChannels = targetChannels,
+                            myVoiceEnabled = _myVoiceEnabled.value,
+                            volumeGain = volScalar
+                        )
+                    }
                 }
 
                 localTrack.setVolume(volScalar)
@@ -1737,23 +1752,29 @@ class SoundEngine(
                 }
                 if (!elevatedUplinkActive && written <= 0) break
                 offset += take
+                sentSamples += take
                 totalWrittenFrames += (written / targetChannels.coerceAtLeast(1))
 
                 if (playbackGeneration.get() == generation && paddedSamples.isNotEmpty()) {
                     _playbackProgress.value = (offset.toFloat() / paddedSamples.size.toFloat()).coerceIn(0f, 1f)
                 }
 
+                // Prime 160ms pre-buffer cushion before engaging steady 20ms pacing so TTS never stutters or drops.
                 if (elevatedUplinkActive) {
-                    nextFrameDeadlineNs += chunkDurationNs
-                    val sleepNs = nextFrameDeadlineNs - System.nanoTime()
-                    if (sleepNs > 1_000_000L) {
-                        try {
-                            Thread.sleep(sleepNs / 1_000_000L, (sleepNs % 1_000_000L).toInt())
-                        } catch (_: InterruptedException) {
-                            break
-                        }
-                    } else if (sleepNs < -chunkDurationNs * 3L) {
+                    if (sentSamples <= prebufferSamples.toLong()) {
                         nextFrameDeadlineNs = System.nanoTime()
+                    } else {
+                        nextFrameDeadlineNs += chunkDurationNs
+                        val sleepNs = nextFrameDeadlineNs - System.nanoTime()
+                        if (sleepNs > 1_000_000L) {
+                            try {
+                                Thread.sleep(sleepNs / 1_000_000L, (sleepNs % 1_000_000L).toInt())
+                            } catch (_: InterruptedException) {
+                                break
+                            }
+                        } else if (sleepNs < -chunkDurationNs * 3L) {
+                            nextFrameDeadlineNs = System.nanoTime()
+                        }
                     }
                 }
             }
@@ -2068,7 +2089,7 @@ class SoundEngine(
      * Full teardown when overlay stops or app exits: unregisters AudioPolicy cleanly
      * and restores normal mic/audio state so phone calls work normally.
      */
-    fun shutdown() {
+    fun shutdown(waitForStopMs: Long = 0L) {
         userRequestedInjection.set(false)
         playbackGeneration.incrementAndGet()
         injectionGeneration.incrementAndGet()
@@ -2087,15 +2108,35 @@ class SoundEngine(
             diagnosticReason = null
         )
         updateRouteState()
-        engineScope.launch(Dispatchers.IO) {
-            rootEngine.stop()
-            rootEngine.resetStaleState()
-            shizukuEngine.stop()
-            shizukuEngine.resetStaleState()
-            speakerEngine.stop()
-            stopLoopbackProcessOnly()
-            rootChecker.restoreHardwareMicCleanly()
-            restoreNormalAudioState()
+
+        val teardownWork = Runnable {
+            runCatching { rootEngine.stop() }
+            runCatching { rootEngine.resetStaleState() }
+            runCatching { shizukuEngine.stop() }
+            runCatching { shizukuEngine.resetStaleState() }
+            runCatching { speakerEngine.stop() }
+            runCatching { stopLoopbackProcessOnly() }
+            runCatching {
+                kotlinx.coroutines.runBlocking {
+                    rootChecker.restoreHardwareMicCleanly()
+                }
+            }
+            runCatching { restoreNormalAudioState() }
+        }
+
+        if (waitForStopMs > 0L) {
+            val worker = Thread(teardownWork, "JrsCleanShutdown").apply {
+                isDaemon = true
+                start()
+            }
+            try {
+                worker.join(waitForStopMs.coerceAtMost(2000L))
+            } catch (_: InterruptedException) {
+            }
+        } else {
+            engineScope.launch(Dispatchers.IO) {
+                teardownWork.run()
+            }
         }
     }
 

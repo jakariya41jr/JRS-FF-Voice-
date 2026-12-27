@@ -337,7 +337,9 @@ class RootAudioInjectorClient(context: android.content.Context? = null) {
             val byteLen = chunkCount * 2
             val bb = ByteBuffer.allocate(byteLen).order(ByteOrder.LITTLE_ENDIAN)
             for (i in 0 until chunkCount) {
-                val s = (monoSamples[offset + i].toFloat() * clampedGain)
+                val normalized = (monoSamples[offset + i].toFloat() / 32768f) * clampedGain
+                val limited = PcmLimiterMath.softLimitNormalized(normalized, threshold = 0.85f)
+                val s = (limited * 32767f)
                     .roundToInt()
                     .coerceIn(-32768, 32767)
                     .toShort()
@@ -394,7 +396,9 @@ class RootAudioInjectorClient(context: android.content.Context? = null) {
     private fun shouldForwardDiagLog(msg: String): Boolean {
         return msg.startsWith("PolicyPresets=") ||
             msg.startsWith("MicCapture") ||
+            msg.startsWith("MicWarmupFilled") ||
             msg.startsWith("MicHandoffRecover") ||
+            msg.startsWith("ExcludeUidSkip") ||
             msg.startsWith("VirtualMicWrite") ||
             msg.startsWith("PcmPumpError") ||
             msg.startsWith("Config ")

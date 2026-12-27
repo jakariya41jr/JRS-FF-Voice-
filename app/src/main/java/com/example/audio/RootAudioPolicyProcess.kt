@@ -739,7 +739,7 @@ object RootAudioPolicyProcess {
         }
 
         val frameSamples = (session.sampleRate / 50).coerceAtLeast(320) // 20ms frame
-        val prebufferTarget = (session.sampleRate / 10).coerceAtLeast(frameSamples * 3) // 100ms cushion
+        val prebufferTarget = (frameSamples * 3).coerceAtLeast(960) // 60ms smooth-start cushion (fast & stutter-free)
         val micPrebufferTarget = frameSamples * 2 // 40ms low-latency live mic jitter cushion
         val clipFrame = ShortArray(frameSamples)
         val micFrame = ShortArray(frameSamples)
@@ -782,12 +782,12 @@ object RootAudioPolicyProcess {
                             totalSamples = frameSamples,
                             countAsUnderrun = true
                         )
-                        // Exit active clip state only after sustained dry frames (~120ms) so minor jitter
-                        // or quiet pauses between words never trigger repeated 100ms prebuffer stalls.
+                        // Exit active clip state only after sustained dry frames (~200ms) so minor jitter
+                        // or quiet pauses in music/laughs never trigger repeated prebuffer stalls.
                         val hasTailEnergy = clipFrame.any { it != 0.toShort() }
                         if (!hasTailEnergy) {
                             dryFrames++
-                            if (dryFrames >= 6) {
+                            if (dryFrames >= 10) {
                                 clipActive = false
                                 dryFrames = 0
                                 prebufferWaitStartMs = 0L
@@ -893,27 +893,30 @@ object RootAudioPolicyProcess {
                     micGuardrail.reset()
                 }
 
+                // Full-bandwidth 48 kHz output with smooth tanh soft-limiting (zero HPF, noise gate, or VAD muting)
+                // so bass-heavy music, enemy laughs, TTS, and live My Voice never clip or drop out.
                 when {
                     clipCount > 0 && micCount > 0 -> {
                         for (i in 0 until frameSamples) {
                             val c = clipFrame[i].toFloat() / 32768f
                             val m = micFrame[i].toFloat() / 32768f
-                            val sum = c + m
-                            val limited = if (abs(sum) <= 0.85f) {
-                                sum
-                            } else {
-                                val sign = if (sum >= 0f) 1f else -1f
-                                val excess = (abs(sum) - 0.85f) / 0.15f
-                                sign * (0.85f + 0.15f * tanh(excess.toDouble()).toFloat())
-                            }
+                            val limited = PcmLimiterMath.softLimitNormalized(c + m, threshold = 0.85f)
                             mixFrame[i] = (limited * 32767f).roundToInt().coerceIn(-32768, 32767).toShort()
                         }
                         writeAllBlocking(session.virtualMicTrack, mixFrame, frameSamples, running)
                     }
                     clipCount > 0 -> {
+                        for (i in 0 until frameSamples) {
+                            val limited = PcmLimiterMath.softLimitNormalized(clipFrame[i].toFloat() / 32768f, threshold = 0.88f)
+                            clipFrame[i] = (limited * 32767f).roundToInt().coerceIn(-32768, 32767).toShort()
+                        }
                         writeAllBlocking(session.virtualMicTrack, clipFrame, frameSamples, running)
                     }
                     micCount > 0 -> {
+                        for (i in 0 until frameSamples) {
+                            val limited = PcmLimiterMath.softLimitNormalized(micFrame[i].toFloat() / 32768f, threshold = 0.88f)
+                            micFrame[i] = (limited * 32767f).roundToInt().coerceIn(-32768, 32767).toShort()
+                        }
                         writeAllBlocking(session.virtualMicTrack, micFrame, frameSamples, running)
                     }
                     else -> {
