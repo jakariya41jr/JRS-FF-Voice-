@@ -1602,6 +1602,96 @@ class ExampleUnitTest {
         assertEquals("Stopped", stopped.serviceStatusLabel)
         assertEquals("Service Stopped", stopped.permissionStatusLabel)
     }
+
+    @Test
+    fun `widevine device token persists across android id changes and separates same model devices`() {
+        val ops = TestSecurityCoreOps()
+        val phoneAWidevineBytes = byteArrayOf(
+            0x01, 0x23, 0x45, 0x67, 0x89.toByte(), 0xAB.toByte(), 0xCD.toByte(), 0xEF.toByte(),
+            0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80.toByte()
+        )
+        val phoneBWidevineBytes = byteArrayOf(
+            0xFE.toByte(), 0xDC.toByte(), 0xBA.toByte(), 0x98.toByte(), 0x76, 0x54, 0x32, 0x10,
+            0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80.toByte()
+        )
+
+        val phoneAHex = com.example.auth.DeviceFingerprint.toValidWidevineHex(phoneAWidevineBytes)
+        val phoneBHex = com.example.auth.DeviceFingerprint.toValidWidevineHex(phoneBWidevineBytes)
+        assertEquals("0123456789abcdef1020304050607080", phoneAHex)
+
+        // Invalid Widevine outputs must return null so caller falls back to ANDROID_ID.
+        assertNull(com.example.auth.DeviceFingerprint.toValidWidevineHex(null))
+        assertNull(com.example.auth.DeviceFingerprint.toValidWidevineHex(byteArrayOf()))
+        assertNull(com.example.auth.DeviceFingerprint.toValidWidevineHex(byteArrayOf(1, 2, 3, 4)))
+        assertNull(com.example.auth.DeviceFingerprint.toValidWidevineHex(ByteArray(16) { 0 }))
+
+        // Same phone after uninstall/reinstall with a DIFFERENT ANDROID_ID -> identical token & hash.
+        val tokenBeforeReinstall = com.example.auth.DeviceFingerprint.resolveStableUniqueToken(
+            widevineIdHex = phoneAHex,
+            androidId = "1111222233334444"
+        )
+        val tokenAfterReinstall = com.example.auth.DeviceFingerprint.resolveStableUniqueToken(
+            widevineIdHex = phoneAHex?.uppercase(),
+            androidId = "9999888877776666"
+        )
+        assertEquals(tokenBeforeReinstall, tokenAfterReinstall)
+        assertTrue(tokenBeforeReinstall!!.startsWith("wdv:"))
+
+        val hashBeforeReinstall = com.example.auth.DeviceFingerprint.computeHardwareHash(
+            board = "kona",
+            brand = "Redmi",
+            device = "alioth",
+            hardware = "qcom",
+            model = "M2012K11AG",
+            manufacturer = "Xiaomi",
+            androidId = tokenBeforeReinstall,
+            ops = ops
+        )
+        val hashAfterReinstall = com.example.auth.DeviceFingerprint.computeHardwareHash(
+            board = "kona",
+            brand = "Redmi",
+            device = "alioth",
+            hardware = "qcom",
+            model = "M2012K11AG",
+            manufacturer = "Xiaomi",
+            androidId = tokenAfterReinstall,
+            ops = ops
+        )
+        assertEquals(hashBeforeReinstall, hashAfterReinstall)
+
+        // Two distinct physical phones of the SAME model must still produce different hashes.
+        val phoneBToken = com.example.auth.DeviceFingerprint.resolveStableUniqueToken(
+            widevineIdHex = phoneBHex,
+            androidId = "1111222233334444"
+        )
+        val phoneBHash = com.example.auth.DeviceFingerprint.computeHardwareHash(
+            board = "kona",
+            brand = "Redmi",
+            device = "alioth",
+            hardware = "qcom",
+            model = "M2012K11AG",
+            manufacturer = "Xiaomi",
+            androidId = phoneBToken,
+            ops = ops
+        )
+        assertFalse(hashBeforeReinstall == phoneBHash)
+
+        // When Widevine is unavailable or malformed, fallback cleanly to ANDROID_ID.
+        assertEquals(
+            "fallback_aid_1234",
+            com.example.auth.DeviceFingerprint.resolveStableUniqueToken(
+                widevineIdHex = "0000000000000000",
+                androidId = "fallback_aid_1234"
+            )
+        )
+        assertEquals(
+            "fallback_aid_1234",
+            com.example.auth.DeviceFingerprint.resolveStableUniqueToken(
+                widevineIdHex = null,
+                androidId = "fallback_aid_1234"
+            )
+        )
+    }
 }
 
 

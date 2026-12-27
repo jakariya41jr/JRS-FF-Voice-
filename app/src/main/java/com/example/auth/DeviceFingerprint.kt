@@ -2,23 +2,86 @@ package com.example.auth
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.media.MediaDrm
 import android.os.Build
 import android.provider.Settings
 import com.example.security.NativeSecurityBridge
 import com.example.security.SecurityCoreOps
 import java.util.Locale
+import java.util.UUID
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
 /**
  * Thin Kotlin wrapper that delegates hardware fingerprint normalization and
  * SHA-256 hashing to the native C++ library (`libjrs_core.so`), with a deterministic
- * app-scoped HMAC-SHA256 fallback so a valid key is never rejected after Clear Data.
+ * app-scoped HMAC-SHA256 fallback.
+ *
+ * Uses Widevine `MediaDrm.PROPERTY_DEVICE_UNIQUE_ID` as the primary per-device token
+ * so the hash stays identical across Clear Data, uninstall/reinstall, and APK
+ * signing-key changes while still separating two physical phones of the same model.
+ * Falls back to `Settings.Secure.ANDROID_ID` only when Widevine ID is unavailable
+ * (e.g., stripped custom ROMs or emulators).
  *
  * Security rule: NEVER display this hash in UI, Toasts, Snackbars, or Logcat.
  */
 object DeviceFingerprint {
     private const val FALLBACK_HMAC_KEY = "com.jrs.ffvoice::stable-device-id-v1"
+    private const val MIN_WIDEVINE_BYTES = 8
+    private const val WIDEVINE_PREFIX = "wdv:"
+
+    // Widevine DRM scheme UUID: edef8ba9-79d6-4ace-a3c8-27dcd51d21ed
+    private val WIDEVINE_UUID = UUID(-0x121074568629b532L, -0x5c37d8232ae2de13L)
+
+    internal fun toValidWidevineHex(bytes: ByteArray?): String? {
+        if (bytes == null || bytes.size < MIN_WIDEVINE_BYTES) return null
+        if (bytes.all { it == 0.toByte() }) return null
+        return buildString(bytes.size * 2) {
+            for (b in bytes) {
+                val hex = (b.toInt() and 0xFF).toString(16)
+                if (hex.length == 1) append('0')
+                append(hex)
+            }
+        }
+    }
+
+    internal fun resolveStableUniqueToken(
+        widevineIdHex: String?,
+        androidId: String?
+    ): String? {
+        val cleanWdv = widevineIdHex?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        val isValidWdv = cleanWdv.length >= MIN_WIDEVINE_BYTES * 2 &&
+            cleanWdv.all { it in '0'..'9' || it in 'a'..'f' } &&
+            cleanWdv.any { it != '0' }
+        if (isValidWdv) {
+            return "$WIDEVINE_PREFIX$cleanWdv"
+        }
+        return androidId
+    }
+
+    private fun readWidevineDeviceUniqueIdHex(): String? {
+        var mediaDrm: MediaDrm? = null
+        return try {
+            mediaDrm = MediaDrm(WIDEVINE_UUID)
+            val bytes = mediaDrm.getPropertyByteArray(MediaDrm.PROPERTY_DEVICE_UNIQUE_ID)
+            toValidWidevineHex(bytes)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            try {
+                if (mediaDrm != null) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        mediaDrm.close()
+                    } else {
+                        @Suppress("DEPRECATION")
+                        mediaDrm.release()
+                    }
+                }
+            } catch (_: Throwable) {
+                // Ignore DRM close errors.
+            }
+        }
+    }
 
     fun computeFallbackHmacDeviceId(
         board: String?,
@@ -93,9 +156,18 @@ object DeviceFingerprint {
         context: Context,
         ops: SecurityCoreOps = NativeSecurityBridge
     ): String {
-        val androidId = runCatching {
-            Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID)
-        }.getOrNull()
+        val widevineHex = readWidevineDeviceUniqueIdHex()
+        val androidId = if (widevineHex == null) {
+            runCatching {
+                Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID)
+            }.getOrNull()
+        } else {
+            null
+        }
+        val stableToken = resolveStableUniqueToken(
+            widevineIdHex = widevineHex,
+            androidId = androidId
+        )
 
         return computeHardwareHash(
             board = Build.BOARD,
@@ -104,7 +176,7 @@ object DeviceFingerprint {
             hardware = Build.HARDWARE,
             model = Build.MODEL,
             manufacturer = Build.MANUFACTURER,
-            androidId = androidId,
+            androidId = stableToken,
             ops = ops
         )
     }
