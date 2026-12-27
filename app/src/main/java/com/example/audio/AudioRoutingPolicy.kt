@@ -13,6 +13,7 @@ object AudioCapturePresetPolicy {
     const val SOURCE_VOICE_RECOGNITION = 6
     const val SOURCE_VOICE_COMMUNICATION = 7
     const val SOURCE_UNPROCESSED = 9
+    const val SOURCE_VOICE_PERFORMANCE = 10
 
     /**
      * Untouched baseline presets used for Free Fire game audio & cellular/SIM/VoIP calls.
@@ -77,7 +78,16 @@ object AudioCapturePresetPolicy {
      */
     fun buildRootPolicyPresetAttempts(excludeUidApplied: Boolean): List<IntArray> {
         // Keep parameter for caller/attempt-spec parity; both UID-isolated and preferred-device-isolated
-        // Root paths enforce all 5 global capture presets first.
+        // Root paths enforce all 5 global capture presets (+ VOICE_PERFORMANCE & DEFAULT) first.
+        val allWithPerfAndDefault = intArrayOf(
+            SOURCE_MIC,
+            SOURCE_VOICE_COMMUNICATION,
+            SOURCE_CAMCORDER,
+            SOURCE_VOICE_RECOGNITION,
+            SOURCE_UNPROCESSED,
+            SOURCE_VOICE_PERFORMANCE,
+            SOURCE_DEFAULT
+        )
         val allFiveWithDefault = intArrayOf(
             SOURCE_MIC,
             SOURCE_VOICE_COMMUNICATION,
@@ -87,6 +97,7 @@ object AudioCapturePresetPolicy {
             SOURCE_DEFAULT
         )
         return listOf(
+            allWithPerfAndDefault,
             allFiveWithDefault,
             globalRootPolicyPresets(),
             intArrayOf(
@@ -130,6 +141,7 @@ object AudioCapturePresetPolicy {
         SOURCE_VOICE_RECOGNITION -> "VOICE_RECOGNITION"
         SOURCE_VOICE_COMMUNICATION -> "VOICE_COMMUNICATION"
         SOURCE_UNPROCESSED -> "UNPROCESSED"
+        SOURCE_VOICE_PERFORMANCE -> "VOICE_PERFORMANCE"
         else -> "SOURCE($source)"
     }
 
@@ -239,7 +251,8 @@ object AudioCaptureAttachmentPolicy {
             source == AudioCapturePresetPolicy.SOURCE_VOICE_COMMUNICATION ||
             source == AudioCapturePresetPolicy.SOURCE_CAMCORDER ||
             source == AudioCapturePresetPolicy.SOURCE_VOICE_RECOGNITION ||
-            source == AudioCapturePresetPolicy.SOURCE_UNPROCESSED
+            source == AudioCapturePresetPolicy.SOURCE_UNPROCESSED ||
+            source == AudioCapturePresetPolicy.SOURCE_VOICE_PERFORMANCE
     }
 
     fun hasRoutableCaptureSession(activeSources: IntArray): Boolean {

@@ -84,6 +84,7 @@ class AudioRoutingPolicyTest {
         assertEquals("VOICE_RECOGNITION", AudioCapturePresetPolicy.sourceName(AudioCapturePresetPolicy.SOURCE_VOICE_RECOGNITION))
         assertEquals("VOICE_COMMUNICATION", AudioCapturePresetPolicy.sourceName(AudioCapturePresetPolicy.SOURCE_VOICE_COMMUNICATION))
         assertEquals("UNPROCESSED", AudioCapturePresetPolicy.sourceName(AudioCapturePresetPolicy.SOURCE_UNPROCESSED))
+        assertEquals("VOICE_PERFORMANCE", AudioCapturePresetPolicy.sourceName(AudioCapturePresetPolicy.SOURCE_VOICE_PERFORMANCE))
         assertEquals("SOURCE(99)", AudioCapturePresetPolicy.sourceName(99))
 
         assertEquals(
@@ -254,6 +255,7 @@ class AudioRoutingPolicyTest {
         assertTrue(AudioCaptureAttachmentPolicy.isRoutableCaptureSource(AudioCapturePresetPolicy.SOURCE_CAMCORDER))
         assertTrue(AudioCaptureAttachmentPolicy.isRoutableCaptureSource(AudioCapturePresetPolicy.SOURCE_VOICE_RECOGNITION))
         assertTrue(AudioCaptureAttachmentPolicy.isRoutableCaptureSource(AudioCapturePresetPolicy.SOURCE_UNPROCESSED))
+        assertTrue(AudioCaptureAttachmentPolicy.isRoutableCaptureSource(AudioCapturePresetPolicy.SOURCE_VOICE_PERFORMANCE))
         assertFalse(AudioCaptureAttachmentPolicy.isRoutableCaptureSource(AudioCapturePresetPolicy.SOURCE_DEFAULT))
 
         assertTrue(AudioCaptureAttachmentPolicy.shouldWaitForCaptureSession(isElevatedActive = true, activeSources = intArrayOf()))
@@ -262,6 +264,7 @@ class AudioRoutingPolicyTest {
         assertFalse(AudioCaptureAttachmentPolicy.shouldWaitForCaptureSession(isElevatedActive = true, activeSources = intArrayOf(AudioCapturePresetPolicy.SOURCE_VOICE_COMMUNICATION)))
         assertFalse(AudioCaptureAttachmentPolicy.shouldWaitForCaptureSession(isElevatedActive = true, activeSources = intArrayOf(AudioCapturePresetPolicy.SOURCE_VOICE_RECOGNITION)))
         assertFalse(AudioCaptureAttachmentPolicy.shouldWaitForCaptureSession(isElevatedActive = true, activeSources = intArrayOf(AudioCapturePresetPolicy.SOURCE_UNPROCESSED)))
+        assertFalse(AudioCaptureAttachmentPolicy.shouldWaitForCaptureSession(isElevatedActive = true, activeSources = intArrayOf(AudioCapturePresetPolicy.SOURCE_VOICE_PERFORMANCE)))
         assertFalse(AudioCaptureAttachmentPolicy.shouldWaitForCaptureSession(isElevatedActive = false, activeSources = intArrayOf()))
     }
 
@@ -394,18 +397,29 @@ class AudioRoutingPolicyTest {
             AudioCapturePresetPolicy.SOURCE_CAMCORDER,
             AudioCapturePresetPolicy.SOURCE_VOICE_RECOGNITION,
             AudioCapturePresetPolicy.SOURCE_UNPROCESSED,
+            AudioCapturePresetPolicy.SOURCE_VOICE_PERFORMANCE,
+            AudioCapturePresetPolicy.SOURCE_DEFAULT
+        )
+        val expectedFiveWithDefault = intArrayOf(
+            AudioCapturePresetPolicy.SOURCE_MIC,
+            AudioCapturePresetPolicy.SOURCE_VOICE_COMMUNICATION,
+            AudioCapturePresetPolicy.SOURCE_CAMCORDER,
+            AudioCapturePresetPolicy.SOURCE_VOICE_RECOGNITION,
+            AudioCapturePresetPolicy.SOURCE_UNPROCESSED,
             AudioCapturePresetPolicy.SOURCE_DEFAULT
         )
 
         val withExcl = AudioCapturePresetPolicy.buildRootPolicyPresetAttempts(excludeUidApplied = true)
-        assertEquals(5, withExcl.size)
+        assertEquals(6, withExcl.size)
         assertArrayEquals(expectedTopAttempt, withExcl[0])
-        assertArrayEquals(AudioCapturePresetPolicy.globalRootPolicyPresets(), withExcl[1])
+        assertArrayEquals(expectedFiveWithDefault, withExcl[1])
+        assertArrayEquals(AudioCapturePresetPolicy.globalRootPolicyPresets(), withExcl[2])
 
         val withoutExcl = AudioCapturePresetPolicy.buildRootPolicyPresetAttempts(excludeUidApplied = false)
-        assertEquals(5, withoutExcl.size)
+        assertEquals(6, withoutExcl.size)
         assertArrayEquals(expectedTopAttempt, withoutExcl[0])
-        assertArrayEquals(AudioCapturePresetPolicy.globalRootPolicyPresets(), withoutExcl[1])
+        assertArrayEquals(expectedFiveWithDefault, withoutExcl[1])
+        assertArrayEquals(AudioCapturePresetPolicy.globalRootPolicyPresets(), withoutExcl[2])
     }
 
     @Test
@@ -434,14 +448,15 @@ class AudioRoutingPolicyTest {
     @Test
     fun rootPolicyDiagnostics_buildsCompatibleGlobalMixAfterExcludeUid() {
         val plan = com.example.audio.RootPolicyDiagnostics.buildMixRuleAttempts(probeExcludeUidApplied = true)
-        assertEquals(10, plan.size)
+        assertEquals(12, plan.size)
         assertTrue(plan[0].excludeUid)
-        assertTrue(plan[4].excludeUid)
-        assertFalse(plan[5].excludeUid)
-        assertFalse(plan[9].excludeUid)
-        assertTrue(plan[5].presets.contains(AudioCapturePresetPolicy.SOURCE_CAMCORDER))
-        assertTrue(plan[5].presets.contains(AudioCapturePresetPolicy.SOURCE_VOICE_RECOGNITION))
-        assertTrue(plan[5].presets.contains(AudioCapturePresetPolicy.SOURCE_UNPROCESSED))
+        assertTrue(plan[5].excludeUid)
+        assertFalse(plan[6].excludeUid)
+        assertFalse(plan[11].excludeUid)
+        assertTrue(plan[6].presets.contains(AudioCapturePresetPolicy.SOURCE_CAMCORDER))
+        assertTrue(plan[6].presets.contains(AudioCapturePresetPolicy.SOURCE_VOICE_RECOGNITION))
+        assertTrue(plan[6].presets.contains(AudioCapturePresetPolicy.SOURCE_UNPROCESSED))
+        assertTrue(plan[6].presets.contains(AudioCapturePresetPolicy.SOURCE_VOICE_PERFORMANCE))
     }
 
     @Test

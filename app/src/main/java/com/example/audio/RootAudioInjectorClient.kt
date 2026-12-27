@@ -446,6 +446,7 @@ class RootAudioInjectorClient(context: android.content.Context? = null) {
             msg.startsWith("AttachLost") ||
             msg.startsWith("RootCaptureWatch") ||
             msg.startsWith("MicPreferredDevice") ||
+            msg.startsWith("MicRoutedDevice") ||
             msg.startsWith("MicCapture") ||
             msg.startsWith("MicWarmupFilled") ||
             msg.startsWith("MicSourceReleased") ||

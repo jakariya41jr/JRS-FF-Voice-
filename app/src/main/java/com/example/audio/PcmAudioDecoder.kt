@@ -501,10 +501,12 @@ object PcmAudioDecoder {
                 }
             }
 
-            if (!formatNotified) return null
+            if (!formatNotified) {
+                return streamRawPcmWavFallback(file, isCancelled, onFormatReady, onPcmChunk)
+            }
             DecodedPcmInfo(sampleRate, channelCount, totalFrames)
         } catch (_: Throwable) {
-            null
+            streamRawPcmWavFallback(file, isCancelled, onFormatReady, onPcmChunk)
         } finally {
             try {
                 codec?.stop()
@@ -515,6 +517,107 @@ object PcmAudioDecoder {
                 extractor.release()
             } catch (_: Throwable) {
             }
+        }
+    }
+
+    /**
+     * Pure-Kotlin uncompressed RIFF/WAVE PCM16 fallback parser so TTS utterances and WAV SFX/music
+     * decode reliably into the capture pipeline even on OEM devices where MediaExtractor rejects raw WAV.
+     */
+    fun streamRawPcmWavFallback(
+        file: File,
+        isCancelled: () -> Boolean,
+        onFormatReady: (sampleRate: Int, channelCount: Int, durationMs: Long) -> Unit,
+        onPcmChunk: (samples: ShortArray, count: Int, currentPositionMs: Long) -> Unit
+    ): DecodedPcmInfo? {
+        if (!file.exists() || file.length() < 44L) return null
+        return try {
+            java.io.RandomAccessFile(file, "r").use { raf ->
+                val riff = ByteArray(12)
+                raf.readFully(riff)
+                if (String(riff, 0, 4, Charsets.US_ASCII) != "RIFF" ||
+                    String(riff, 8, 4, Charsets.US_ASCII) != "WAVE"
+                ) {
+                    return null
+                }
+
+                var audioFormat = 0
+                var channelCount = 0
+                var sampleRate = 0
+                var bitsPerSample = 0
+                var dataOffset = -1L
+                var dataSize = 0L
+
+                val chunkHeader = ByteArray(8)
+                while (raf.filePointer + 8 <= raf.length() && !isCancelled()) {
+                    raf.readFully(chunkHeader)
+                    val id = String(chunkHeader, 0, 4, Charsets.US_ASCII)
+                    val size = ByteBuffer.wrap(chunkHeader, 4, 4)
+                        .order(ByteOrder.LITTLE_ENDIAN)
+                        .int
+                        .toLong() and 0xFFFFFFFFL
+                    val bodyStart = raf.filePointer
+                    if (id == "fmt " && size >= 16L) {
+                        val fmtBytes = ByteArray(16)
+                        raf.readFully(fmtBytes)
+                        val bb = ByteBuffer.wrap(fmtBytes).order(ByteOrder.LITTLE_ENDIAN)
+                        audioFormat = bb.short.toInt() and 0xFFFF
+                        channelCount = bb.short.toInt() and 0xFFFF
+                        sampleRate = bb.int
+                        bb.int // byteRate
+                        bb.short // blockAlign
+                        bitsPerSample = bb.short.toInt() and 0xFFFF
+                    } else if (id == "data" && size > 0L) {
+                        dataOffset = bodyStart
+                        dataSize = minOf(size, raf.length() - bodyStart)
+                        break
+                    }
+                    val nextPos = bodyStart + size + (size and 1L)
+                    if (nextPos <= bodyStart || nextPos > raf.length()) break
+                    raf.seek(nextPos)
+                }
+
+                if (audioFormat != 1 || bitsPerSample != 16 || sampleRate <= 0 ||
+                    channelCount !in 1..2 || dataOffset < 0L || dataSize < 2L
+                ) {
+                    return null
+                }
+
+                val bytesPerFrame = channelCount * 2
+                val totalDataFrames = dataSize / bytesPerFrame
+                if (totalDataFrames <= 0L) return null
+                val durMs = ((totalDataFrames * 1000L) / sampleRate.toLong()).coerceAtLeast(1L)
+
+                raf.seek(dataOffset)
+                onFormatReady(sampleRate, channelCount, durMs)
+
+                val chunkBytes = ByteArray(4096 * bytesPerFrame)
+                var remaining = dataSize
+                var framesEmitted = 0L
+                while (remaining >= bytesPerFrame && !isCancelled()) {
+                    val toRead = minOf(chunkBytes.size.toLong(), remaining).toInt()
+                        .let { it - (it % bytesPerFrame) }
+                    if (toRead <= 0) break
+                    val actual = raf.read(chunkBytes, 0, toRead)
+                    if (actual < bytesPerFrame) break
+                    val alignedBytes = actual - (actual % bytesPerFrame)
+                    val sampleCount = alignedBytes / 2
+                    val shorts = ShortArray(sampleCount)
+                    ByteBuffer.wrap(chunkBytes, 0, alignedBytes)
+                        .order(ByteOrder.LITTLE_ENDIAN)
+                        .asShortBuffer()
+                        .get(shorts)
+                    val posMs = ((framesEmitted * 1000L) / sampleRate.toLong()).coerceAtLeast(0L)
+                    onPcmChunk(shorts, sampleCount, posMs)
+                    val chunkFrames = sampleCount / channelCount
+                    framesEmitted += chunkFrames
+                    remaining -= alignedBytes
+                }
+
+                if (framesEmitted <= 0L) null else DecodedPcmInfo(sampleRate, channelCount, framesEmitted)
+            }
+        } catch (_: Throwable) {
+            null
         }
     }
 

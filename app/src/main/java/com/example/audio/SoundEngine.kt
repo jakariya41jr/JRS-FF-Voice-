@@ -1132,23 +1132,7 @@ class SoundEngine(
 
         val isCancelledNow: () -> Boolean = { cancelled.get() || playbackGeneration.get() != generation }
 
-        // If user expects elevated injection (Root or Shizuku) and it is temporarily detached/recovering,
-        // trigger re-attachment and wait briefly rather than playing unrouted on local speaker only.
-        if (userRequestedInjection.get() && activeEngine.backendType == AudioBackendType.SPEAKER && !isCancelledNow()) {
-            ensureActiveInjectionAttached("clip_start")
-            val reattachDeadline = System.currentTimeMillis() + 350L
-            while (!isCancelledNow() &&
-                !activeEngine.isRunning &&
-                (_injectionStatus.value.mode == InjectionMode.STARTING || isRecoveringRoot.get()) &&
-                System.currentTimeMillis() < reattachDeadline
-            ) {
-                try {
-                    Thread.sleep(40L)
-                } catch (_: InterruptedException) {
-                    break
-                }
-            }
-        }
+        awaitElevatedEngineReadyIfExpected("clip_start", isCancelledNow)
 
         val backendType = activeEngine.backendType
         val isRootActiveOrRecovering = backendType == AudioBackendType.ROOT &&
@@ -1159,14 +1143,10 @@ class SoundEngine(
             engineSampleRate = activeEngine.activeSampleRate
         )
 
-        // Wait briefly when elevated AudioPolicy is active but no MIC / VOICE_COMMUNICATION capture
-        // session has attached yet (sources=[none]). If still none after the initial wait window,
-        // hold a bounded retry watcher during playback so late-attaching sessions stay routed.
+        // Immediately assert uplink lock and run capture-session attachment watcher asynchronously
+        // so outgoing SFX/music starts instantaneously without blocking decode on sources=[none].
         if (isElevatedActive && !isCancelledNow()) {
-            val attachedNow = waitForActiveCaptureSession(isCancelledNow)
-            if (!attachedNow && !isCancelledNow()) {
-                startCaptureAttachmentRetryWatcher(generation, isCancelledNow)
-            }
+            ensureUplinkBoundAtStreamStart("clip_start", generation, isCancelledNow)
         }
         logActiveRoutingSnapshot("clip_start")
 
@@ -1520,14 +1500,14 @@ class SoundEngine(
                     val elevatedUplinkActive = (activeEngine.backendType == AudioBackendType.ROOT ||
                         activeEngine.backendType == AudioBackendType.SHIZUKU) && activeEngine.isRunning
                     if (hasSamplesToSend) {
-                        if (activeEngine.backendType == AudioBackendType.ROOT && activeEngine.isRunning) {
-                            activeEngine.sendPcmPrepared(
-                                monoSamples = mixerFrame,
-                                sampleCount = frameSamples,
-                                myVoiceEnabled = _myVoiceEnabled.value,
-                                volumeGain = volScalar
-                            )
-                        }
+                        sendFrameToActiveUplink(
+                            frame = mixerFrame,
+                            sampleCount = frameSamples,
+                            srcSampleRate = resolvedRate,
+                            srcChannels = resolvedChannels,
+                            myVoiceEnabled = _myVoiceEnabled.value,
+                            volumeGain = volScalar
+                        )
 
                         if (track != null) {
                             try {
@@ -1648,11 +1628,17 @@ class SoundEngine(
         generation: Long,
         cancelled: AtomicBoolean
     ): Boolean {
+        val isCancelledNow: () -> Boolean = { cancelled.get() || playbackGeneration.get() != generation }
+        if (isCancelledNow()) return false
+
+        awaitElevatedEngineReadyIfExpected("tts_start", isCancelledNow)
+        if (isCancelledNow()) return false
+
         val decoded = PcmAudioDecoder.decodeAllPcm(file) {
-            cancelled.get() || playbackGeneration.get() != generation
+            isCancelledNow()
         } ?: return false
 
-        if (cancelled.get() || playbackGeneration.get() != generation) return false
+        if (isCancelledNow()) return false
 
         val ttsLoudness = PcmLoudnessNormalizer.analyzeNormalizedGain(
             samples = decoded.samples,
@@ -1679,8 +1665,12 @@ class SoundEngine(
         )
 
         val backendType = activeEngine.backendType
-        val isElevatedActive = (backendType == AudioBackendType.ROOT || backendType == AudioBackendType.SHIZUKU) &&
-            activeEngine.isRunning
+        val isRootActiveOrRecovering = backendType == AudioBackendType.ROOT &&
+            (activeEngine.isRunning || isRecoveringRoot.get())
+        val isElevatedActive = isRootActiveOrRecovering || (backendType == AudioBackendType.SHIZUKU && activeEngine.isRunning)
+        if (isElevatedActive && !isCancelledNow()) {
+            ensureUplinkBoundAtStreamStart("tts_start", generation, isCancelledNow)
+        }
         val targetRate = if (isElevatedActive) {
             AudioCapturePresetPolicy.normalizeInjectionSampleRate(
                 isElevatedActive = true,
@@ -1826,30 +1816,19 @@ class SoundEngine(
                 val elevatedUplinkActive = rootUplinkActive ||
                     (activeEngine.backendType == AudioBackendType.SHIZUKU && activeEngine.isRunning)
 
-                if (rootUplinkActive) {
-                    val chunk = if (offset == 0 && take == paddedSamples.size) {
-                        paddedSamples
-                    } else {
-                        paddedSamples.copyOfRange(offset, offset + take)
-                    }
-                    if (targetChannels == 1) {
-                        activeEngine.sendPcmPrepared(
-                            monoSamples = chunk,
-                            sampleCount = take,
-                            myVoiceEnabled = _myVoiceEnabled.value,
-                            volumeGain = volScalar
-                        )
-                    } else {
-                        activeEngine.sendPcm(
-                            samples = chunk,
-                            sampleCount = take,
-                            srcSampleRate = targetRate,
-                            srcChannels = targetChannels,
-                            myVoiceEnabled = _myVoiceEnabled.value,
-                            volumeGain = volScalar
-                        )
-                    }
+                val chunk = if (offset == 0 && take == paddedSamples.size) {
+                    paddedSamples
+                } else {
+                    paddedSamples.copyOfRange(offset, offset + take)
                 }
+                sendFrameToActiveUplink(
+                    frame = chunk,
+                    sampleCount = take,
+                    srcSampleRate = targetRate,
+                    srcChannels = targetChannels,
+                    myVoiceEnabled = _myVoiceEnabled.value,
+                    volumeGain = volScalar
+                )
 
                 localTrack.setVolume(volScalar)
                 val written = if (elevatedUplinkActive) {
@@ -2428,6 +2407,109 @@ class SoundEngine(
         }
     }
 
+    private fun awaitElevatedEngineReadyIfExpected(
+        trigger: String,
+        isCancelledNow: () -> Boolean
+    ) {
+        val currentMode = _injectionStatus.value.mode
+        val expectElevated = userRequestedInjection.get() ||
+            currentMode == InjectionMode.STARTING ||
+            currentMode == InjectionMode.ACTIVE_AUDIOPOLICY ||
+            isRecoveringRoot.get()
+        if (!expectElevated || activeEngine.isRunning || isCancelledNow()) {
+            return
+        }
+
+        if (currentMode != InjectionMode.STARTING && !isRecoveringRoot.get()) {
+            ensureActiveInjectionAttached(trigger)
+        }
+
+        val deadlineMs = System.currentTimeMillis() + 1800L
+        while (!isCancelledNow() && System.currentTimeMillis() < deadlineMs) {
+            val engine = activeEngine
+            val elevatedRunning = (engine.backendType == AudioBackendType.ROOT ||
+                engine.backendType == AudioBackendType.SHIZUKU) && engine.isRunning
+            if (elevatedRunning || _injectionStatus.value.mode == InjectionMode.FAILED) {
+                break
+            }
+            if (_injectionStatus.value.mode != InjectionMode.STARTING && !isRecoveringRoot.get()) {
+                break
+            }
+            try {
+                Thread.sleep(40L)
+            } catch (_: InterruptedException) {
+                break
+            }
+        }
+    }
+
+    private fun ensureUplinkBoundAtStreamStart(
+        trigger: String,
+        generation: Long,
+        isCancelledNow: () -> Boolean
+    ) {
+        runCatching { audioManager.isMicrophoneMute = false }
+        if (activeEngine.backendType == AudioBackendType.ROOT && activeEngine.isRunning) {
+            engineScope.launch(Dispatchers.IO) {
+                routeConfigMutex.withLock {
+                    if (activeEngine.backendType == AudioBackendType.ROOT && activeEngine.isRunning) {
+                        val voiceOn = _myVoiceEnabled.value
+                        activeEngine.resumeUplink(voiceOn)
+                        activeEngine.verifyAttach(voiceOn)
+                    }
+                }
+            }
+        }
+        val initialSources = readActiveRecordingSources()
+        if (initialSources != null && AudioCaptureAttachmentPolicy.shouldWaitForCaptureSession(true, initialSources)) {
+            DiagnosticLogger.info(
+                "AUDIO",
+                "$trigger saw sources=[none]; streaming into Root uplink while watching capture attachment"
+            )
+            startCaptureAttachmentRetryWatcher(generation, isCancelledNow)
+        }
+    }
+
+    private fun sendFrameToActiveUplink(
+        frame: ShortArray,
+        sampleCount: Int,
+        srcSampleRate: Int,
+        srcChannels: Int,
+        myVoiceEnabled: Boolean,
+        volumeGain: Float
+    ) {
+        if (sampleCount <= 0) return
+        val engine = activeEngine
+        if (engine.backendType == AudioBackendType.ROOT && engine.isRunning) {
+            if (srcChannels == 1 && srcSampleRate == engine.activeSampleRate) {
+                engine.sendPcmPrepared(
+                    monoSamples = frame,
+                    sampleCount = sampleCount,
+                    myVoiceEnabled = myVoiceEnabled,
+                    volumeGain = volumeGain
+                )
+            } else {
+                engine.sendPcm(
+                    samples = frame,
+                    sampleCount = sampleCount,
+                    srcSampleRate = srcSampleRate,
+                    srcChannels = srcChannels,
+                    myVoiceEnabled = myVoiceEnabled,
+                    volumeGain = volumeGain
+                )
+            }
+            return
+        }
+        if (userRequestedInjection.get() &&
+            !engine.isRunning &&
+            _injectionStatus.value.mode != InjectionMode.STARTING &&
+            _injectionStatus.value.mode != InjectionMode.FAILED &&
+            !isRecoveringRoot.get()
+        ) {
+            ensureActiveInjectionAttached("mid_stream_reattach")
+        }
+    }
+
     private fun readActiveRecordingSources(): IntArray? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return null
         return runCatching {
@@ -2438,40 +2520,6 @@ class SoundEngine(
         }.getOrNull()
     }
 
-    private fun waitForActiveCaptureSession(isCancelledNow: () -> Boolean): Boolean {
-        val initialSources = readActiveRecordingSources() ?: return true
-        if (!AudioCaptureAttachmentPolicy.shouldWaitForCaptureSession(true, initialSources)) {
-            return true
-        }
-        DiagnosticLogger.info(
-            "AUDIO",
-            "clip_start saw sources=[none]; re-binding virtual mic & waiting up to ${AudioCaptureAttachmentPolicy.CAPTURE_WAIT_TIMEOUT_MS}ms for global capture presets"
-        )
-        runCatching { audioManager.isMicrophoneMute = false }
-        if (activeEngine.backendType == AudioBackendType.ROOT && activeEngine.isRunning) {
-            runCatching {
-                activeEngine.resumeUplink(_myVoiceEnabled.value)
-                activeEngine.verifyAttach(_myVoiceEnabled.value)
-            }
-        }
-        val deadlineMs = System.currentTimeMillis() + AudioCaptureAttachmentPolicy.CAPTURE_WAIT_TIMEOUT_MS
-        while (!isCancelledNow() && System.currentTimeMillis() < deadlineMs) {
-            try {
-                Thread.sleep(AudioCaptureAttachmentPolicy.CAPTURE_WAIT_POLL_MS)
-            } catch (_: InterruptedException) {
-                break
-            }
-            val polled = readActiveRecordingSources() ?: return true
-            if (AudioCaptureAttachmentPolicy.hasRoutableCaptureSession(polled)) {
-                logActiveRoutingSnapshot("clip_start_capture_attached")
-                return true
-            }
-        }
-        if (!isCancelledNow()) {
-            logActiveRoutingSnapshot("clip_start_capture_still_none")
-        }
-        return false
-    }
 
     private fun startCaptureAttachmentRetryWatcher(
         generation: Long,

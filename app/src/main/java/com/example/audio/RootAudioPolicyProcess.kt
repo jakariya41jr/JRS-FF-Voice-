@@ -973,6 +973,9 @@ object RootAudioPolicyProcess {
 
             while (running.get()) {
                 pumpFrameCounter++
+                if (pumpFrameCounter % 100L == 0L) {
+                    runCatching { session.audioManager.isMicrophoneMute = false }
+                }
                 if (pumpFrameCounter % 250L == 0L) {
                     val binderHealth = probeBinderAndAudioServerStatus()
                     if (!binderHealth.healthy) {
@@ -1257,6 +1260,7 @@ object RootAudioPolicyProcess {
         ).coerceAtLeast(frameSamples * 4)
         val physicalMic = findPhysicalBuiltInMic(audioManager)
 
+        var fallbackSubmixPair: Pair<AudioRecord, Int>? = null
         for (src in sources) {
             try {
                 val rec = AudioRecord(
@@ -1278,16 +1282,40 @@ object RootAudioPolicyProcess {
                     }
                     rec.startRecording()
                     if (rec.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                        val routedDev = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                            runCatching { rec.routedDevice }.getOrNull()
+                        } else null
+                        val isSubmixLoop = routedDev?.type == AudioDeviceInfo.TYPE_REMOTE_SUBMIX
                         emitLine(
-                            "LOG:MicCaptureSource=${AudioCapturePresetPolicy.sourceName(src)} " +
-                                "rate=${sampleRate}Hz exclUid=$excludeUidApplied"
+                            "LOG:MicRoutedDevice source=${AudioCapturePresetPolicy.sourceName(src)} " +
+                                "type=${routedDev?.type ?: -1} id=${routedDev?.id ?: -1} submix=$isSubmixLoop"
                         )
-                        return rec to src
+                        if (!isSubmixLoop || excludeUidApplied) {
+                            closeMicRecorder(fallbackSubmixPair?.first)
+                            emitLine(
+                                "LOG:MicCaptureSource=${AudioCapturePresetPolicy.sourceName(src)} " +
+                                    "rate=${sampleRate}Hz exclUid=$excludeUidApplied"
+                            )
+                            return rec to src
+                        }
+                        if (fallbackSubmixPair == null) {
+                            fallbackSubmixPair = rec to src
+                        } else {
+                            closeMicRecorder(rec)
+                        }
+                        continue
                     }
                 }
                 rec.release()
             } catch (_: Throwable) {
             }
+        }
+        if (fallbackSubmixPair != null) {
+            emitLine(
+                "LOG:MicCaptureSource=${AudioCapturePresetPolicy.sourceName(fallbackSubmixPair.second)} " +
+                    "rate=${sampleRate}Hz exclUid=$excludeUidApplied note=submix_fallback"
+            )
+            return fallbackSubmixPair
         }
         return null
     }
@@ -1534,6 +1562,12 @@ object RootAudioPolicyProcess {
                                     .invoke(audioManager, policy)
                             }
                             continue
+                        }
+
+                        val primeSamples = ShortArray((rate / 50).coerceAtLeast(320))
+                        runCatching {
+                            track.play()
+                            track.write(primeSamples, 0, primeSamples.size, AudioTrack.WRITE_NON_BLOCKING)
                         }
 
                         val summary = AudioCapturePresetPolicy.formatPresetsSummary(presets)

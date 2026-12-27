@@ -220,5 +220,56 @@ class ClipPcmPipelineTest {
         assertTrue("Expected measurable gain reduction in dB, got ${snap.peakGainReductionDb}", snap.peakGainReductionDb > 2.0f)
         assertEquals(count.toLong(), snap.limitedSamples)
     }
+
+    @Test
+    fun streamRawPcmWavFallback_decodesUncompressedWavAccurately() {
+        val tempFile = java.nio.file.Files.createTempFile("jrs_wav_fallback_", ".wav").toFile()
+        try {
+            val sampleRate = 48000
+            val channels = 2
+            val frameCount = 480
+            val srcSamples = ShortArray(frameCount * channels) { idx ->
+                val sign = if (idx % 2 == 0) 1 else -1
+                (sign * ((idx * 17) % 20000)).toShort()
+            }
+            val wrote = com.example.audio.PcmAudioDecoder.writeFullPcmShortsToWav(
+                destWavFile = tempFile,
+                samples = srcSamples,
+                sampleCount = srcSamples.size,
+                sampleRate = sampleRate,
+                channelCount = channels
+            )
+            assertTrue("Expected WAV write to succeed", wrote)
+
+            var gotRate = 0
+            var gotChannels = 0
+            var gotDurationMs = 0L
+            val decoded = ArrayList<Short>(srcSamples.size)
+
+            val info = com.example.audio.PcmAudioDecoder.streamRawPcmWavFallback(
+                file = tempFile,
+                isCancelled = { false },
+                onFormatReady = { sr, ch, dur ->
+                    gotRate = sr
+                    gotChannels = ch
+                    gotDurationMs = dur
+                },
+                onPcmChunk = { chunk, count, _ ->
+                    for (i in 0 until count) {
+                        decoded.add(chunk[i])
+                    }
+                }
+            )
+
+            assertTrue("Expected non-null DecodedPcmInfo", info != null)
+            assertEquals(sampleRate, gotRate)
+            assertEquals(channels, gotChannels)
+            assertEquals(10L, gotDurationMs)
+            assertEquals(frameCount.toLong(), info!!.totalFrames)
+            assertArrayEquals(srcSamples, decoded.toShortArray())
+        } finally {
+            tempFile.delete()
+        }
+    }
 }
 
