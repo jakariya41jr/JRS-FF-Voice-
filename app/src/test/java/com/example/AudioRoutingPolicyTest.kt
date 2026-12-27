@@ -2,6 +2,8 @@ package com.example
 
 import com.example.audio.AudioCaptureAttachmentPolicy
 import com.example.audio.AudioCapturePresetPolicy
+import com.example.audio.AudioPolicyStatusDecoder
+import com.example.audio.AudioserverVerifyParser
 import com.example.audio.InjectionMode
 import com.example.audio.RootSessionRecoveryPolicy
 import org.junit.Assert.assertArrayEquals
@@ -249,13 +251,17 @@ class AudioRoutingPolicyTest {
     fun captureAttachmentPolicy_waitsOnlyWhenElevatedAndNoRoutableSourceActive() {
         assertTrue(AudioCaptureAttachmentPolicy.isRoutableCaptureSource(AudioCapturePresetPolicy.SOURCE_MIC))
         assertTrue(AudioCaptureAttachmentPolicy.isRoutableCaptureSource(AudioCapturePresetPolicy.SOURCE_VOICE_COMMUNICATION))
-        assertFalse(AudioCaptureAttachmentPolicy.isRoutableCaptureSource(AudioCapturePresetPolicy.SOURCE_CAMCORDER))
+        assertTrue(AudioCaptureAttachmentPolicy.isRoutableCaptureSource(AudioCapturePresetPolicy.SOURCE_CAMCORDER))
+        assertTrue(AudioCaptureAttachmentPolicy.isRoutableCaptureSource(AudioCapturePresetPolicy.SOURCE_VOICE_RECOGNITION))
+        assertTrue(AudioCaptureAttachmentPolicy.isRoutableCaptureSource(AudioCapturePresetPolicy.SOURCE_UNPROCESSED))
         assertFalse(AudioCaptureAttachmentPolicy.isRoutableCaptureSource(AudioCapturePresetPolicy.SOURCE_DEFAULT))
 
         assertTrue(AudioCaptureAttachmentPolicy.shouldWaitForCaptureSession(isElevatedActive = true, activeSources = intArrayOf()))
-        assertTrue(AudioCaptureAttachmentPolicy.shouldWaitForCaptureSession(isElevatedActive = true, activeSources = intArrayOf(AudioCapturePresetPolicy.SOURCE_CAMCORDER)))
+        assertFalse(AudioCaptureAttachmentPolicy.shouldWaitForCaptureSession(isElevatedActive = true, activeSources = intArrayOf(AudioCapturePresetPolicy.SOURCE_CAMCORDER)))
         assertFalse(AudioCaptureAttachmentPolicy.shouldWaitForCaptureSession(isElevatedActive = true, activeSources = intArrayOf(AudioCapturePresetPolicy.SOURCE_MIC)))
         assertFalse(AudioCaptureAttachmentPolicy.shouldWaitForCaptureSession(isElevatedActive = true, activeSources = intArrayOf(AudioCapturePresetPolicy.SOURCE_VOICE_COMMUNICATION)))
+        assertFalse(AudioCaptureAttachmentPolicy.shouldWaitForCaptureSession(isElevatedActive = true, activeSources = intArrayOf(AudioCapturePresetPolicy.SOURCE_VOICE_RECOGNITION)))
+        assertFalse(AudioCaptureAttachmentPolicy.shouldWaitForCaptureSession(isElevatedActive = true, activeSources = intArrayOf(AudioCapturePresetPolicy.SOURCE_UNPROCESSED)))
         assertFalse(AudioCaptureAttachmentPolicy.shouldWaitForCaptureSession(isElevatedActive = false, activeSources = intArrayOf()))
     }
 
@@ -370,38 +376,36 @@ class AudioRoutingPolicyTest {
     }
 
     @Test
-    fun rootPolicyPresetAttempts_expandsSafelyWithExcludeUidAndOmitsCamcorder() {
-        val withExcl = AudioCapturePresetPolicy.buildRootPolicyPresetAttempts(excludeUidApplied = true)
-        assertEquals(3, withExcl.size)
+    fun rootPolicyPresetAttempts_coversAllFiveGlobalCapturePathsAcrossExcludeUidModes() {
         assertArrayEquals(
             intArrayOf(
                 AudioCapturePresetPolicy.SOURCE_MIC,
                 AudioCapturePresetPolicy.SOURCE_VOICE_COMMUNICATION,
-                AudioCapturePresetPolicy.SOURCE_DEFAULT,
+                AudioCapturePresetPolicy.SOURCE_CAMCORDER,
                 AudioCapturePresetPolicy.SOURCE_VOICE_RECOGNITION,
                 AudioCapturePresetPolicy.SOURCE_UNPROCESSED
             ),
-            withExcl[0]
+            AudioCapturePresetPolicy.globalRootPolicyPresets()
         )
-        withExcl.forEach { attempt ->
-            assertFalse(attempt.contains(AudioCapturePresetPolicy.SOURCE_CAMCORDER))
-        }
+
+        val expectedTopAttempt = intArrayOf(
+            AudioCapturePresetPolicy.SOURCE_MIC,
+            AudioCapturePresetPolicy.SOURCE_VOICE_COMMUNICATION,
+            AudioCapturePresetPolicy.SOURCE_CAMCORDER,
+            AudioCapturePresetPolicy.SOURCE_VOICE_RECOGNITION,
+            AudioCapturePresetPolicy.SOURCE_UNPROCESSED,
+            AudioCapturePresetPolicy.SOURCE_DEFAULT
+        )
+
+        val withExcl = AudioCapturePresetPolicy.buildRootPolicyPresetAttempts(excludeUidApplied = true)
+        assertEquals(5, withExcl.size)
+        assertArrayEquals(expectedTopAttempt, withExcl[0])
+        assertArrayEquals(AudioCapturePresetPolicy.globalRootPolicyPresets(), withExcl[1])
 
         val withoutExcl = AudioCapturePresetPolicy.buildRootPolicyPresetAttempts(excludeUidApplied = false)
-        assertEquals(2, withoutExcl.size)
-        assertArrayEquals(
-            intArrayOf(
-                AudioCapturePresetPolicy.SOURCE_MIC,
-                AudioCapturePresetPolicy.SOURCE_VOICE_COMMUNICATION,
-                AudioCapturePresetPolicy.SOURCE_DEFAULT
-            ),
-            withoutExcl[0]
-        )
-        withoutExcl.forEach { attempt ->
-            assertFalse(attempt.contains(AudioCapturePresetPolicy.SOURCE_VOICE_RECOGNITION))
-            assertFalse(attempt.contains(AudioCapturePresetPolicy.SOURCE_UNPROCESSED))
-            assertFalse(attempt.contains(AudioCapturePresetPolicy.SOURCE_CAMCORDER))
-        }
+        assertEquals(5, withoutExcl.size)
+        assertArrayEquals(expectedTopAttempt, withoutExcl[0])
+        assertArrayEquals(AudioCapturePresetPolicy.globalRootPolicyPresets(), withoutExcl[1])
     }
 
     @Test
@@ -418,7 +422,7 @@ class AudioRoutingPolicyTest {
             regCode = -1,
             detail = "registerAudioPolicy rejected UID-excluded mix"
         )
-        assertTrue(oem.startsWith("OEM/AudioPolicy rejection (code=-1):"))
+        assertTrue(oem.startsWith("OEM/AudioPolicy rejection (code=-1:INVALID_OPERATION_OR_DENIED):"))
 
         val sdk = com.example.audio.RootPolicyDiagnostics.classifyExcludeUidFailure(
             sdkInt = 27,
@@ -428,16 +432,40 @@ class AudioRoutingPolicyTest {
     }
 
     @Test
-    fun rootPolicyDiagnostics_buildsCompatibleFallbackMixAfterExcludeUid() {
+    fun rootPolicyDiagnostics_buildsCompatibleGlobalMixAfterExcludeUid() {
         val plan = com.example.audio.RootPolicyDiagnostics.buildMixRuleAttempts(probeExcludeUidApplied = true)
-        assertEquals(5, plan.size)
+        assertEquals(10, plan.size)
         assertTrue(plan[0].excludeUid)
-        assertTrue(plan[1].excludeUid)
-        assertTrue(plan[2].excludeUid)
-        assertFalse(plan[3].excludeUid)
-        assertFalse(plan[4].excludeUid)
-        assertFalse(plan[3].presets.contains(AudioCapturePresetPolicy.SOURCE_VOICE_RECOGNITION))
-        assertFalse(plan[3].presets.contains(AudioCapturePresetPolicy.SOURCE_UNPROCESSED))
+        assertTrue(plan[4].excludeUid)
+        assertFalse(plan[5].excludeUid)
+        assertFalse(plan[9].excludeUid)
+        assertTrue(plan[5].presets.contains(AudioCapturePresetPolicy.SOURCE_CAMCORDER))
+        assertTrue(plan[5].presets.contains(AudioCapturePresetPolicy.SOURCE_VOICE_RECOGNITION))
+        assertTrue(plan[5].presets.contains(AudioCapturePresetPolicy.SOURCE_UNPROCESSED))
+    }
+
+    @Test
+    fun audioPolicyStatusDecoder_and_audioserverVerifyParser_reportExactHealth() {
+        assertEquals("OK", AudioPolicyStatusDecoder.describeBinderStatus(0))
+        assertEquals("BAD_VALUE_POLICY_REJECTED", AudioPolicyStatusDecoder.describeBinderStatus(-22))
+        assertEquals("DEAD_OBJECT_AUDIOSERVER_DIED", AudioPolicyStatusDecoder.describeBinderStatus(-32))
+        assertEquals("PERMISSION_DENIED_SELINUX", AudioPolicyStatusDecoder.describeBinderStatus(-13))
+
+        val snap = AudioserverVerifyParser.parseDumpsysAttachSummary(
+            audioPolicyDump = """
+                Mix 0: ROUTE_FLAG_LOOP_BACK
+                capturePreset=1, 7, 5, 6, 9
+            """.trimIndent(),
+            audioFlingerDump = """
+                Input thread REMOTE_SUBMIX active
+                Standby: no
+            """.trimIndent(),
+            pidofAudioserver = "1492"
+        )
+        assertEquals("1492", snap.audioserverPid)
+        assertTrue(snap.hasDynamicMixInPolicy)
+        assertTrue(snap.hasLoopbackOrSubmixInFlinger)
+        assertEquals(2, snap.mixCount)
     }
 
     @Test

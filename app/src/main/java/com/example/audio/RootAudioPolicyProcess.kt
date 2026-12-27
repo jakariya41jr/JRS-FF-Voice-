@@ -2,22 +2,28 @@ package com.example.audio
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
+import android.media.AudioRecordingConfiguration
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.IBinder
 import android.os.Looper
 import android.os.Process
 import java.io.BufferedInputStream
+import java.io.BufferedReader
 import java.io.DataInputStream
 import java.io.EOFException
+import java.io.InputStreamReader
 import java.lang.ref.WeakReference
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
@@ -79,6 +85,7 @@ object RootAudioPolicyProcess {
     const val CMD_SHUTDOWN: Byte = 4
     const val CMD_PING: Byte = 5
     const val CMD_RESUME_UPLINK: Byte = 6
+    const val CMD_VERIFY_ATTACH: Byte = 7
 
     private class ShortRingBuffer(private val capacity: Int) {
         private val buffer = ShortArray(capacity)
@@ -134,9 +141,10 @@ object RootAudioPolicyProcess {
         val sampleRate: Int,
         val excludeUidApplied: Boolean,
         val presetsSummary: String = AudioCapturePresetPolicy.formatPresetsSummary(
-            AudioCapturePresetPolicy.primaryPolicyPresets()
+            AudioCapturePresetPolicy.globalRootPolicyPresets()
         ),
-        val handlerThread: HandlerThread? = null
+        val handlerThread: HandlerThread? = null,
+        var captureWatchCallback: AudioManager.AudioRecordingCallback? = null
     )
 
     data class ResolvedContext(
@@ -472,6 +480,42 @@ object RootAudioPolicyProcess {
         emitLine("READY:AUDIOPOLICY:${session.sampleRate}:${session.excludeUidApplied}")
         emitLine("LOG:PolicyPresets=${session.presetsSummary} rate=${session.sampleRate}Hz exclUid=${session.excludeUidApplied}")
 
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            val watchHandler = createSafeHandler(looperHandle.handlerThread?.looper ?: mainLooper)
+            if (watchHandler != null) {
+                var lastLoggedSources = ""
+                val watchCb = object : AudioManager.AudioRecordingCallback() {
+                    override fun onRecordingConfigChanged(configs: MutableList<AudioRecordingConfiguration>?) {
+                        if (!running.get()) return
+                        val sourcesText = configs
+                            ?.map { cfg -> AudioCapturePresetPolicy.sourceName(cfg.clientAudioSource) }
+                            ?.distinct()
+                            ?.joinToString(",")
+                            ?.ifBlank { "none" }
+                            ?: "none"
+                        if (sourcesText != lastLoggedSources) {
+                            lastLoggedSources = sourcesText
+                            emitLine("LOG:RootCaptureWatch sources=[$sourcesText]")
+                        }
+                        runCatching { session.audioManager.isMicrophoneMute = false }
+                        val trackState = runCatching { session.virtualMicTrack.playState }.getOrDefault(-1)
+                        if (trackState != AudioTrack.PLAYSTATE_PLAYING) {
+                            runCatching { session.virtualMicTrack.play() }
+                            val nowState = runCatching { session.virtualMicTrack.playState }.getOrDefault(-1)
+                            emitLine("LOG:StreamState component=TRACK event=CAPTURE_WATCH_PLAY prev=$trackState now=$nowState sources=[$sourcesText]")
+                        }
+                    }
+                }
+                val regOk = runCatching {
+                    session.audioManager.registerAudioRecordingCallback(watchCb, watchHandler)
+                    true
+                }.getOrDefault(false)
+                if (regOk) {
+                    session.captureWatchCallback = watchCb
+                }
+            }
+        }
+
         val readerThread = Thread {
             try {
                 runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_MORE_FAVORABLE) }
@@ -552,12 +596,36 @@ object RootAudioPolicyProcess {
                             myVoiceEnabled.set(newVoice)
                             synchronized(micWakeLock) { micWakeLock.notifyAll() }
                             if (len > 0 && len <= 1024) dis.skipBytes(len)
+                            runCatching { session.audioManager.isMicrophoneMute = false }
                             val prevState = runCatching { session.virtualMicTrack.playState }.getOrDefault(-1)
                             if (prevState != AudioTrack.PLAYSTATE_PLAYING) {
                                 runCatching { session.virtualMicTrack.play() }
                             }
                             val nowState = runCatching { session.virtualMicTrack.playState }.getOrDefault(-1)
                             emitLine("LOG:StreamState component=TRACK event=UPLINK_REBIND prevPlayState=$prevState nowPlayState=$nowState myVoice=$newVoice")
+                        }
+                        CMD_VERIFY_ATTACH -> {
+                            val newVoice = voiceFlag.toInt() != 0
+                            myVoiceEnabled.set(newVoice)
+                            synchronized(micWakeLock) { micWakeLock.notifyAll() }
+                            if (len > 0 && len <= 1024) dis.skipBytes(len)
+                            val binderHealth = probeBinderAndAudioServerStatus()
+                            val trackInitialized = runCatching {
+                                session.virtualMicTrack.state == AudioTrack.STATE_INITIALIZED
+                            }.getOrDefault(false)
+                            if (binderHealth.healthy && trackInitialized) {
+                                runCatching {
+                                    if (session.virtualMicTrack.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                                        session.virtualMicTrack.play()
+                                    }
+                                    session.audioManager.isMicrophoneMute = false
+                                }
+                                val nowState = runCatching { session.virtualMicTrack.playState }.getOrDefault(-1)
+                                emitLine("ATTACH_OK:playState=$nowState:${binderHealth.summary}")
+                            } else {
+                                emitLine("ATTACH_LOST:trackInit=$trackInitialized:${binderHealth.summary}")
+                                running.set(false)
+                            }
                         }
                         else -> {
                             if (len > 0 && len <= 262144) dis.skipBytes(len)
@@ -685,7 +753,12 @@ object RootAudioPolicyProcess {
                 }
 
                 if (micRecord == null) {
-                    val opened = openMicRecorder(session.sampleRate, frameSamples, session.excludeUidApplied)
+                    val opened = openMicRecorder(
+                        audioManager = session.audioManager,
+                        sampleRate = session.sampleRate,
+                        frameSamples = frameSamples,
+                        excludeUidApplied = session.excludeUidApplied
+                    )
                     micRecord = opened?.first
                     micSourceUsed = opened?.second ?: -1
                     synchronized(micRecordLock) {
@@ -846,6 +919,7 @@ object RootAudioPolicyProcess {
         var lastLoggedMicUnderruns = 0L
         var lastTelemetryEmitMs = System.currentTimeMillis()
         var lastUnderrunEmitMs = 0L
+        var pumpFrameCounter = 0L
 
         fun transitionClipPhase(next: PumpStreamPhase, clipAvail: Int) {
             if (clipPhase != next) {
@@ -898,6 +972,15 @@ object RootAudioPolicyProcess {
             emitLine("LOG:StreamState component=TRACK from=CREATED to=PLAYING rate=${session.sampleRate}Hz")
 
             while (running.get()) {
+                pumpFrameCounter++
+                if (pumpFrameCounter % 250L == 0L) {
+                    val binderHealth = probeBinderAndAudioServerStatus()
+                    if (!binderHealth.healthy) {
+                        emitLine("LOG:AttachLost reason=audioserver_binder_lost detail=${binderHealth.summary}")
+                        running.set(false)
+                        break
+                    }
+                }
                 val curResetSeq = clipResetSeq.get()
                 if (curResetSeq != lastSeenResetSeq) {
                     lastSeenResetSeq = curResetSeq
@@ -1144,7 +1227,21 @@ object RootAudioPolicyProcess {
         }
     }
 
+    private fun findPhysicalBuiltInMic(audioManager: AudioManager): AudioDeviceInfo? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return null
+        return runCatching {
+            val inputs = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
+            val nonSubmix = inputs.filter { dev ->
+                dev.type != AudioDeviceInfo.TYPE_REMOTE_SUBMIX &&
+                    !dev.productName.toString().contains("submix", ignoreCase = true)
+            }
+            nonSubmix.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC }
+                ?: nonSubmix.firstOrNull()
+        }.getOrNull()
+    }
+
     private fun openMicRecorder(
+        audioManager: AudioManager,
         sampleRate: Int,
         frameSamples: Int,
         excludeUidApplied: Boolean
@@ -1158,6 +1255,7 @@ object RootAudioPolicyProcess {
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(frameSamples * 4)
+        val physicalMic = findPhysicalBuiltInMic(audioManager)
 
         for (src in sources) {
             try {
@@ -1169,6 +1267,15 @@ object RootAudioPolicyProcess {
                     minBuf * 2
                 )
                 if (rec.state == AudioRecord.STATE_INITIALIZED) {
+                    if (physicalMic != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        val pinned = runCatching { rec.setPreferredDevice(physicalMic) }.getOrDefault(false)
+                        if (pinned) {
+                            emitLine(
+                                "LOG:MicPreferredDevice id=${physicalMic.id} type=${physicalMic.type} " +
+                                    "name=${physicalMic.productName} exclUid=$excludeUidApplied"
+                            )
+                        }
+                    }
                     rec.startRecording()
                     if (rec.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
                         emitLine(
@@ -1199,6 +1306,66 @@ object RootAudioPolicyProcess {
         }
     }
 
+    private data class BinderAttachHealth(
+        val healthy: Boolean,
+        val summary: String
+    )
+
+    private fun probeBinderAndAudioServerStatus(): BinderAttachHealth {
+        return try {
+            val smClass = Class.forName("android.os.ServiceManager")
+            val checkService = smClass.getMethod("checkService", String::class.java)
+            val audioBinder = checkService.invoke(null, "audio") as? IBinder
+            val policyBinder = checkService.invoke(null, "media.audio_policy") as? IBinder
+            val flingerBinder = checkService.invoke(null, "media.audio_flinger") as? IBinder
+
+            val audioAlive = audioBinder?.isBinderAlive == true
+            val policyAlive = policyBinder?.isBinderAlive == true
+            val flingerAlive = flingerBinder?.isBinderAlive == true
+
+            val checkAfCode = runCatching {
+                val asClass = Class.forName("android.media.AudioSystem")
+                asClass.getMethod("checkAudioFlinger").invoke(null) as Int
+            }.getOrDefault(-19)
+            val afDesc = AudioPolicyStatusDecoder.describeBinderStatus(checkAfCode)
+            val healthy = policyAlive && flingerAlive && checkAfCode == 0
+            val summary = "audio=$audioAlive policy=$policyAlive flinger=$flingerAlive checkAf=$checkAfCode($afDesc)"
+            BinderAttachHealth(healthy = healthy, summary = summary)
+        } catch (t: Throwable) {
+            BinderAttachHealth(healthy = false, summary = "binderProbe=${formatThrowable(t)}")
+        }
+    }
+
+    private fun runBoundedShell(cmd: String, timeoutMs: Long = 700L): String {
+        return try {
+            val p = ProcessBuilder("sh", "-c", cmd).redirectErrorStream(true).start()
+            val text = BufferedReader(InputStreamReader(p.inputStream)).use { it.readText() }
+            if (!p.waitFor(timeoutMs, TimeUnit.MILLISECONDS)) {
+                p.destroyForcibly()
+            }
+            text.take(8192)
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
+    private fun verifyAudioserverAttachSnapshot(): AudioserverAttachSnapshot {
+        val pidOut = runBoundedShell("pidof audioserver 2>/dev/null", timeoutMs = 400L)
+        val policyOut = runBoundedShell(
+            "dumpsys media.audio_policy 2>/dev/null | grep -i -E 'Mix|Loopback|Preset|Submix|Rule' | head -n 45",
+            timeoutMs = 700L
+        )
+        val flingerOut = runBoundedShell(
+            "dumpsys media.audio_flinger 2>/dev/null | grep -i -E 'Submix|Loopback|Virtual|Standby|Active|AudioStreamIn' | head -n 45",
+            timeoutMs = 700L
+        )
+        return AudioserverVerifyParser.parseDumpsysAttachSummary(
+            audioPolicyDump = policyOut,
+            audioFlingerDump = flingerOut,
+            pidofAudioserver = pidOut
+        )
+    }
+
     private fun createAndRegisterPolicy(
         context: Context,
         audioManager: AudioManager,
@@ -1206,9 +1373,15 @@ object RootAudioPolicyProcess {
         policyLooper: Looper?,
         handlerThread: HandlerThread?
     ): Pair<PolicySession?, String> {
+        val binderHealth = probeBinderAndAudioServerStatus()
+        emitLine("LOG:BinderStatus ${binderHealth.summary} sdk=${Build.VERSION.SDK_INT}")
+        if (!binderHealth.healthy) {
+            return null to "Binder/HAL unavailable (${binderHealth.summary})"
+        }
+
         val sampleRates = listOf(preferredRate, 48000, 16000).distinct()
         val channelMasks = listOf(AudioFormat.CHANNEL_IN_MONO, AudioFormat.CHANNEL_OUT_MONO)
-        var lastError = "AudioPolicy unsupported on this device"
+        var lastError = "AudioPolicy unsupported on this device (${binderHealth.summary})"
 
         val mixingRuleClass = Class.forName("android.media.audiopolicy.AudioMixingRule")
         val mixingRuleBuilderClass = Class.forName("android.media.audiopolicy.AudioMixingRule\$Builder")
@@ -1237,9 +1410,9 @@ object RootAudioPolicyProcess {
             Int::class.javaPrimitiveType
         )
 
-        // Determine once whether this ROM supports UID exclusion so we pick the widest
-        // feedback-safe capture preset list AND cleanly retry compatible non-excluded fallback mixes
-        // if OEM registerAudioPolicy rejects UID exclusion at runtime.
+        // Probe whether this ROM accepts UID exclusion in rule construction, and cleanly fall back
+        // to the full 5-preset global non-excluded mix (backed by physical-mic preferredDevice pinning)
+        // whenever Android 14 AudioPolicyManager rejects UID exclusion.
         val probeUidResult = tryApplyExcludeUidRule(
             mixingRuleClass = mixingRuleClass,
             mixingRuleBuilderClass = mixingRuleBuilderClass,
@@ -1257,7 +1430,7 @@ object RootAudioPolicyProcess {
                 )
             }
             emitLine("LOG:ExcludeUidFailed reason=${classified.take(220)}")
-            emitLine("LOG:MixFallback action=compatible_mix_without_uid_excl exclUid=false")
+            emitLine("LOG:MixFallback action=global_mix_without_uid_excl exclUid=false")
         }
         val mixAttempts = RootPolicyDiagnostics.buildMixRuleAttempts(probeUidResult.applied)
         var loggedRuntimeUidFallback = false
@@ -1326,7 +1499,8 @@ object RootAudioPolicyProcess {
                             .invoke(audioManager, policy) as Int
 
                         if (regCode != 0) {
-                            lastError = "registerAudioPolicy returned error code $regCode"
+                            val statusLabel = AudioPolicyStatusDecoder.describeBinderStatus(regCode)
+                            lastError = "registerAudioPolicy returned $regCode ($statusLabel) at ${rate}Hz"
                             if (excludeApplied && !loggedRuntimeUidFallback) {
                                 loggedRuntimeUidFallback = true
                                 val classified = RootPolicyDiagnostics.classifyExcludeUidFailure(
@@ -1335,7 +1509,15 @@ object RootAudioPolicyProcess {
                                     detail = "registerAudioPolicy rejected UID-excluded mix at ${rate}Hz"
                                 )
                                 emitLine("LOG:ExcludeUidFailed reason=${classified.take(220)}")
-                                emitLine("LOG:MixFallback action=retry_compatible_mix exclUid=false presets=${AudioCapturePresetPolicy.formatPresetsSummary(presets)}")
+                                emitLine(
+                                    "LOG:MixFallback action=retry_global_mix exclUid=false binderStatus=$statusLabel " +
+                                        "presets=${AudioCapturePresetPolicy.formatPresetsSummary(presets)}"
+                                )
+                            } else {
+                                emitLine(
+                                    "LOG:BinderStatus registerAudioPolicy=$regCode($statusLabel) rate=${rate}Hz " +
+                                        "exclUid=$excludeApplied presets=${AudioCapturePresetPolicy.formatPresetsSummary(presets)}"
+                                )
                             }
                             continue
                         }
@@ -1346,7 +1528,7 @@ object RootAudioPolicyProcess {
                             .invoke(policy, audioMix) as AudioTrack
 
                         if (track.state != AudioTrack.STATE_INITIALIZED) {
-                            lastError = "createAudioTrackSource returned uninitialized AudioTrack"
+                            lastError = "createAudioTrackSource returned uninitialized AudioTrack (state=${track.state}, ${binderHealth.summary})"
                             runCatching {
                                 AudioManager::class.java.getMethod("unregisterAudioPolicy", audioPolicyClass)
                                     .invoke(audioManager, policy)
@@ -1355,6 +1537,10 @@ object RootAudioPolicyProcess {
                         }
 
                         val summary = AudioCapturePresetPolicy.formatPresetsSummary(presets)
+                        val attachSnap = verifyAudioserverAttachSnapshot()
+                        emitLine(
+                            "LOG:AudioserverVerify ${attachSnap.detail} rate=${rate}Hz exclUid=$excludeApplied presets=$summary"
+                        )
                         return PolicySession(
                             audioManager = audioManager,
                             policy = policy,
@@ -1366,7 +1552,7 @@ object RootAudioPolicyProcess {
                         ) to "OK"
                     } catch (t: Throwable) {
                         val unwrapped = unwrapThrowable(t)
-                        lastError = formatThrowable(t)
+                        lastError = "${formatThrowable(t)} (${binderHealth.summary})"
                         if (excludeApplied && !loggedRuntimeUidFallback) {
                             loggedRuntimeUidFallback = true
                             val classified = RootPolicyDiagnostics.classifyExcludeUidFailure(
@@ -1375,7 +1561,7 @@ object RootAudioPolicyProcess {
                                 detail = unwrapped.message
                             )
                             emitLine("LOG:ExcludeUidFailed reason=${classified.take(220)}")
-                            emitLine("LOG:MixFallback action=retry_compatible_mix exclUid=false presets=${AudioCapturePresetPolicy.formatPresetsSummary(presets)}")
+                            emitLine("LOG:MixFallback action=retry_global_mix exclUid=false presets=${AudioCapturePresetPolicy.formatPresetsSummary(presets)}")
                         }
                         if (registeredPolicy != null) {
                             runCatching {
@@ -1388,10 +1574,18 @@ object RootAudioPolicyProcess {
             }
         }
 
-        return null to lastError
+        val finalSnap = verifyAudioserverAttachSnapshot()
+        emitLine("LOG:AudioserverVerify status=ATTACH_FAILED ${finalSnap.detail} ${binderHealth.summary}")
+        return null to "$lastError | ${finalSnap.detail} | ${binderHealth.summary}"
     }
 
     private fun cleanupPolicySession(session: PolicySession) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            session.captureWatchCallback?.let { cb ->
+                runCatching { session.audioManager.unregisterAudioRecordingCallback(cb) }
+            }
+            session.captureWatchCallback = null
+        }
         try {
             if (session.virtualMicTrack.playState == AudioTrack.PLAYSTATE_PLAYING) {
                 session.virtualMicTrack.pause()

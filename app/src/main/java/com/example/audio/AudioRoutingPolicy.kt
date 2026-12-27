@@ -56,42 +56,52 @@ object AudioCapturePresetPolicy {
     }
 
     /**
+     * Global Root capture preset vector covering all 5 system recording paths so WhatsApp,
+     * Messenger, IMO, TikTok, Free Fire, SIM/VoIP calls, and native recorders cannot bypass
+     * Root AudioPolicy.
+     */
+    fun globalRootPolicyPresets(): IntArray = intArrayOf(
+        SOURCE_MIC,
+        SOURCE_VOICE_COMMUNICATION,
+        SOURCE_CAMCORDER,
+        SOURCE_VOICE_RECOGNITION,
+        SOURCE_UNPROCESSED
+    )
+
+    /**
      * Ordered AudioPolicy capture-preset registration attempts exclusively for the isolated Root
      * handler (`RootAudioPolicyProcess`).
-     * - When UID exclusion is active (`uid=0` excluded), safely registers all major mic-using
-     *   capture presets so Free Fire, SIM/VoIP calls, browsers/WebRTC, and recorders all receive
-     *   injected audio without self-feedback.
-     * - When UID exclusion is unavailable, omits VOICE_RECOGNITION and UNPROCESSED so Root's
-     *   own live mic recorder never loops back into itself.
-     * Always omits CAMCORDER to prevent OEM video-mic HAL rejections.
+     * Enforces the single global 5-path Root mic-injection surface (+ DEFAULT) regardless of
+     * whether Android 14 OEM policies accept or reject `RULE_EXCLUDE_UID`. Graceful subset
+     * fallbacks are retained at the end only if an OEM AudioPolicyManager rejects a specific preset.
      */
     fun buildRootPolicyPresetAttempts(excludeUidApplied: Boolean): List<IntArray> {
-        return if (excludeUidApplied) {
-            listOf(
-                intArrayOf(
-                    SOURCE_MIC,
-                    SOURCE_VOICE_COMMUNICATION,
-                    SOURCE_DEFAULT,
-                    SOURCE_VOICE_RECOGNITION,
-                    SOURCE_UNPROCESSED
-                ),
-                intArrayOf(
-                    SOURCE_MIC,
-                    SOURCE_VOICE_COMMUNICATION,
-                    SOURCE_DEFAULT
-                ),
-                primaryPolicyPresets()
-            )
-        } else {
-            listOf(
-                intArrayOf(
-                    SOURCE_MIC,
-                    SOURCE_VOICE_COMMUNICATION,
-                    SOURCE_DEFAULT
-                ),
-                primaryPolicyPresets()
-            )
-        }
+        // Keep parameter for caller/attempt-spec parity; both UID-isolated and preferred-device-isolated
+        // Root paths enforce all 5 global capture presets first.
+        val allFiveWithDefault = intArrayOf(
+            SOURCE_MIC,
+            SOURCE_VOICE_COMMUNICATION,
+            SOURCE_CAMCORDER,
+            SOURCE_VOICE_RECOGNITION,
+            SOURCE_UNPROCESSED,
+            SOURCE_DEFAULT
+        )
+        return listOf(
+            allFiveWithDefault,
+            globalRootPolicyPresets(),
+            intArrayOf(
+                SOURCE_MIC,
+                SOURCE_VOICE_COMMUNICATION,
+                SOURCE_CAMCORDER,
+                SOURCE_DEFAULT
+            ),
+            intArrayOf(
+                SOURCE_MIC,
+                SOURCE_VOICE_COMMUNICATION,
+                SOURCE_DEFAULT
+            ),
+            primaryPolicyPresets()
+        )
     }
 
     const val DEFAULT_MIX_SAMPLE_RATE = 48000
@@ -226,7 +236,10 @@ object AudioCaptureAttachmentPolicy {
 
     fun isRoutableCaptureSource(source: Int): Boolean {
         return source == AudioCapturePresetPolicy.SOURCE_MIC ||
-            source == AudioCapturePresetPolicy.SOURCE_VOICE_COMMUNICATION
+            source == AudioCapturePresetPolicy.SOURCE_VOICE_COMMUNICATION ||
+            source == AudioCapturePresetPolicy.SOURCE_CAMCORDER ||
+            source == AudioCapturePresetPolicy.SOURCE_VOICE_RECOGNITION ||
+            source == AudioCapturePresetPolicy.SOURCE_UNPROCESSED
     }
 
     fun hasRoutableCaptureSession(activeSources: IntArray): Boolean {
@@ -281,7 +294,11 @@ object RootPolicyDiagnostics {
                 "SDK check (SDK=$sdkInt): $msg"
             }
             else -> {
-                val codePart = if (regCode != null) " (code=$regCode)" else ""
+                val codePart = if (regCode != null) {
+                    " (code=$regCode:${AudioPolicyStatusDecoder.describeBinderStatus(regCode)})"
+                } else {
+                    ""
+                }
                 val msg = cleanDetail.ifBlank { throwableName ?: "AudioPolicy rejected UID exclusion rule" }
                 "OEM/AudioPolicy rejection$codePart: $msg"
             }
@@ -290,12 +307,13 @@ object RootPolicyDiagnostics {
 
     /**
      * Ordered mix registration plan for RootAudioPolicyProcess:
-     * When UID exclusion passes builder construction, try the UID-isolated mixes first,
-     * followed cleanly by compatible non-UID-excluded fallback mixes (omitting VOICE_RECOGNITION
-     * and UNPROCESSED) so OEM registerAudioPolicy rejections recover cleanly without failing startup.
+     * When UID exclusion passes builder construction, tries global UID-isolated mixes first,
+     * followed cleanly by non-UID-excluded global mixes covering all 5 capture paths
+     * (MIC, VOICE_COMMUNICATION, CAMCORDER, VOICE_RECOGNITION, UNPROCESSED) so Android 14
+     * `exclUid` rejections never force a narrow fallback or SPEAKER drop.
      */
     fun buildMixRuleAttempts(probeExcludeUidApplied: Boolean): List<MixAttemptSpec> {
-        val out = ArrayList<MixAttemptSpec>(5)
+        val out = ArrayList<MixAttemptSpec>(10)
         if (probeExcludeUidApplied) {
             AudioCapturePresetPolicy.buildRootPolicyPresetAttempts(excludeUidApplied = true)
                 .forEach { presets -> out.add(MixAttemptSpec(excludeUid = true, presets = presets)) }
@@ -305,4 +323,89 @@ object RootPolicyDiagnostics {
         return out
     }
 }
+
+object AudioPolicyStatusDecoder {
+    fun describeBinderStatus(code: Int): String = when (code) {
+        0 -> "OK"
+        -1 -> "INVALID_OPERATION_OR_DENIED"
+        -12 -> "NO_MEMORY"
+        -13 -> "PERMISSION_DENIED_SELINUX"
+        -16 -> "BUSY_OR_EXISTS"
+        -19 -> "NO_INIT_HAL_UNREADY"
+        -22 -> "BAD_VALUE_POLICY_REJECTED"
+        -32 -> "DEAD_OBJECT_AUDIOSERVER_DIED"
+        -38 -> "INVALID_OPERATION_UNSUPPORTED"
+        else -> "STATUS_$code"
+    }
+}
+
+data class AudioserverAttachSnapshot(
+    val audioserverPid: String,
+    val hasDynamicMixInPolicy: Boolean,
+    val hasLoopbackOrSubmixInFlinger: Boolean,
+    val mixCount: Int,
+    val detail: String
+)
+
+object AudioserverVerifyParser {
+    private val policyMixTokens = listOf(
+        "mpolicymixes",
+        "mix ",
+        "route_flag_loop_back",
+        "loop_back",
+        "capturepreset",
+        "remote_submix",
+        "audiomix"
+    )
+    private val flingerSubmixTokens = listOf(
+        "remote_submix",
+        "loopback",
+        "virtual",
+        "r_submix",
+        "submix"
+    )
+
+    fun parseDumpsysAttachSummary(
+        audioPolicyDump: String,
+        audioFlingerDump: String,
+        pidofAudioserver: String = ""
+    ): AudioserverAttachSnapshot {
+        val cleanPid = pidofAudioserver.trim()
+            .split(Regex("\\s+"))
+            .firstOrNull { it.all { ch -> ch.isDigit() } && it.isNotEmpty() }
+            ?: "none"
+
+        val policyLines = audioPolicyDump.lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .toList()
+        val matchedPolicyLines = policyLines.count { line ->
+            val lower = line.lowercase()
+            policyMixTokens.any { token -> lower.contains(token) }
+        }
+
+        val flingerLines = audioFlingerDump.lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .toList()
+        val hasSubmixInFlinger = flingerLines.any { line ->
+            val lower = line.lowercase()
+            flingerSubmixTokens.any { token -> lower.contains(token) }
+        }
+        val activeFlingerThreads = flingerLines.count { line ->
+            val lower = line.lowercase()
+            lower.contains("standby: no") || lower.contains("active clients")
+        }
+
+        val detail = "audioserverPid=$cleanPid policyMixMatches=$matchedPolicyLines flingerSubmix=$hasSubmixInFlinger activeFlingerThreads=$activeFlingerThreads"
+        return AudioserverAttachSnapshot(
+            audioserverPid = cleanPid,
+            hasDynamicMixInPolicy = matchedPolicyLines > 0,
+            hasLoopbackOrSubmixInFlinger = hasSubmixInFlinger,
+            mixCount = matchedPolicyLines,
+            detail = detail
+        )
+    }
+}
+
 

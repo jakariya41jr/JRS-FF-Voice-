@@ -98,6 +98,12 @@ class RootAudioInjectorClient(context: android.content.Context? = null) {
     private var lastPongAtMs: Long = 0L
 
     @Volatile
+    private var attachLatch: CountDownLatch? = null
+
+    @Volatile
+    private var attachVerifyOk: Boolean = false
+
+    @Volatile
     private var lastFailureReason: String? = null
 
     @Volatile
@@ -196,6 +202,16 @@ class RootAudioInjectorClient(context: android.content.Context? = null) {
                             }
                         } else if (trimmed == "PONG") {
                             lastPongAtMs = System.currentTimeMillis()
+                        } else if (trimmed.startsWith("ATTACH_OK")) {
+                            attachVerifyOk = true
+                            attachLatch?.countDown()
+                        } else if (trimmed.startsWith("ATTACH_LOST")) {
+                            attachVerifyOk = false
+                            attachLatch?.countDown()
+                            if (collectedLogs.size < 10) {
+                                collectedLogs.add(trimmed)
+                            }
+                            DiagnosticLogger.warn("AUDIO", "RootPipe: $trimmed")
                         } else if (trimmed == "STOPPED") {
                             if (collectedLogs.size < 10) {
                                 collectedLogs.add("process reported STOPPED")
@@ -288,6 +304,27 @@ class RootAudioInjectorClient(context: android.content.Context? = null) {
     fun resumeUplink(myVoiceEnabled: Boolean): Boolean {
         if (!isRunning) return false
         return sendControlPacket(RootAudioPolicyProcess.CMD_RESUME_UPLINK, myVoiceEnabled)
+    }
+
+    fun verifyAttach(myVoiceEnabled: Boolean, timeoutMs: Long = 350L): Boolean {
+        if (!isRunning) return false
+        val latch = CountDownLatch(1)
+        attachVerifyOk = false
+        attachLatch = latch
+        if (!sendControlPacket(RootAudioPolicyProcess.CMD_VERIFY_ATTACH, myVoiceEnabled)) {
+            attachLatch = null
+            return false
+        }
+        val signaled = try {
+            latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            false
+        } finally {
+            if (attachLatch === latch) {
+                attachLatch = null
+            }
+        }
+        return if (signaled) attachVerifyOk else isRunning
     }
 
     fun sendPcm(
@@ -404,6 +441,11 @@ class RootAudioInjectorClient(context: android.content.Context? = null) {
 
     private fun shouldForwardDiagLog(msg: String): Boolean {
         return msg.startsWith("PolicyPresets=") ||
+            msg.startsWith("BinderStatus") ||
+            msg.startsWith("AudioserverVerify") ||
+            msg.startsWith("AttachLost") ||
+            msg.startsWith("RootCaptureWatch") ||
+            msg.startsWith("MicPreferredDevice") ||
             msg.startsWith("MicCapture") ||
             msg.startsWith("MicWarmupFilled") ||
             msg.startsWith("MicSourceReleased") ||

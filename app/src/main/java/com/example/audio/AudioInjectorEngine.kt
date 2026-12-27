@@ -93,6 +93,7 @@ interface AudioInjectorEngine {
     fun stopClip(myVoiceEnabled: Boolean)
     fun sendPing(myVoiceEnabled: Boolean): Boolean
     fun resumeUplink(myVoiceEnabled: Boolean): Boolean = sendPing(myVoiceEnabled)
+    fun verifyAttach(myVoiceEnabled: Boolean): Boolean = sendPing(myVoiceEnabled)
     fun stop()
     fun resetStaleState()
     fun getLogFile(): File? = null

@@ -60,6 +60,9 @@ data class RootAudioCapabilities(
     val selinuxMode: String = "Unknown",
     val binderReady: Boolean = false,
     val audioServiceReady: Boolean = false,
+    val audioPolicyServiceOk: Boolean = false,
+    val audioFlingerOk: Boolean = false,
+    val audioServerPid: String? = null,
     val loopbackCardIndex: Int? = null,
     val tinyplayPath: String? = null,
     val tinymixPath: String? = null,
@@ -349,9 +352,17 @@ class RootChecker(
         }
         val binderReady = executeSuCommand("test -c /dev/binder || test -c /dev/vndbinder || test -e /dev/binderfs/binder").first == 0
         val audioServiceOut = executeSuCommand("service check audio 2>/dev/null").second
+        val audioPolicyOut = executeSuCommand("service check media.audio_policy 2>/dev/null").second
+        val audioFlingerOut = executeSuCommand("service check media.audio_flinger 2>/dev/null").second
         val audioServiceFound = RootAudioParser.parseAudioServiceFound(audioServiceOut)
-        val audioServerRunning = executeSuCommand("pidof audioserver 2>/dev/null").first == 0
-        val audioServiceReady = audioServiceFound
+        val audioPolicyFound = RootAudioParser.parseAudioServiceFound(audioPolicyOut)
+        val audioFlingerFound = RootAudioParser.parseAudioServiceFound(audioFlingerOut)
+        val audioServerPidRes = executeSuCommand("pidof audioserver 2>/dev/null")
+        val audioServerPid = audioServerPidRes.second.trim()
+            .split(Regex("\\s+"))
+            .firstOrNull { it.isNotEmpty() && it.all(Char::isDigit) }
+        val audioServerRunning = audioServerPidRes.first == 0 && audioServerPid != null
+        val audioServiceReady = audioServiceFound && audioPolicyFound && audioFlingerFound
 
         val appProcessCheck = executeSuCommand("test -x /system/bin/app_process || test -x /system/bin/app_process64 || command -v app_process")
         val apkPath = getAppApkPath()
@@ -413,12 +424,14 @@ class RootChecker(
             if (!audioServiceFound) {
                 add(
                     if (audioServerRunning) {
-                        "AudioService unregistered (SELinux/binder blocked)"
+                        "audio service unregistered (SELinux/binder blocked)"
                     } else {
                         "audioserver not running"
                     }
                 )
             }
+            if (!audioPolicyFound) add("media.audio_policy binder missing")
+            if (!audioFlingerFound) add("media.audio_flinger binder missing")
             if (selinuxMode == "Enforcing") add("SELinux Enforcing (AudioPolicy may be restricted)")
             if (apkPath.isBlank()) add("APK sourceDir unavailable")
             if (loopbackIdx == null) add("ALSA snd-aloop card missing")
@@ -430,7 +443,9 @@ class RootChecker(
             append(" • app_process: ").append(if (appProcessAvailable) "Ready" else "Unavailable")
             append("\nSELinux: ").append(selinuxMode)
             append(" • Binder: ").append(if (binderReady) "OK" else "Missing")
-            append(" • AudioService: ").append(if (audioServiceReady) "OK" else "Unavailable")
+            append(" • audioserver: ").append(audioServerPid ?: "Down")
+            append("\nAudioPolicy: ").append(if (audioPolicyFound) "OK" else "Missing")
+            append(" • AudioFlinger: ").append(if (audioFlingerFound) "OK" else "Missing")
             append("\nLoopback Card: ").append(loopbackIdx?.let { "Card $it" } ?: "Not detected")
             append(" • tinyplay: ").append(tinyplayPath ?: "Missing")
             append(" • tinymix: ").append(tinymixPath ?: "Missing")
@@ -450,6 +465,9 @@ class RootChecker(
             selinuxMode = selinuxMode,
             binderReady = binderReady,
             audioServiceReady = audioServiceReady,
+            audioPolicyServiceOk = audioPolicyFound,
+            audioFlingerOk = audioFlingerFound,
+            audioServerPid = audioServerPid,
             loopbackCardIndex = loopbackIdx,
             tinyplayPath = tinyplayPath,
             tinymixPath = tinymixPath,
@@ -462,7 +480,9 @@ class RootChecker(
         _audioCapabilities.value = caps
         DiagnosticLogger.info(
             "ROOT",
-            "Probe complete: mode=${mode.name} su=$suBin selinux=$selinuxMode binder=$binderReady audio=$audioServiceReady loopback=${loopbackIdx ?: "none"} tinyplay=${tinyplayPath != null} tinymix=${tinymixPath != null}"
+            "Probe complete: mode=${mode.name} su=$suBin selinux=$selinuxMode binder=$binderReady " +
+                "audioserver=${audioServerPid ?: "none"} audio=$audioServiceFound policy=$audioPolicyFound " +
+                "flinger=$audioFlingerFound loopback=${loopbackIdx ?: "none"} tinyplay=${tinyplayPath != null} tinymix=${tinymixPath != null}"
         )
         return caps
     }

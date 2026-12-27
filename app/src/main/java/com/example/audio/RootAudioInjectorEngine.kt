@@ -116,6 +116,10 @@ class RootAudioInjectorEngine(
         return client.resumeUplink(myVoiceEnabled)
     }
 
+    override fun verifyAttach(myVoiceEnabled: Boolean): Boolean {
+        return client.verifyAttach(myVoiceEnabled)
+    }
+
     override fun stop() {
         client.stop()
     }
