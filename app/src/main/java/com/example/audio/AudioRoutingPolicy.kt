@@ -64,15 +64,16 @@ object AudioCapturePresetPolicy {
     /**
      * Ordered AudioPolicy capture-preset registration attempts exclusively for the isolated Root
      * handler (`RootAudioPolicyProcess`):
-     * Starts with `[MIC, VOICE_COMMUNICATION]` (identical to the proven Smali path), then
-     * tries `[MIC, VOICE_COMMUNICATION, CAMCORDER]` and simpler fallbacks only if rejected.
+     * Starts with `[MIC, VOICE_COMMUNICATION, CAMCORDER]` so Free Fire, SIM calls, WhatsApp,
+     * Messenger, and IMO voice/video notes all match cleanly, then falls back to
+     * `[MIC, VOICE_COMMUNICATION]`, `[MIC, VOICE_COMMUNICATION, DEFAULT]`, and `[MIC]`.
      * Deliberately excludes `VOICE_RECOGNITION` and `UNPROCESSED` so `My Voice` (`AudioRecord`)
      * always reads the real physical hardware microphone even when `exclUid=false`.
      */
     fun buildRootPolicyPresetAttempts(excludeUidApplied: Boolean): List<IntArray> {
         return listOf(
-            primaryPolicyPresets(),
             extendedPolicyPresets(),
+            primaryPolicyPresets(),
             intArrayOf(
                 SOURCE_MIC,
                 SOURCE_VOICE_COMMUNICATION,

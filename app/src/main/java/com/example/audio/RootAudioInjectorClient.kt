@@ -380,7 +380,7 @@ class RootAudioInjectorClient(context: android.content.Context? = null) {
             val bb = ByteBuffer.allocate(byteLen).order(ByteOrder.LITTLE_ENDIAN)
             for (i in 0 until chunkCount) {
                 val normalized = (monoSamples[offset + i].toFloat() / 32768f) * clampedGain
-                val limited = PcmLimiterMath.softLimitWithCeiling(normalized)
+                val limited = PcmLimiterMath.softLimitNormalized(normalized, threshold = 0.85f)
                 val scaled = kotlin.math.round(limited * 32767f).toInt().coerceIn(-32768, 32767)
                 bb.putShort(scaled.toShort())
             }

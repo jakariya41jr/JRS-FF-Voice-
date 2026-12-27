@@ -1164,19 +1164,26 @@ class SoundEngine(
             try {
                 runCatching { AndroidProcess.setThreadPriority(AndroidProcess.THREAD_PRIORITY_MORE_FAVORABLE) }
 
-                // Fast path: pre-buffer short/medium voice clips completely before starting uplink.
-                val preDecoded = PcmAudioDecoder.decodeAllPcm(
-                    file = file,
-                    maxSamples = ClipPcmFormatter.MAX_PREBUFFER_CLIP_SAMPLES,
-                    isCancelled = isCancelledNow
-                )
+                // Only pre-buffer short clips (<= 18s and <= 1.5MB) in memory so longer songs and
+                // heavy MP3/M4A/MP4 files start streaming within ~20ms and never time out formatReadyLatch.
+                val shouldPreDecode = card.durationMs in 1L..18_000L && file.length() in 1L..1_500_000L
+                val preDecoded = if (shouldPreDecode) {
+                    PcmAudioDecoder.decodeAllPcm(
+                        file = file,
+                        maxSamples = ClipPcmFormatter.MAX_PREBUFFER_CLIP_SAMPLES,
+                        isCancelled = isCancelledNow
+                    )
+                } else {
+                    null
+                }
                 if (preDecoded != null && !isCancelledNow()) {
+                    val srcRate = preDecoded.sampleRate.coerceIn(8000, 192000)
                     val outRate = if (targetRate > 0) targetRate else preDecoded.sampleRate.coerceIn(8000, 48000)
                     val outCh = if (targetRate > 0) 1 else preDecoded.channelCount.coerceIn(1, 2)
                     val loudness = PcmLoudnessNormalizer.analyzeNormalizedGain(
                         samples = preDecoded.samples,
                         sampleCount = preDecoded.samples.size,
-                        sampleRate = preDecoded.sampleRate,
+                        sampleRate = srcRate,
                         channels = preDecoded.channelCount,
                         userGainDb = card.normalizedGainDb,
                         normalizeEnabled = prefs.normalizeVolume.value
@@ -1193,11 +1200,11 @@ class SoundEngine(
                         )
                     )
                     PcmLimiterMath.applySteadyGainAndLimit(preDecoded.samples, preDecoded.samples.size, loudness.linearGain)
-                    val matched = if (targetRate > 0) {
+                    val matched = if (targetRate > 0 || srcRate != outRate) {
                         PcmResampler.toMonoAndResample(
                             samples = preDecoded.samples,
                             sampleCount = preDecoded.samples.size,
-                            srcRate = preDecoded.sampleRate,
+                            srcRate = srcRate,
                             srcChannels = preDecoded.channelCount,
                             dstRate = outRate
                         )
@@ -1259,12 +1266,12 @@ class SoundEngine(
                     file = file,
                     isCancelled = isCancelledNow,
                     onFormatReady = { sr, ch, probedDurMs ->
-                        val safeSr = sr.coerceIn(8000, 48000)
+                        val safeSr = sr.coerceIn(8000, 192000)
                         val safeCh = ch.coerceIn(1, 2)
-                        outRate = if (targetRate > 0) targetRate else safeSr
+                        outRate = if (targetRate > 0) targetRate else safeSr.coerceIn(8000, 48000)
                         outCh = if (targetRate > 0) 1 else safeCh
                         if (probedDurMs > 0L) totalDurMs = probedDurMs
-                        if (targetRate > 0) {
+                        if (targetRate > 0 || safeSr != outRate) {
                             streamResampler = StreamingLinearResampler(safeSr, safeCh, outRate)
                         }
                         streamNormalizer = StreamingLoudnessNormalizer(
@@ -1355,16 +1362,23 @@ class SoundEngine(
             start()
         }
 
-        // Wait for format probe & reserved ring buffer allocation (fast — happens in ms).
-        try {
-            formatReadyLatch.await(2500L, TimeUnit.MILLISECONDS)
+        // Wait for format probe & reserved ring buffer allocation (generous guard for slow OEM codecs under game load).
+        val latchReady = try {
+            formatReadyLatch.await(6000L, TimeUnit.MILLISECONDS)
         } catch (_: InterruptedException) {
             ringRef?.wakeAll()
             return false
         }
 
         val ring = ringRef
-        if (formatError || ring == null || isCancelledNow()) {
+        if (!latchReady || formatError || ring == null || isCancelledNow()) {
+            if (!isCancelledNow()) {
+                DiagnosticLogger.warn(
+                    "AUDIO",
+                    "Clip decode failed title=${card.title.take(24)} fmt=${card.format} dur=${card.durationMs}ms " +
+                        "bytes=${file.length()} latchReady=$latchReady formatError=$formatError ringNull=${ring == null}"
+                )
+            }
             ring?.wakeAll()
             runCatching { producerThread.join(250L) }
             if (shizukuClipTemp != null) {
@@ -1440,6 +1454,7 @@ class SoundEngine(
         val mixerFrame = ShortArray(frameSamples)
         val guardrail = UnderrunGuardrail(sampleRate = resolvedRate, channels = resolvedChannels)
         var dryAfterEos = false
+        var lastTrackVol = steadyVolumeScalar()
 
         val mixerThread = Thread {
             runCatching { AndroidProcess.setThreadPriority(AndroidProcess.THREAD_PRIORITY_AUDIO) }
@@ -1510,7 +1525,10 @@ class SoundEngine(
 
                         if (track != null) {
                             try {
-                                track.setVolume(volScalar)
+                                if (kotlin.math.abs(volScalar - lastTrackVol) > 0.002f) {
+                                    track.setVolume(volScalar)
+                                    lastTrackVol = volScalar
+                                }
                                 val written = if (elevatedUplinkActive) {
                                     // Non-blocking monitor write prevents a stalled VoIP/speaker route from starving Root or Shizuku uplink.
                                     track.write(mixerFrame, 0, frameSamples, AudioTrack.WRITE_NON_BLOCKING).coerceAtLeast(0)
@@ -1591,6 +1609,11 @@ class SoundEngine(
                 activeTrack = null
             }
             releaseTrack(track, flushPending = !completedNormally)
+        } else if (completedNormally && activeEngine.backendType == AudioBackendType.ROOT && activeEngine.isRunning) {
+            try {
+                Thread.sleep(TtsAudioBufferingHelper.ROOT_RING_DRAIN_MS)
+            } catch (_: InterruptedException) {
+            }
         }
         val activeLoopProc = loopbackProcess
         if (completedNormally && activeLoopProc != null) {
@@ -1800,6 +1823,7 @@ class SoundEngine(
             ClipPcmFormatter.PREBUFFER_DURATION_MS
         )
         var sentSamples = 0L
+        var lastTtsTrackVol = steadyVolumeScalar()
         try {
             while (offset < paddedSamples.size && !cancelled.get() && playbackGeneration.get() == generation) {
                 if (chunkCounter % 25 == 0 && !accessGateCheck()) {
@@ -1829,7 +1853,10 @@ class SoundEngine(
                     volumeGain = volScalar
                 )
 
-                localTrack.setVolume(volScalar)
+                if (kotlin.math.abs(volScalar - lastTtsTrackVol) > 0.002f) {
+                    localTrack.setVolume(volScalar)
+                    lastTtsTrackVol = volScalar
+                }
                 val written = if (elevatedUplinkActive) {
                     // Never block or abort elevated TTS uplink if the local speaker monitor route stalls
                     // during a cellular/SIM call, VoIP call, or voice-note recording.
@@ -2374,12 +2401,12 @@ class SoundEngine(
         }
         lastTransitionRebindMs = now
         engineScope.launch(Dispatchers.IO) {
-            routeConfigMutex.withLock {
+            val desiredVoice = routeConfigMutex.withLock {
                 if (activeEngine.backendType != AudioBackendType.ROOT ||
                     _injectionStatus.value.mode == InjectionMode.OFF ||
                     !userRequestedInjection.get()
                 ) {
-                    return@withLock
+                    return@withLock null
                 }
                 if (!rootEngine.isRunning) {
                     if (!isRecoveringRoot.get()) {
@@ -2387,14 +2414,18 @@ class SoundEngine(
                             handleUnexpectedRootInjectorDrop("Root process missing during $trigger ($detail)")
                         }
                     }
-                    return@withLock
+                    return@withLock null
                 }
-                val desiredVoice = _myVoiceEnabled.value
-                rootEngine.resumeUplink(desiredVoice)
-                rootChecker.applyMicBlockState(blockMic = !desiredVoice)
-                if (sourcesChanged) {
-                    logActiveRoutingSnapshot(trigger)
-                }
+                val voice = _myVoiceEnabled.value
+                rootEngine.resumeUplink(voice)
+                voice
+            } ?: return@launch
+
+            // Keep potentially slow su/tinymix shell calls outside routeConfigMutex so rapid
+            // My Voice toggles and clip starts are never stalled during app transitions.
+            rootChecker.applyMicBlockState(blockMic = !desiredVoice)
+            if (sourcesChanged) {
+                logActiveRoutingSnapshot(trigger)
             }
         }
     }

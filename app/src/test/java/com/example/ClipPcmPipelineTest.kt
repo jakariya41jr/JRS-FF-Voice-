@@ -172,7 +172,7 @@ class ClipPcmPipelineTest {
             channels = 1,
             normalizeEnabled = true
         )
-        assertTrue("Quiet clip should receive positive boost, got ${quietAnalysis.appliedGainDb} dB", quietAnalysis.appliedGainDb > 6.0f)
+        assertTrue("Quiet clip should receive steady positive boost (<= +6 dB), got ${quietAnalysis.appliedGainDb} dB", quietAnalysis.appliedGainDb in 5.5f..6.01f)
 
         // Hot clip near 0 dBFS
         val hotClip = ShortArray(rate / 4) { i ->
@@ -188,19 +188,69 @@ class ClipPcmPipelineTest {
     }
 
     @Test
-    fun streamingLoudnessNormalizer_smoothlyConvergesWithoutJumping() {
+    fun streamingLoudnessNormalizer_keepsConstantSteadyGainWithoutPumping() {
         val rate = 48000
-        val normalizer = com.example.audio.StreamingLoudnessNormalizer(sampleRate = rate, channels = 1, normalizeEnabled = true)
+        val normalizer = com.example.audio.StreamingLoudnessNormalizer(
+            sampleRate = rate,
+            channels = 1,
+            userGainDb = 2.0f,
+            normalizeEnabled = true
+        )
+        val initialGain = normalizer.currentAppliedGainDb()
+        assertEquals(2.0f, initialGain, 1e-4f)
+
         val chunkSize = 2048
-        repeat(5) {
-            val quietChunk = ShortArray(chunkSize) { i ->
-                (sin(2.0 * PI * 220.0 * i / rate) * 1200.0).toInt().toShort()
+        // Alternating very quiet and very loud chunks must NOT pump gain up or down
+        repeat(6) { idx ->
+            val amp = if (idx % 2 == 0) 900.0 else 28000.0
+            val chunk = ShortArray(chunkSize) { i ->
+                (sin(2.0 * PI * 220.0 * i / rate) * amp).toInt().toShort()
             }
-            val before = normalizer.currentAppliedGainDb()
-            normalizer.applyChunk(quietChunk, quietChunk.size)
-            val after = normalizer.currentAppliedGainDb()
-            assertTrue("Gain should slew smoothly upwards (before=$before, after=$after)", after > before && (after - before) < 1.5f)
+            normalizer.applyChunk(chunk, chunk.size)
+            assertEquals(initialGain, normalizer.currentAppliedGainDb(), 1e-5f)
         }
+    }
+
+    @Test
+    fun pcmAudioDecoder_decodeRawPcmBytesToShorts_handlesFloat8Bit24Bit32BitAndSurround() {
+        // Float PCM: [0.0f, 0.5f, -0.5f]
+        val floatBuf = java.nio.ByteBuffer.allocate(12).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        floatBuf.putFloat(0.0f).putFloat(0.5f).putFloat(-0.5f)
+        val fromFloat = com.example.audio.PcmAudioDecoder.decodeRawPcmBytesToShorts(floatBuf.array(), pcmEncoding = 4, srcChannels = 1)
+        assertEquals(3, fromFloat.size)
+        assertEquals(0.toShort(), fromFloat[0])
+        assertTrue(fromFloat[1] in 16380..16385)
+        assertTrue(fromFloat[2] in -16385..-16380)
+
+        // Unsigned 8-bit PCM: [128, 255, 0]
+        val from8 = com.example.audio.PcmAudioDecoder.decodeRawPcmBytesToShorts(
+            byteArrayOf(128.toByte(), 255.toByte(), 0.toByte()),
+            pcmEncoding = 3,
+            srcChannels = 1
+        )
+        assertArrayEquals(shortArrayOf(0, 32512, -32768), from8)
+
+        // 24-bit packed LE PCM: 0x004000 (+16384 in top 16 bits)
+        val from24 = com.example.audio.PcmAudioDecoder.decodeRawPcmBytesToShorts(
+            byteArrayOf(0x00, 0x00, 0x40),
+            pcmEncoding = 21,
+            srcChannels = 1
+        )
+        assertEquals(shortArrayOf(16384).toList(), from24.toList())
+
+        // 32-bit LE PCM: 0x40000000 -> +16384
+        val intBuf = java.nio.ByteBuffer.allocate(4).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        intBuf.putInt(0x40000000)
+        val from32 = com.example.audio.PcmAudioDecoder.decodeRawPcmBytesToShorts(intBuf.array(), pcmEncoding = 22, srcChannels = 1)
+        assertEquals(shortArrayOf(16384).toList(), from32.toList())
+
+        // 6-channel surround downmix -> mono average
+        val surround = java.nio.ByteBuffer.allocate(12).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        for (v in shortArrayOf(6000, 6000, 6000, 6000, 6000, 6000)) {
+            surround.putShort(v)
+        }
+        val from6ch = com.example.audio.PcmAudioDecoder.decodeRawPcmBytesToShorts(surround.array(), pcmEncoding = 2, srcChannels = 6)
+        assertArrayEquals(shortArrayOf(6000), from6ch)
     }
 
     @Test

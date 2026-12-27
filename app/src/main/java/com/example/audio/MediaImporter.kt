@@ -420,11 +420,11 @@ class MediaImporter(private val context: Context) {
             val rmsDb = (20.0 * log10(rms.coerceAtLeast(1e-5))).toFloat()
             val peakDb = (20.0 * log10(peakNorm.coerceAtLeast(1e-5))).toFloat()
 
-            val targetRmsDb = -14.0f
+            val targetRmsDb = -16.0f
             val desiredGain = targetRmsDb - rmsDb
-            // Soft peak limiter headroom guard: keep peak <= -1.0 dBFS before limiter stage
-            val maxSafeGain = (-1.0f - peakDb).coerceAtLeast(-6.0f)
-            desiredGain.coerceIn(-9.0f, minOf(9.0f, maxSafeGain + 2.0f))
+            // Keep peak safely at or below -1.5 dBFS so clips never clip or trigger VoIP AGC pumping
+            val maxSafeGain = -1.5f - peakDb
+            minOf(desiredGain, maxSafeGain).coerceIn(-9.0f, 6.0f)
         } catch (_: Throwable) {
             0f
         } finally {

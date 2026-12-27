@@ -202,18 +202,16 @@ object PcmLoudnessNormalizer {
         }
 
         val boundedUserDb = userGainDb.coerceIn(-9f, 9f)
-        val measuredAdjustDb = if (activeRms > 0.001f) {
-            (TARGET_RMS_DBFS - inRmsDbfs).coerceIn(MIN_NORM_GAIN_DB, MAX_NORM_GAIN_DB)
+        // Use a single steady whole-clip gain with clean peak headroom so clips never clip
+        // or pump Android/VoIP AGC. Only fall back to stored user gain if measurement is silent.
+        var targetGainDb = if (activeRms > 0.001f) {
+            (TARGET_RMS_DBFS - inRmsDbfs).coerceIn(MIN_NORM_GAIN_DB, 6.0f)
         } else {
-            0f
+            boundedUserDb.coerceIn(-9f, 6.0f)
         }
-        // Prefer pre-computed user card gain if extreme noise floor made measurement empty,
-        // otherwise combine gently while keeping peaks safely bounded for soft limiting.
-        var targetGainDb = (measuredAdjustDb + (boundedUserDb * 0.35f)).coerceIn(MIN_NORM_GAIN_DB, MAX_NORM_GAIN_DB)
         if (peakLinear > 0.001f) {
-            // Allow up to +3 dB soft saturation into the -1.5 dBFS ceiling without slamming the limiter
-            val maxPeakSafeDb = (TARGET_PEAK_CEILING_DBFS - inPeakDbfs) + 3.0f
-            targetGainDb = minOf(targetGainDb, maxPeakSafeDb).coerceIn(MIN_NORM_GAIN_DB, MAX_NORM_GAIN_DB)
+            val maxPeakSafeDb = TARGET_PEAK_CEILING_DBFS - inPeakDbfs
+            targetGainDb = minOf(targetGainDb, maxPeakSafeDb).coerceIn(MIN_NORM_GAIN_DB, 6.0f)
         }
 
         return LoudnessAnalysis(
@@ -226,8 +224,9 @@ object PcmLoudnessNormalizer {
 }
 
 /**
- * Smooth envelope-following normalizer for streaming long music tracks (>25s) where full-track
- * pre-analysis is not available. Prevents AGC pumping with slow slew rate (<= 6 dB/s).
+ * Steady-gain processor for streaming long music tracks (>18s).
+ * Keeps ONE constant linear gain for the entire track (no dynamic per-chunk AGC riding)
+ * so songs never fluctuate or pump volume up and down.
  */
 class StreamingLoudnessNormalizer(
     sampleRate: Int,
@@ -235,48 +234,27 @@ class StreamingLoudnessNormalizer(
     userGainDb: Float = 0f,
     private val normalizeEnabled: Boolean = true
 ) {
-    private val safeRate = sampleRate.coerceAtLeast(8000)
-    private val safeChannels = channels.coerceIn(1, 2)
-    private val baseGainDb = if (normalizeEnabled) (userGainDb * 0.35f).coerceIn(-4f, 4f) else userGainDb.coerceIn(-9f, 9f)
-    private var currentGainDb: Float = if (normalizeEnabled) 0f else baseGainDb
+    private val currentGainDb: Float = if (normalizeEnabled) {
+        userGainDb.coerceIn(-9f, 6f)
+    } else {
+        0f
+    }
+    private val linearGain: Float = PcmLimiterMath.dbToLinear(currentGainDb)
 
     fun applyChunk(samples: ShortArray, sampleCount: Int) {
         val count = sampleCount.coerceIn(0, samples.size)
         if (count <= 0) return
-
-        if (normalizeEnabled) {
-            var sqSum = 0.0
-            var peak = 0f
+        if (currentGainDb in -0.05f..0.05f) {
+            // Near unity: pass untouched unless sample exceeds soft ceiling.
             for (i in 0 until count) {
-                val f = samples[i].toFloat() / 32768f
-                val a = abs(f)
-                if (a > peak) peak = a
-                sqSum += f * f.toDouble()
-            }
-            val rms = sqrt((sqSum / count.toDouble()).coerceAtLeast(1e-12)).toFloat()
-            if (rms > 0.00251f) {
-                val rmsDb = PcmLimiterMath.linearToDbfs(rms)
-                val peakDb = PcmLimiterMath.linearToDbfs(peak)
-                val maxPeakSafeDb = (PcmLoudnessNormalizer.TARGET_PEAK_CEILING_DBFS - peakDb) + 2.5f
-                val desiredDb = minOf(
-                    (PcmLoudnessNormalizer.TARGET_RMS_DBFS - rmsDb + baseGainDb)
-                        .coerceIn(PcmLoudnessNormalizer.MIN_NORM_GAIN_DB, PcmLoudnessNormalizer.MAX_NORM_GAIN_DB),
-                    maxPeakSafeDb
-                ).coerceIn(PcmLoudnessNormalizer.MIN_NORM_GAIN_DB, PcmLoudnessNormalizer.MAX_NORM_GAIN_DB)
-
-                val chunkSec = (count / safeChannels).toFloat() / safeRate.toFloat()
-                // Fast ducking on loud peaks (up to 18 dB/s down), smooth upward recovery (<= 4.5 dB/s up)
-                val maxStep = if (desiredDb < currentGainDb) {
-                    (chunkSec * 18.0f).coerceAtLeast(0.15f)
-                } else {
-                    (chunkSec * 4.5f).coerceAtLeast(0.05f)
+                val n = samples[i].toFloat() / 32768f
+                if (abs(n) > 0.85f) {
+                    val limited = PcmLimiterMath.softLimitNormalized(n, 0.85f)
+                    samples[i] = (limited * 32767f).roundToInt().coerceIn(-32768, 32767).toShort()
                 }
-                val delta = (desiredDb - currentGainDb).coerceIn(-maxStep, maxStep)
-                currentGainDb += delta
             }
+            return
         }
-
-        val linearGain = PcmLimiterMath.dbToLinear(currentGainDb)
         PcmLimiterMath.applySteadyGainAndLimit(samples, count, linearGain)
     }
 
@@ -367,6 +345,79 @@ class UplinkLimiterWithTelemetry(
 
 
 object PcmAudioDecoder {
+    private const val PCM_ENC_16BIT = 2
+    private const val PCM_ENC_8BIT = 3
+    private const val PCM_ENC_FLOAT = 4
+    private const val PCM_ENC_24BIT_PACKED = 21
+    private const val PCM_ENC_32BIT = 22
+
+    /**
+     * Decodes raw MediaCodec PCM output bytes into signed 16-bit interleaved PCM (1 or 2 channels),
+     * handling PCM 16-bit, 8-bit, Float, 24-bit packed, 32-bit, and >2 channel surround downmix.
+     */
+    fun decodeRawPcmBytesToShorts(
+        bytes: ByteArray,
+        pcmEncoding: Int,
+        srcChannels: Int
+    ): ShortArray {
+        val safeCh = srcChannels.coerceAtLeast(1)
+        val rawSamples: ShortArray = when (pcmEncoding) {
+            PCM_ENC_FLOAT -> {
+                val count = bytes.size / 4
+                if (count <= 0) return ShortArray(0)
+                val fb = ByteBuffer.wrap(bytes, 0, count * 4).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+                ShortArray(count) {
+                    val f = fb.get().coerceIn(-1f, 1f)
+                    (f * 32767f).roundToInt().coerceIn(-32768, 32767).toShort()
+                }
+            }
+            PCM_ENC_8BIT -> {
+                if (bytes.isEmpty()) return ShortArray(0)
+                ShortArray(bytes.size) { i ->
+                    val unsigned = bytes[i].toInt() and 0xFF
+                    ((unsigned - 128) shl 8).coerceIn(-32768, 32767).toShort()
+                }
+            }
+            PCM_ENC_24BIT_PACKED -> {
+                val count = bytes.size / 3
+                if (count <= 0) return ShortArray(0)
+                ShortArray(count) { i ->
+                    val b1 = bytes[i * 3 + 1].toInt() and 0xFF
+                    val b2 = bytes[i * 3 + 2].toInt() // sign-extended MSB
+                    ((b2 shl 8) or b1).coerceIn(-32768, 32767).toShort()
+                }
+            }
+            PCM_ENC_32BIT -> {
+                val count = bytes.size / 4
+                if (count <= 0) return ShortArray(0)
+                val ib = ByteBuffer.wrap(bytes, 0, count * 4).order(ByteOrder.LITTLE_ENDIAN).asIntBuffer()
+                ShortArray(count) {
+                    (ib.get() shr 16).coerceIn(-32768, 32767).toShort()
+                }
+            }
+            else -> {
+                val count = bytes.size / 2
+                if (count <= 0) return ShortArray(0)
+                val out = ShortArray(count)
+                ByteBuffer.wrap(bytes, 0, count * 2).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(out)
+                out
+            }
+        }
+        if (safeCh <= 2) return rawSamples
+
+        // Downmix >2 channel surround (e.g. 4/6/8 ch video-extracted audio) cleanly to mono.
+        val frames = rawSamples.size / safeCh
+        if (frames <= 0) return ShortArray(0)
+        return ShortArray(frames) { f ->
+            var sum = 0
+            val base = f * safeCh
+            for (c in 0 until safeCh) {
+                sum += rawSamples[base + c].toInt()
+            }
+            (sum / safeCh).coerceIn(-32768, 32767).toShort()
+        }
+    }
+
     /**
      * Probes decoded stream format (sampleRate, channels) and streams decoded 16-bit PCM chunks
      * to [onPcmChunk]. Returns null if the source cannot be decoded by MediaCodec.
@@ -398,9 +449,13 @@ object PcmAudioDecoder {
             var sampleRate = if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
                 format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
             } else 44100
-            var channelCount = if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
-                format.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceIn(1, 2)
+            var rawChannelCount = if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                format.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
             } else 1
+            var pcmEncoding = if (format.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                format.getInteger(MediaFormat.KEY_PCM_ENCODING)
+            } else PCM_ENC_16BIT
+            var outChannels = if (rawChannelCount > 2) 1 else rawChannelCount
             val durationMs = if (format.containsKey(MediaFormat.KEY_DURATION)) {
                 (format.getLong(MediaFormat.KEY_DURATION) / 1000L).coerceAtLeast(0L)
             } else 0L
@@ -417,7 +472,8 @@ object PcmAudioDecoder {
             var totalFrames = 0L
             var idleLoops = 0
 
-            while (!sawOutputEos && !isCancelled() && idleLoops < 300) {
+            while (!sawOutputEos && !isCancelled() && idleLoops < 600) {
+                var queuedInput = false
                 if (!sawInputEos) {
                     val inIdx = codec.dequeueInputBuffer(8000)
                     if (inIdx >= 0) {
@@ -433,15 +489,18 @@ object PcmAudioDecoder {
                                     MediaCodec.BUFFER_FLAG_END_OF_STREAM
                                 )
                                 sawInputEos = true
+                                queuedInput = true
                             } else {
+                                val pts = extractor.sampleTime.coerceAtLeast(0L)
                                 codec.queueInputBuffer(
                                     inIdx,
                                     0,
                                     size,
-                                    extractor.sampleTime,
+                                    pts,
                                     0
                                 )
                                 extractor.advance()
+                                queuedInput = true
                             }
                         }
                     }
@@ -457,9 +516,13 @@ object PcmAudioDecoder {
                                 sampleRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
                             }
                             if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
-                                channelCount = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceIn(1, 2)
+                                rawChannelCount = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
                             }
-                            onFormatReady(sampleRate, channelCount, durationMs)
+                            if (outFmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                                pcmEncoding = outFmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
+                            }
+                            outChannels = if (rawChannelCount > 2) 1 else rawChannelCount
+                            onFormatReady(sampleRate, outChannels, durationMs)
                             formatNotified = true
                         }
 
@@ -467,14 +530,19 @@ object PcmAudioDecoder {
                         if (outBuf != null && info.size > 0 && !isCancelled()) {
                             outBuf.position(info.offset)
                             outBuf.limit(info.offset + info.size)
-                            val shortBuf = outBuf.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
-                            val count = shortBuf.remaining()
-                            if (count > 0) {
-                                val arr = ShortArray(count)
-                                shortBuf.get(arr)
-                                totalFrames += (count / channelCount.coerceAtLeast(1))
+                            val arr: ShortArray = if (pcmEncoding == PCM_ENC_16BIT && rawChannelCount <= 2) {
+                                val shortBuf = outBuf.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+                                val count = shortBuf.remaining()
+                                if (count > 0) ShortArray(count).also { shortBuf.get(it) } else ShortArray(0)
+                            } else {
+                                val rawBytes = ByteArray(info.size)
+                                outBuf.get(rawBytes)
+                                decodeRawPcmBytesToShorts(rawBytes, pcmEncoding, rawChannelCount)
+                            }
+                            if (arr.isNotEmpty()) {
+                                totalFrames += (arr.size / outChannels.coerceAtLeast(1))
                                 val posMs = (info.presentationTimeUs / 1000L).coerceAtLeast(0L)
-                                onPcmChunk(arr, count, posMs)
+                                onPcmChunk(arr, arr.size, posMs)
                             }
                         }
                         codec.releaseOutputBuffer(outIdx, false)
@@ -483,28 +551,35 @@ object PcmAudioDecoder {
                         }
                     }
                     outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        idleLoops = 0
                         val outFmt = codec.outputFormat
                         if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
                             sampleRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
                         }
                         if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
-                            channelCount = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceIn(1, 2)
+                            rawChannelCount = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
                         }
+                        if (outFmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                            pcmEncoding = outFmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
+                        }
+                        outChannels = if (rawChannelCount > 2) 1 else rawChannelCount
                         if (!formatNotified) {
-                            onFormatReady(sampleRate, channelCount, durationMs)
+                            onFormatReady(sampleRate, outChannels, durationMs)
                             formatNotified = true
                         }
                     }
                     else -> {
-                        idleLoops++
+                        if (!queuedInput) {
+                            idleLoops++
+                        }
                     }
                 }
             }
 
-            if (!formatNotified) {
+            if (!formatNotified || totalFrames <= 0L) {
                 return streamRawPcmWavFallback(file, isCancelled, onFormatReady, onPcmChunk)
             }
-            DecodedPcmInfo(sampleRate, channelCount, totalFrames)
+            DecodedPcmInfo(sampleRate, outChannels, totalFrames)
         } catch (_: Throwable) {
             streamRawPcmWavFallback(file, isCancelled, onFormatReady, onPcmChunk)
         } finally {

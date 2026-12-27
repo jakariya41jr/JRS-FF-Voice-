@@ -388,12 +388,12 @@ class AudioRoutingPolicyTest {
         val expectedFallbackPresets = listOf(
             intArrayOf(
                 AudioCapturePresetPolicy.SOURCE_MIC,
-                AudioCapturePresetPolicy.SOURCE_VOICE_COMMUNICATION
+                AudioCapturePresetPolicy.SOURCE_VOICE_COMMUNICATION,
+                AudioCapturePresetPolicy.SOURCE_CAMCORDER
             ),
             intArrayOf(
                 AudioCapturePresetPolicy.SOURCE_MIC,
-                AudioCapturePresetPolicy.SOURCE_VOICE_COMMUNICATION,
-                AudioCapturePresetPolicy.SOURCE_CAMCORDER
+                AudioCapturePresetPolicy.SOURCE_VOICE_COMMUNICATION
             ),
             intArrayOf(
                 AudioCapturePresetPolicy.SOURCE_MIC,

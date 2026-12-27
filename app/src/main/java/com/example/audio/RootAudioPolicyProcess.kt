@@ -474,7 +474,7 @@ object RootAudioPolicyProcess {
         val activeMicRecordRef = arrayOfNulls<AudioRecord>(1)
         val activeMicSourceRef = IntArray(1) { -1 }
         val clipResetSeq = AtomicInteger(0)
-        val ringBuffer = ShortRingBuffer((session.sampleRate / 2).coerceAtLeast(8000)) // 0.5s clip ring buffer
+        val ringBuffer = ShortRingBuffer(session.sampleRate.coerceAtLeast(16000)) // 1.0s clip ring buffer
         val micRingBuffer = ShortRingBuffer((session.sampleRate / 2).coerceAtLeast(8000)) // 0.5s live mic ring buffer
 
         emitLine("READY:AUDIOPOLICY:${session.sampleRate}:${session.excludeUidApplied}")
