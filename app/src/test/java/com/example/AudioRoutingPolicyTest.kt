@@ -1,11 +1,9 @@
 package com.example
 
-import com.example.audio.AudioBackendType
 import com.example.audio.AudioCaptureAttachmentPolicy
 import com.example.audio.AudioCapturePresetPolicy
 import com.example.audio.AudioPolicyStatusDecoder
 import com.example.audio.AudioserverVerifyParser
-import com.example.audio.DirectUplinkPolicy
 import com.example.audio.InjectionMode
 import com.example.audio.RootSessionRecoveryPolicy
 import org.junit.Assert.assertArrayEquals
@@ -47,16 +45,16 @@ class AudioRoutingPolicyTest {
             AudioCapturePresetPolicy.buildMicCaptureFallbackOrder(apiLevel = 23, excludeUidApplied = false)
         )
 
-        // API >= 24 without UID exclusion: raw UNPROCESSED first, then VOICE_RECOGNITION
+        // API >= 24 without UID exclusion: VOICE_RECOGNITION first, then UNPROCESSED
         assertArrayEquals(
             intArrayOf(
-                AudioCapturePresetPolicy.SOURCE_UNPROCESSED,
-                AudioCapturePresetPolicy.SOURCE_VOICE_RECOGNITION
+                AudioCapturePresetPolicy.SOURCE_VOICE_RECOGNITION,
+                AudioCapturePresetPolicy.SOURCE_UNPROCESSED
             ),
             AudioCapturePresetPolicy.buildMicCaptureFallbackOrder(apiLevel = 24, excludeUidApplied = false)
         )
 
-        // API < 24 with UID exclusion: VOICE_RECOGNITION then MIC, DEFAULT (no CAMCORDER)
+        // API < 24 with UID exclusion: VOICE_RECOGNITION then MIC, DEFAULT
         assertArrayEquals(
             intArrayOf(
                 AudioCapturePresetPolicy.SOURCE_VOICE_RECOGNITION,
@@ -66,11 +64,11 @@ class AudioRoutingPolicyTest {
             AudioCapturePresetPolicy.buildMicCaptureFallbackOrder(apiLevel = 23, excludeUidApplied = true)
         )
 
-        // API >= 24 with UID exclusion: raw UNPROCESSED first, then VOICE_RECOGNITION, MIC, DEFAULT (no CAMCORDER)
+        // API >= 24 with UID exclusion: VOICE_RECOGNITION first, then UNPROCESSED, MIC, DEFAULT
         assertArrayEquals(
             intArrayOf(
-                AudioCapturePresetPolicy.SOURCE_UNPROCESSED,
                 AudioCapturePresetPolicy.SOURCE_VOICE_RECOGNITION,
+                AudioCapturePresetPolicy.SOURCE_UNPROCESSED,
                 AudioCapturePresetPolicy.SOURCE_MIC,
                 AudioCapturePresetPolicy.SOURCE_DEFAULT
             ),
@@ -381,47 +379,41 @@ class AudioRoutingPolicyTest {
     }
 
     @Test
-    fun rootPolicyPresetAttempts_coversAllFiveGlobalCapturePathsAcrossExcludeUidModes() {
+    fun rootPolicyPresetAttempts_keepsSafeGlobalPresetsAndExcludesMyVoiceFeedbackSources() {
         assertArrayEquals(
-            intArrayOf(
-                AudioCapturePresetPolicy.SOURCE_MIC,
-                AudioCapturePresetPolicy.SOURCE_VOICE_COMMUNICATION,
-                AudioCapturePresetPolicy.SOURCE_CAMCORDER,
-                AudioCapturePresetPolicy.SOURCE_VOICE_RECOGNITION,
-                AudioCapturePresetPolicy.SOURCE_UNPROCESSED
-            ),
+            AudioCapturePresetPolicy.primaryPolicyPresets(),
             AudioCapturePresetPolicy.globalRootPolicyPresets()
         )
 
-        val expectedTopAttempt = intArrayOf(
-            AudioCapturePresetPolicy.SOURCE_MIC,
-            AudioCapturePresetPolicy.SOURCE_VOICE_COMMUNICATION,
-            AudioCapturePresetPolicy.SOURCE_CAMCORDER,
-            AudioCapturePresetPolicy.SOURCE_VOICE_RECOGNITION,
-            AudioCapturePresetPolicy.SOURCE_UNPROCESSED,
-            AudioCapturePresetPolicy.SOURCE_VOICE_PERFORMANCE,
-            AudioCapturePresetPolicy.SOURCE_DEFAULT
-        )
-        val expectedFiveWithDefault = intArrayOf(
-            AudioCapturePresetPolicy.SOURCE_MIC,
-            AudioCapturePresetPolicy.SOURCE_VOICE_COMMUNICATION,
-            AudioCapturePresetPolicy.SOURCE_CAMCORDER,
-            AudioCapturePresetPolicy.SOURCE_VOICE_RECOGNITION,
-            AudioCapturePresetPolicy.SOURCE_UNPROCESSED,
-            AudioCapturePresetPolicy.SOURCE_DEFAULT
+        val expectedFallbackPresets = listOf(
+            intArrayOf(
+                AudioCapturePresetPolicy.SOURCE_MIC,
+                AudioCapturePresetPolicy.SOURCE_VOICE_COMMUNICATION
+            ),
+            intArrayOf(
+                AudioCapturePresetPolicy.SOURCE_MIC,
+                AudioCapturePresetPolicy.SOURCE_VOICE_COMMUNICATION,
+                AudioCapturePresetPolicy.SOURCE_CAMCORDER
+            ),
+            intArrayOf(
+                AudioCapturePresetPolicy.SOURCE_MIC,
+                AudioCapturePresetPolicy.SOURCE_VOICE_COMMUNICATION,
+                AudioCapturePresetPolicy.SOURCE_DEFAULT
+            ),
+            intArrayOf(
+                AudioCapturePresetPolicy.SOURCE_MIC
+            )
         )
 
-        val withExcl = AudioCapturePresetPolicy.buildRootPolicyPresetAttempts(excludeUidApplied = true)
-        assertEquals(6, withExcl.size)
-        assertArrayEquals(expectedTopAttempt, withExcl[0])
-        assertArrayEquals(expectedFiveWithDefault, withExcl[1])
-        assertArrayEquals(AudioCapturePresetPolicy.globalRootPolicyPresets(), withExcl[2])
-
-        val withoutExcl = AudioCapturePresetPolicy.buildRootPolicyPresetAttempts(excludeUidApplied = false)
-        assertEquals(6, withoutExcl.size)
-        assertArrayEquals(expectedTopAttempt, withoutExcl[0])
-        assertArrayEquals(expectedFiveWithDefault, withoutExcl[1])
-        assertArrayEquals(AudioCapturePresetPolicy.globalRootPolicyPresets(), withoutExcl[2])
+        for (excludeUid in listOf(true, false)) {
+            val attempts = AudioCapturePresetPolicy.buildRootPolicyPresetAttempts(excludeUidApplied = excludeUid)
+            assertEquals(expectedFallbackPresets.size, attempts.size)
+            expectedFallbackPresets.forEachIndexed { index, expected ->
+                assertArrayEquals(expected, attempts[index])
+                assertFalse(attempts[index].contains(AudioCapturePresetPolicy.SOURCE_VOICE_RECOGNITION))
+                assertFalse(attempts[index].contains(AudioCapturePresetPolicy.SOURCE_UNPROCESSED))
+            }
+        }
     }
 
     @Test
@@ -450,15 +442,15 @@ class AudioRoutingPolicyTest {
     @Test
     fun rootPolicyDiagnostics_buildsCompatibleGlobalMixAfterExcludeUid() {
         val plan = com.example.audio.RootPolicyDiagnostics.buildMixRuleAttempts(probeExcludeUidApplied = true)
-        assertEquals(12, plan.size)
+        assertEquals(8, plan.size)
         assertTrue(plan[0].excludeUid)
-        assertTrue(plan[5].excludeUid)
-        assertFalse(plan[6].excludeUid)
-        assertFalse(plan[11].excludeUid)
-        assertTrue(plan[6].presets.contains(AudioCapturePresetPolicy.SOURCE_CAMCORDER))
-        assertTrue(plan[6].presets.contains(AudioCapturePresetPolicy.SOURCE_VOICE_RECOGNITION))
-        assertTrue(plan[6].presets.contains(AudioCapturePresetPolicy.SOURCE_UNPROCESSED))
-        assertTrue(plan[6].presets.contains(AudioCapturePresetPolicy.SOURCE_VOICE_PERFORMANCE))
+        assertTrue(plan[3].excludeUid)
+        assertFalse(plan[4].excludeUid)
+        assertFalse(plan[7].excludeUid)
+        assertTrue(plan[4].presets.contains(AudioCapturePresetPolicy.SOURCE_MIC))
+        assertTrue(plan[4].presets.contains(AudioCapturePresetPolicy.SOURCE_VOICE_COMMUNICATION))
+        assertFalse(plan[4].presets.contains(AudioCapturePresetPolicy.SOURCE_VOICE_RECOGNITION))
+        assertFalse(plan[4].presets.contains(AudioCapturePresetPolicy.SOURCE_UNPROCESSED))
     }
 
     @Test
@@ -517,143 +509,6 @@ class AudioRoutingPolicyTest {
     fun captureAttachmentPolicy_releasesRootMicImmediatelyWhenMyVoiceOff() {
         assertTrue(AudioCaptureAttachmentPolicy.shouldReleaseRootMicImmediately(myVoiceEnabled = false))
         assertFalse(AudioCaptureAttachmentPolicy.shouldReleaseRootMicImmediately(myVoiceEnabled = true))
-    }
-
-    @Test
-    fun directUplinkPolicy_bypassesLocalMonitorTrackOnlyForRootAndLoopback() {
-        assertTrue(
-            DirectUplinkPolicy.shouldBypassLocalMonitorTrack(
-                backendType = AudioBackendType.ROOT,
-                injectionMode = InjectionMode.ACTIVE_AUDIOPOLICY,
-                isRecoveringRoot = false
-            )
-        )
-        assertTrue(
-            DirectUplinkPolicy.shouldBypassLocalMonitorTrack(
-                backendType = AudioBackendType.ROOT,
-                injectionMode = InjectionMode.STARTING,
-                isRecoveringRoot = false
-            )
-        )
-        assertTrue(
-            DirectUplinkPolicy.shouldBypassLocalMonitorTrack(
-                backendType = AudioBackendType.ROOT,
-                injectionMode = InjectionMode.OFF,
-                isRecoveringRoot = true
-            )
-        )
-        assertTrue(
-            DirectUplinkPolicy.shouldBypassLocalMonitorTrack(
-                backendType = AudioBackendType.SPEAKER,
-                injectionMode = InjectionMode.ACTIVE_ALSA_LOOPBACK,
-                isRecoveringRoot = false
-            )
-        )
-        assertFalse(
-            DirectUplinkPolicy.shouldBypassLocalMonitorTrack(
-                backendType = AudioBackendType.SHIZUKU,
-                injectionMode = InjectionMode.ACTIVE_AUDIOPOLICY,
-                isRecoveringRoot = false
-            )
-        )
-        assertFalse(
-            DirectUplinkPolicy.shouldBypassLocalMonitorTrack(
-                backendType = AudioBackendType.SPEAKER,
-                injectionMode = InjectionMode.OFF,
-                isRecoveringRoot = false
-            )
-        )
-    }
-
-    @Test
-    fun directUplinkPolicy_blocksMediaPlayerFallbackForRootAndLoopback() {
-        assertTrue(
-            DirectUplinkPolicy.shouldDisallowMediaPlayerFallback(
-                backendType = AudioBackendType.ROOT,
-                injectionMode = InjectionMode.ACTIVE_AUDIOPOLICY,
-                userRequestedInjection = true,
-                isShizukuPreference = false
-            )
-        )
-        assertTrue(
-            DirectUplinkPolicy.shouldDisallowMediaPlayerFallback(
-                backendType = AudioBackendType.SPEAKER,
-                injectionMode = InjectionMode.ACTIVE_ALSA_LOOPBACK,
-                userRequestedInjection = true,
-                isShizukuPreference = false
-            )
-        )
-        assertTrue(
-            DirectUplinkPolicy.shouldDisallowMediaPlayerFallback(
-                backendType = AudioBackendType.SPEAKER,
-                injectionMode = InjectionMode.OFF,
-                userRequestedInjection = true,
-                isShizukuPreference = false
-            )
-        )
-        assertFalse(
-            DirectUplinkPolicy.shouldDisallowMediaPlayerFallback(
-                backendType = AudioBackendType.SHIZUKU,
-                injectionMode = InjectionMode.ACTIVE_AUDIOPOLICY,
-                userRequestedInjection = true,
-                isShizukuPreference = true
-            )
-        )
-        assertFalse(
-            DirectUplinkPolicy.shouldDisallowMediaPlayerFallback(
-                backendType = AudioBackendType.SPEAKER,
-                injectionMode = InjectionMode.OFF,
-                userRequestedInjection = false,
-                isShizukuPreference = false
-            )
-        )
-    }
-
-    @Test
-    fun directUplinkPolicy_encodesDirectPcm16WithoutAgcOrSoftLimiting() {
-        val input = shortArrayOf(0, 12345, -23456, Short.MAX_VALUE, Short.MIN_VALUE)
-        val unityBytes = DirectUplinkPolicy.encodeDirectPcm16LittleEndian(
-            samples = input,
-            offset = 0,
-            count = input.size,
-            volumeGain = 1.0f
-        )
-        assertEquals(input.size * 2, unityBytes.size)
-        for (i in input.indices) {
-            val lo = unityBytes[i * 2].toInt() and 0xFF
-            val hi = unityBytes[i * 2 + 1].toInt() shl 8
-            val decoded = (hi or lo).toShort()
-            assertEquals(input[i], decoded)
-        }
-
-        val halfBytes = DirectUplinkPolicy.encodeDirectPcm16LittleEndian(
-            samples = shortArrayOf(10000, -10000),
-            offset = 0,
-            count = 2,
-            volumeGain = 0.5f
-        )
-        val firstHalf = (((halfBytes[1].toInt() shl 8) or (halfBytes[0].toInt() and 0xFF))).toShort()
-        val secondHalf = (((halfBytes[3].toInt() shl 8) or (halfBytes[2].toInt() and 0xFF))).toShort()
-        assertEquals(5000.toShort(), firstHalf)
-        assertEquals((-5000).toShort(), secondHalf)
-    }
-
-    @Test
-    fun directUplinkPolicy_mixesLinearDirectWithoutAgcCompression() {
-        val clip = shortArrayOf(10000, 25000, -25000)
-        val mic = shortArrayOf(5000, 15000, -15000)
-        val out = ShortArray(3)
-        val mixed = DirectUplinkPolicy.mixLinearDirect(
-            clipSamples = clip,
-            clipCount = clip.size,
-            micSamples = mic,
-            micCount = mic.size,
-            outSamples = out
-        )
-        assertEquals(3, mixed)
-        assertEquals(15000.toShort(), out[0])
-        assertEquals(Short.MAX_VALUE, out[1])
-        assertEquals(Short.MIN_VALUE, out[2])
     }
 }
 

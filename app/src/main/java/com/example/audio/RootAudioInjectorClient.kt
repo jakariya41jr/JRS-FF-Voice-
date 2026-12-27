@@ -6,6 +6,8 @@ import java.io.BufferedReader
 import java.io.DataOutputStream
 import java.io.InputStreamReader
 import java.lang.ref.WeakReference
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -374,13 +376,15 @@ class RootAudioInjectorClient(context: android.content.Context? = null) {
 
         while (offset < sampleCount && running.get()) {
             val chunkCount = minOf(maxChunkShorts, sampleCount - offset)
-            val payload = DirectUplinkPolicy.encodeDirectPcm16LittleEndian(
-                samples = monoSamples,
-                offset = offset,
-                count = chunkCount,
-                volumeGain = clampedGain
-            )
-            val byteLen = payload.size
+            val byteLen = chunkCount * 2
+            val bb = ByteBuffer.allocate(byteLen).order(ByteOrder.LITTLE_ENDIAN)
+            for (i in 0 until chunkCount) {
+                val normalized = (monoSamples[offset + i].toFloat() / 32768f) * clampedGain
+                val limited = PcmLimiterMath.softLimitWithCeiling(normalized)
+                val scaled = kotlin.math.round(limited * 32767f).toInt().coerceIn(-32768, 32767)
+                bb.putShort(scaled.toShort())
+            }
+            val payload = bb.array()
             synchronized(writeLock) {
                 val out = outputStream ?: return
                 if (!running.get()) return

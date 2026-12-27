@@ -9,10 +9,6 @@ import android.media.AudioRecord
 import android.media.AudioRecordingConfiguration
 import android.media.AudioTrack
 import android.media.MediaRecorder
-import android.media.audiofx.AcousticEchoCanceler
-import android.media.audiofx.AudioEffect
-import android.media.audiofx.AutomaticGainControl
-import android.media.audiofx.NoiseSuppressor
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
@@ -478,8 +474,8 @@ object RootAudioPolicyProcess {
         val activeMicRecordRef = arrayOfNulls<AudioRecord>(1)
         val activeMicSourceRef = IntArray(1) { -1 }
         val clipResetSeq = AtomicInteger(0)
-        val ringBuffer = ShortRingBuffer((session.sampleRate / 2).coerceAtLeast(8000)) // 500ms tight FIFO for direct clip/music/TTS pipe frames
-        val micRingBuffer = ShortRingBuffer((session.sampleRate / 4).coerceAtLeast(4000)) // 250ms tight FIFO for direct hardware mic passthrough
+        val ringBuffer = ShortRingBuffer((session.sampleRate / 2).coerceAtLeast(8000)) // 0.5s clip ring buffer
+        val micRingBuffer = ShortRingBuffer((session.sampleRate / 2).coerceAtLeast(8000)) // 0.5s live mic ring buffer
 
         emitLine("READY:AUDIOPOLICY:${session.sampleRate}:${session.excludeUidApplied}")
         emitLine("LOG:PolicyPresets=${session.presetsSummary} rate=${session.sampleRate}Hz exclUid=${session.excludeUidApplied}")
@@ -613,11 +609,10 @@ object RootAudioPolicyProcess {
                             myVoiceEnabled.set(newVoice)
                             synchronized(micWakeLock) { micWakeLock.notifyAll() }
                             if (len > 0 && len <= 1024) dis.skipBytes(len)
-                            val binderHealth = probeBinderAndAudioServerStatus()
                             val trackInitialized = runCatching {
                                 session.virtualMicTrack.state == AudioTrack.STATE_INITIALIZED
                             }.getOrDefault(false)
-                            if (binderHealth.healthy && trackInitialized) {
+                            if (trackInitialized) {
                                 runCatching {
                                     if (session.virtualMicTrack.playState != AudioTrack.PLAYSTATE_PLAYING) {
                                         session.virtualMicTrack.play()
@@ -625,10 +620,9 @@ object RootAudioPolicyProcess {
                                     session.audioManager.isMicrophoneMute = false
                                 }
                                 val nowState = runCatching { session.virtualMicTrack.playState }.getOrDefault(-1)
-                                emitLine("ATTACH_OK:playState=$nowState:${binderHealth.summary}")
+                                emitLine("ATTACH_OK:playState=$nowState")
                             } else {
-                                emitLine("ATTACH_LOST:trackInit=$trackInitialized:${binderHealth.summary}")
-                                running.set(false)
+                                emitLine("ATTACH_LOST:trackInit=false")
                             }
                         }
                         else -> {
@@ -641,6 +635,15 @@ object RootAudioPolicyProcess {
             } catch (_: Throwable) {
                 running.set(false)
             } finally {
+                running.set(false)
+                // Unblock any AudioTrack.WRITE_BLOCKING wait immediately on shutdown/EOF.
+                runCatching {
+                    if (session.virtualMicTrack.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                        session.virtualMicTrack.pause()
+                        session.virtualMicTrack.flush()
+                        session.virtualMicTrack.stop()
+                    }
+                }
                 mainLooper?.quitSafely()
             }
         }
@@ -918,14 +921,6 @@ object RootAudioPolicyProcess {
                         }
                     }
                 }
-                if (pumpFrameCounter % 250L == 0L) {
-                    val binderHealth = probeBinderAndAudioServerStatus()
-                    if (!binderHealth.healthy) {
-                        emitLine("LOG:AttachLost reason=audioserver_binder_lost detail=${binderHealth.summary}")
-                        running.set(false)
-                        break
-                    }
-                }
 
                 val curResetSeq = clipResetSeq.get()
                 if (curResetSeq != lastSeenResetSeq) {
@@ -933,7 +928,6 @@ object RootAudioPolicyProcess {
                     transitionClipPhase(PumpStreamPhase.IDLE, ringBuffer.available())
                 }
 
-                // Direct zero-prebuffer drain of incoming clip / music / TTS frames.
                 val clipCount = ringBuffer.popInto(clipFrame, frameSamples)
                 if (clipCount > 0) {
                     transitionClipPhase(PumpStreamPhase.ACTIVE, ringBuffer.available())
@@ -941,7 +935,6 @@ object RootAudioPolicyProcess {
                     transitionClipPhase(PumpStreamPhase.IDLE, 0)
                 }
 
-                // Direct zero-prebuffer drain of hardware microphone passthrough.
                 val wantMic = myVoiceEnabled.get()
                 val micCount = if (wantMic) {
                     val popped = micRingBuffer.popInto(micFrame, frameSamples)
@@ -956,26 +949,39 @@ object RootAudioPolicyProcess {
                     0
                 }
 
-                // Direct transparent PCM output to native AudioPolicy virtual mic with zero AGC/limiting.
                 when {
                     clipCount > 0 && micCount > 0 -> {
-                        val mixedCount = DirectUplinkPolicy.mixLinearDirect(
-                            clipSamples = clipFrame,
-                            clipCount = clipCount,
-                            micSamples = micFrame,
-                            micCount = micCount,
-                            outSamples = mixFrame
-                        )
-                        writeUplinkFrameNonBlocking(session.virtualMicTrack, mixFrame, mixedCount, running)
+                        val outCount = maxOf(clipCount, micCount).coerceAtMost(frameSamples)
+                        for (i in 0 until outCount) {
+                            val c = if (i < clipCount) clipFrame[i].toInt() else 0
+                            val m = if (i < micCount) micFrame[i].toInt() else 0
+                            val sumNorm = (c + m) / 32768.0f
+                            val mag = abs(sumNorm)
+                            val limited = if (mag > 0.85f) {
+                                val sign = if (sumNorm >= 0f) 1f else -1f
+                                val excess = ((mag - 0.85f) / 0.15f).toDouble()
+                                sign * (0.85f + 0.15f * tanh(excess).toFloat())
+                            } else {
+                                sumNorm
+                            }
+                            mixFrame[i] = (limited * 32767.0f).roundToInt().coerceIn(-32768, 32767).toShort()
+                        }
+                        for (i in outCount until frameSamples) {
+                            mixFrame[i] = 0
+                        }
+                        writeUplinkFrameBlocking(session.virtualMicTrack, mixFrame, frameSamples, running)
                     }
                     clipCount > 0 -> {
-                        writeUplinkFrameNonBlocking(session.virtualMicTrack, clipFrame, clipCount, running)
+                        for (i in clipCount until frameSamples) {
+                            clipFrame[i] = 0
+                        }
+                        writeUplinkFrameBlocking(session.virtualMicTrack, clipFrame, frameSamples, running)
                     }
                     micCount > 0 -> {
-                        writeUplinkFrameNonBlocking(session.virtualMicTrack, micFrame, micCount, running)
+                        writeUplinkFrameBlocking(session.virtualMicTrack, micFrame, micCount, running)
                     }
                     else -> {
-                        writeIdleKeepAliveNonBlocking(session.virtualMicTrack, zeroFrame, frameSamples)
+                        writeUplinkFrameBlocking(session.virtualMicTrack, zeroFrame, frameSamples, running)
                     }
                 }
             }
@@ -984,7 +990,7 @@ object RootAudioPolicyProcess {
         }
     }
 
-    private fun writeUplinkFrameNonBlocking(
+    private fun writeUplinkFrameBlocking(
         track: AudioTrack,
         samples: ShortArray,
         sampleCount: Int,
@@ -992,7 +998,6 @@ object RootAudioPolicyProcess {
     ) {
         var offset = 0
         var consecutiveErrors = 0
-        var consecutiveZeros = 0
         while (offset < sampleCount && running.get()) {
             val curPlayState = runCatching { track.playState }.getOrDefault(AudioTrack.PLAYSTATE_PLAYING)
             if (curPlayState != AudioTrack.PLAYSTATE_PLAYING) {
@@ -1000,28 +1005,21 @@ object RootAudioPolicyProcess {
                 emitLine("LOG:StreamState component=TRACK from=$curPlayState to=RESUMED")
             }
             val written = runCatching {
-                track.write(samples, offset, sampleCount - offset, AudioTrack.WRITE_NON_BLOCKING)
+                track.write(samples, offset, sampleCount - offset, AudioTrack.WRITE_BLOCKING)
             }.getOrDefault(AudioTrack.ERROR_INVALID_OPERATION)
             if (written > 0) {
                 if (consecutiveErrors > 0) {
                     emitLine("LOG:VirtualMicWriteRecovered afterErrors=$consecutiveErrors")
                 }
                 consecutiveErrors = 0
-                consecutiveZeros = 0
                 offset += written
             } else if (written == 0) {
-                consecutiveZeros++
-                if (consecutiveZeros >= 80) {
-                    // Yield back cleanly if loopback pipe consumer is momentarily absent so pump stays non-stalled.
-                    break
-                }
                 try {
-                    Thread.sleep(3L)
+                    Thread.sleep(4L)
                 } catch (_: InterruptedException) {
                     break
                 }
             } else {
-                consecutiveZeros = 0
                 consecutiveErrors++
                 if (consecutiveErrors == 1) {
                     emitLine("LOG:VirtualMicWriteWarn code=$written playState=${runCatching { track.playState }.getOrDefault(-1)}")
@@ -1040,7 +1038,7 @@ object RootAudioPolicyProcess {
                     }
                 }
                 try {
-                    Thread.sleep(8L)
+                    Thread.sleep(10L)
                 } catch (_: InterruptedException) {
                     break
                 }
@@ -1048,65 +1046,10 @@ object RootAudioPolicyProcess {
         }
     }
 
-    private fun writeIdleKeepAliveNonBlocking(
-        track: AudioTrack,
-        zeroFrame: ShortArray,
-        frameSamples: Int
-    ) {
-        val curPlayState = runCatching { track.playState }.getOrDefault(AudioTrack.PLAYSTATE_PLAYING)
-        if (curPlayState != AudioTrack.PLAYSTATE_PLAYING) {
-            runCatching { track.play() }
-        }
-        runCatching {
-            track.write(zeroFrame, 0, frameSamples, AudioTrack.WRITE_NON_BLOCKING)
-        }
-        try {
-            Thread.sleep(20L)
-        } catch (_: InterruptedException) {
-        }
-    }
-
     private data class MicSessionHandles(
         val record: AudioRecord,
-        val source: Int,
-        val disabledEffects: List<AudioEffect> = emptyList()
+        val source: Int
     )
-
-    private fun disableHardwareCaptureEffects(audioSessionId: Int): Pair<List<AudioEffect>, String> {
-        if (audioSessionId == AudioManager.ERROR || audioSessionId == 0) {
-            return emptyList<AudioEffect>() to "none"
-        }
-        val handles = ArrayList<AudioEffect>(3)
-        val labels = ArrayList<String>(3)
-        runCatching {
-            if (AutomaticGainControl.isAvailable()) {
-                AutomaticGainControl.create(audioSessionId)?.let { agc ->
-                    agc.enabled = false
-                    handles.add(agc)
-                    labels.add("agc=off")
-                }
-            }
-        }
-        runCatching {
-            if (NoiseSuppressor.isAvailable()) {
-                NoiseSuppressor.create(audioSessionId)?.let { ns ->
-                    ns.enabled = false
-                    handles.add(ns)
-                    labels.add("ns=off")
-                }
-            }
-        }
-        runCatching {
-            if (AcousticEchoCanceler.isAvailable()) {
-                AcousticEchoCanceler.create(audioSessionId)?.let { aec ->
-                    aec.enabled = false
-                    handles.add(aec)
-                    labels.add("aec=off")
-                }
-            }
-        }
-        return handles to labels.joinToString(",").ifEmpty { "none" }
-    }
 
     private fun findPhysicalBuiltInMic(audioManager: AudioManager): AudioDeviceInfo? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return null
@@ -1149,7 +1092,6 @@ object RootAudioPolicyProcess {
                     minBuf * 2
                 )
                 if (rec.state == AudioRecord.STATE_INITIALIZED) {
-                    val (fxHandles, fxSummary) = disableHardwareCaptureEffects(rec.audioSessionId)
                     if (physicalMic != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                         val pinned = runCatching { rec.setPreferredDevice(physicalMic) }.getOrDefault(false)
                         if (pinned) {
@@ -1169,11 +1111,9 @@ object RootAudioPolicyProcess {
                             "LOG:MicRoutedDevice source=${AudioCapturePresetPolicy.sourceName(src)} " +
                                 "type=${routedDev?.type ?: -1} id=${routedDev?.id ?: -1} submix=$isSubmixLoop"
                         )
-                        emitLine("LOG:MicFxDisabled source=${AudioCapturePresetPolicy.sourceName(src)} fx=[$fxSummary]")
                         val handle = MicSessionHandles(
                             record = rec,
-                            source = src,
-                            disabledEffects = fxHandles
+                            source = src
                         )
                         if (!isSubmixLoop || excludeUidApplied) {
                             closeMicRecorder(fallbackSubmixHandle)
@@ -1190,7 +1130,6 @@ object RootAudioPolicyProcess {
                         }
                         continue
                     }
-                    fxHandles.forEach { fx -> runCatching { fx.release() } }
                 }
                 rec.release()
             } catch (_: Throwable) {
@@ -1208,9 +1147,6 @@ object RootAudioPolicyProcess {
 
     private fun closeMicRecorder(handle: MicSessionHandles?) {
         if (handle == null) return
-        handle.disabledEffects.forEach { fx ->
-            runCatching { fx.release() }
-        }
         val rec = handle.record
         try {
             if (rec.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
@@ -1461,10 +1397,6 @@ object RootAudioPolicyProcess {
                         }
 
                         val summary = AudioCapturePresetPolicy.formatPresetsSummary(presets)
-                        val attachSnap = verifyAudioserverAttachSnapshot()
-                        emitLine(
-                            "LOG:AudioserverVerify ${attachSnap.detail} rate=${rate}Hz exclUid=$excludeApplied presets=$summary"
-                        )
                         return PolicySession(
                             audioManager = audioManager,
                             policy = policy,
@@ -1498,9 +1430,7 @@ object RootAudioPolicyProcess {
             }
         }
 
-        val finalSnap = verifyAudioserverAttachSnapshot()
-        emitLine("LOG:AudioserverVerify status=ATTACH_FAILED ${finalSnap.detail} ${binderHealth.summary}")
-        return null to "$lastError | ${finalSnap.detail} | ${binderHealth.summary}"
+        return null to "$lastError | ${binderHealth.summary}"
     }
 
     private fun cleanupPolicySession(session: PolicySession) {

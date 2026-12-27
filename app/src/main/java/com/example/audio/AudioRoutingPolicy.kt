@@ -35,19 +35,19 @@ object AudioCapturePresetPolicy {
 
     /**
      * Ordered native physical hardware mic sources for dual-mode live capture ("My Voice" ON).
-     * Prefers UNPROCESSED first on API 24+ (raw hardware capture with zero OS AGC/NS/AEC),
-     * then VOICE_RECOGNITION as secondary. Only includes MIC / DEFAULT when UID exclusion is
-     * active so the virtual mic never feeds back into itself.
+     * Prefers VOICE_RECOGNITION first for clean usable hardware mic gain on OEM HALs, then
+     * UNPROCESSED on API 24+. Only includes MIC / DEFAULT when UID exclusion is active so the
+     * virtual mic never feeds back into itself.
      */
     fun buildMicCaptureFallbackOrder(
         apiLevel: Int,
         excludeUidApplied: Boolean
     ): IntArray {
         val list = ArrayList<Int>(4)
+        list.add(SOURCE_VOICE_RECOGNITION)
         if (apiLevel >= 24) {
             list.add(SOURCE_UNPROCESSED)
         }
-        list.add(SOURCE_VOICE_RECOGNITION)
         if (excludeUidApplied) {
             list.add(SOURCE_MIC)
             list.add(SOURCE_DEFAULT)
@@ -56,61 +56,29 @@ object AudioCapturePresetPolicy {
     }
 
     /**
-     * Global Root capture preset vector covering all 5 system recording paths so WhatsApp,
-     * Messenger, IMO, TikTok, Free Fire, SIM/VoIP calls, and native recorders cannot bypass
-     * Root AudioPolicy.
+     * Standard Root capture preset pair (`MIC` + `VOICE_COMMUNICATION`) matching the original
+     * reliable Root AudioPolicy behavior without colliding with `VOICE_RECOGNITION` or `UNPROCESSED`.
      */
-    fun globalRootPolicyPresets(): IntArray = intArrayOf(
-        SOURCE_MIC,
-        SOURCE_VOICE_COMMUNICATION,
-        SOURCE_CAMCORDER,
-        SOURCE_VOICE_RECOGNITION,
-        SOURCE_UNPROCESSED
-    )
+    fun globalRootPolicyPresets(): IntArray = primaryPolicyPresets()
 
     /**
      * Ordered AudioPolicy capture-preset registration attempts exclusively for the isolated Root
-     * handler (`RootAudioPolicyProcess`).
-     * Enforces the single global 5-path Root mic-injection surface (+ DEFAULT) regardless of
-     * whether Android 14 OEM policies accept or reject `RULE_EXCLUDE_UID`. Graceful subset
-     * fallbacks are retained at the end only if an OEM AudioPolicyManager rejects a specific preset.
+     * handler (`RootAudioPolicyProcess`):
+     * Starts with `[MIC, VOICE_COMMUNICATION]` (identical to the proven Smali path), then
+     * tries `[MIC, VOICE_COMMUNICATION, CAMCORDER]` and simpler fallbacks only if rejected.
+     * Deliberately excludes `VOICE_RECOGNITION` and `UNPROCESSED` so `My Voice` (`AudioRecord`)
+     * always reads the real physical hardware microphone even when `exclUid=false`.
      */
     fun buildRootPolicyPresetAttempts(excludeUidApplied: Boolean): List<IntArray> {
-        // Keep parameter for caller/attempt-spec parity; both UID-isolated and preferred-device-isolated
-        // Root paths enforce all 5 global capture presets (+ VOICE_PERFORMANCE & DEFAULT) first.
-        val allWithPerfAndDefault = intArrayOf(
-            SOURCE_MIC,
-            SOURCE_VOICE_COMMUNICATION,
-            SOURCE_CAMCORDER,
-            SOURCE_VOICE_RECOGNITION,
-            SOURCE_UNPROCESSED,
-            SOURCE_VOICE_PERFORMANCE,
-            SOURCE_DEFAULT
-        )
-        val allFiveWithDefault = intArrayOf(
-            SOURCE_MIC,
-            SOURCE_VOICE_COMMUNICATION,
-            SOURCE_CAMCORDER,
-            SOURCE_VOICE_RECOGNITION,
-            SOURCE_UNPROCESSED,
-            SOURCE_DEFAULT
-        )
         return listOf(
-            allWithPerfAndDefault,
-            allFiveWithDefault,
-            globalRootPolicyPresets(),
-            intArrayOf(
-                SOURCE_MIC,
-                SOURCE_VOICE_COMMUNICATION,
-                SOURCE_CAMCORDER,
-                SOURCE_DEFAULT
-            ),
+            primaryPolicyPresets(),
+            extendedPolicyPresets(),
             intArrayOf(
                 SOURCE_MIC,
                 SOURCE_VOICE_COMMUNICATION,
                 SOURCE_DEFAULT
             ),
-            primaryPolicyPresets()
+            intArrayOf(SOURCE_MIC)
         )
     }
 
@@ -419,86 +387,3 @@ object AudioserverVerifyParser {
         )
     }
 }
-
-/**
- * Pure-Kotlin enforcement policy for native Root microphone capture:
- * - Bypasses local AudioTrack(USAGE_MEDIA) ear-speaker playback and MediaPlayer fallbacks whenever
- *   Root AudioPolicy or ALSA Loopback is active.
- * - Encodes and mixes PCM16 directly without AGC, loudness normalization, or dynamic limiting.
- */
-object DirectUplinkPolicy {
-    fun shouldBypassLocalMonitorTrack(
-        backendType: AudioBackendType,
-        injectionMode: InjectionMode,
-        isRecoveringRoot: Boolean
-    ): Boolean {
-        if (injectionMode == InjectionMode.ACTIVE_ALSA_LOOPBACK) return true
-        if (backendType == AudioBackendType.ROOT) {
-            return injectionMode == InjectionMode.ACTIVE_AUDIOPOLICY ||
-                injectionMode == InjectionMode.STARTING ||
-                isRecoveringRoot
-        }
-        return false
-    }
-
-    fun shouldDisallowMediaPlayerFallback(
-        backendType: AudioBackendType,
-        injectionMode: InjectionMode,
-        userRequestedInjection: Boolean,
-        isShizukuPreference: Boolean
-    ): Boolean {
-        if (injectionMode == InjectionMode.ACTIVE_ALSA_LOOPBACK) return true
-        if (backendType == AudioBackendType.ROOT &&
-            (injectionMode == InjectionMode.ACTIVE_AUDIOPOLICY || injectionMode == InjectionMode.STARTING)
-        ) {
-            return true
-        }
-        return userRequestedInjection && !isShizukuPreference
-    }
-
-    fun encodeDirectPcm16LittleEndian(
-        samples: ShortArray,
-        offset: Int,
-        count: Int,
-        volumeGain: Float
-    ): ByteArray {
-        val safeOffset = offset.coerceIn(0, samples.size)
-        val safeCount = count.coerceIn(0, samples.size - safeOffset)
-        val out = ByteArray(safeCount * 2)
-        if (safeCount <= 0) return out
-        val gain = volumeGain.coerceIn(0f, 1.5f)
-        val unity = gain in 0.999f..1.001f
-
-        var outIdx = 0
-        for (i in 0 until safeCount) {
-            val s = samples[safeOffset + i]
-            val scaled = if (unity) {
-                s.toInt()
-            } else {
-                kotlin.math.round(s.toFloat() * gain).toInt().coerceIn(-32768, 32767)
-            }
-            out[outIdx++] = (scaled and 0xFF).toByte()
-            out[outIdx++] = ((scaled ushr 8) and 0xFF).toByte()
-        }
-        return out
-    }
-
-    fun mixLinearDirect(
-        clipSamples: ShortArray,
-        clipCount: Int,
-        micSamples: ShortArray,
-        micCount: Int,
-        outSamples: ShortArray
-    ): Int {
-        val outCount = minOf(maxOf(clipCount, micCount), outSamples.size)
-        for (i in 0 until outCount) {
-            val c = if (i < clipCount) clipSamples[i].toInt() else 0
-            val m = if (i < micCount) micSamples[i].toInt() else 0
-            outSamples[i] = (c + m).coerceIn(-32768, 32767).toShort()
-        }
-        return outCount
-    }
-}
-
-
-
