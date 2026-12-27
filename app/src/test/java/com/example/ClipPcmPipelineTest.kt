@@ -157,4 +157,68 @@ class ClipPcmPipelineTest {
         assertEquals(-loudPos, loudNeg, 1e-5f)
         assertTrue("Expected higher input to stay strictly higher before saturation", com.example.audio.PcmLimiterMath.softLimitNormalized(1.2f, 0.85f) < loudPos)
     }
+
+    @Test
+    fun pcmLoudnessNormalizer_balancesQuietAndHotClipsToTargetRms() {
+        val rate = 48000
+        // Quiet -30 dBFS tone (~1000 amplitude) with leading/trailing silence
+        val quietClip = ShortArray(rate / 2)
+        for (i in rate / 8 until (rate * 3) / 8) {
+            quietClip[i] = (sin(2.0 * PI * 440.0 * i / rate) * 1000.0).toInt().toShort()
+        }
+        val quietAnalysis = com.example.audio.PcmLoudnessNormalizer.analyzeNormalizedGain(
+            samples = quietClip,
+            sampleRate = rate,
+            channels = 1,
+            normalizeEnabled = true
+        )
+        assertTrue("Quiet clip should receive positive boost, got ${quietAnalysis.appliedGainDb} dB", quietAnalysis.appliedGainDb > 6.0f)
+
+        // Hot clip near 0 dBFS
+        val hotClip = ShortArray(rate / 4) { i ->
+            (sin(2.0 * PI * 440.0 * i / rate) * 32000.0).toInt().toShort()
+        }
+        val hotAnalysis = com.example.audio.PcmLoudnessNormalizer.analyzeNormalizedGain(
+            samples = hotClip,
+            sampleRate = rate,
+            channels = 1,
+            normalizeEnabled = true
+        )
+        assertTrue("Hot clip should be attenuated, got ${hotAnalysis.appliedGainDb} dB", hotAnalysis.appliedGainDb < -3.0f)
+    }
+
+    @Test
+    fun streamingLoudnessNormalizer_smoothlyConvergesWithoutJumping() {
+        val rate = 48000
+        val normalizer = com.example.audio.StreamingLoudnessNormalizer(sampleRate = rate, channels = 1, normalizeEnabled = true)
+        val chunkSize = 2048
+        repeat(5) {
+            val quietChunk = ShortArray(chunkSize) { i ->
+                (sin(2.0 * PI * 220.0 * i / rate) * 1200.0).toInt().toShort()
+            }
+            val before = normalizer.currentAppliedGainDb()
+            normalizer.applyChunk(quietChunk, quietChunk.size)
+            val after = normalizer.currentAppliedGainDb()
+            assertTrue("Gain should slew smoothly upwards (before=$before, after=$after)", after > before && (after - before) < 1.5f)
+        }
+    }
+
+    @Test
+    fun uplinkLimiterWithTelemetry_capsAtMinus1DbfsAndReportsGainReduction() {
+        val limiter = com.example.audio.UplinkLimiterWithTelemetry()
+        val count = 960
+        val hotClip = ShortArray(count) { 26000 }
+        val hotMic = ShortArray(count) { 22000 }
+        val mixed = ShortArray(count)
+
+        limiter.processMix(hotClip, hotMic, mixed, count)
+        val snap = limiter.snapshotAndReset()
+        val maxAbs = mixed.maxOf { abs(it.toInt()) }
+        val ceilingShort = (com.example.audio.UplinkLimiterWithTelemetry.DEFAULT_CEILING_LINEAR * 32767f).toInt() + 1
+
+        assertTrue("Expected mixed peak ($maxAbs) <= -1.0 dBFS ceiling ($ceilingShort)", maxAbs <= ceilingShort)
+        assertTrue("Expected measurable gain reduction in dB, got ${snap.peakGainReductionDb}", snap.peakGainReductionDb > 2.0f)
+        assertEquals(count.toLong(), snap.limitedSamples)
+    }
 }
+

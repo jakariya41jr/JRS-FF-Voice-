@@ -403,4 +403,75 @@ class AudioRoutingPolicyTest {
             assertFalse(attempt.contains(AudioCapturePresetPolicy.SOURCE_CAMCORDER))
         }
     }
+
+    @Test
+    fun rootPolicyDiagnostics_classifiesSecurityOemAndSdkFailures() {
+        val sec = com.example.audio.RootPolicyDiagnostics.classifyExcludeUidFailure(
+            sdkInt = 34,
+            throwableName = "SecurityException",
+            detail = "MODIFY_AUDIO_ROUTING denied"
+        )
+        assertTrue(sec.startsWith("SecurityException:"))
+
+        val oem = com.example.audio.RootPolicyDiagnostics.classifyExcludeUidFailure(
+            sdkInt = 34,
+            regCode = -1,
+            detail = "registerAudioPolicy rejected UID-excluded mix"
+        )
+        assertTrue(oem.startsWith("OEM/AudioPolicy rejection (code=-1):"))
+
+        val sdk = com.example.audio.RootPolicyDiagnostics.classifyExcludeUidFailure(
+            sdkInt = 27,
+            detail = "AudioMixingRule UID exclusion requires Android 9+"
+        )
+        assertTrue(sdk.startsWith("SDK check (SDK=27):"))
+    }
+
+    @Test
+    fun rootPolicyDiagnostics_buildsCompatibleFallbackMixAfterExcludeUid() {
+        val plan = com.example.audio.RootPolicyDiagnostics.buildMixRuleAttempts(probeExcludeUidApplied = true)
+        assertEquals(5, plan.size)
+        assertTrue(plan[0].excludeUid)
+        assertTrue(plan[1].excludeUid)
+        assertTrue(plan[2].excludeUid)
+        assertFalse(plan[3].excludeUid)
+        assertFalse(plan[4].excludeUid)
+        assertFalse(plan[3].presets.contains(AudioCapturePresetPolicy.SOURCE_VOICE_RECOGNITION))
+        assertFalse(plan[3].presets.contains(AudioCapturePresetPolicy.SOURCE_UNPROCESSED))
+    }
+
+    @Test
+    fun shouldAllowResetInjection_blocksMidStreamResetWhilePlaying() {
+        assertFalse(
+            RootSessionRecoveryPolicy.shouldAllowResetInjection(
+                currentMode = InjectionMode.ACTIVE_AUDIOPOLICY,
+                isRootActiveAndHealthy = false,
+                forceReset = false,
+                isPlaying = true
+            )
+        )
+        assertFalse(
+            RootSessionRecoveryPolicy.shouldAllowResetInjection(
+                currentMode = InjectionMode.STARTING,
+                isRootActiveAndHealthy = false,
+                forceReset = false,
+                isPlaying = true
+            )
+        )
+        assertTrue(
+            RootSessionRecoveryPolicy.shouldAllowResetInjection(
+                currentMode = InjectionMode.ACTIVE_AUDIOPOLICY,
+                isRootActiveAndHealthy = false,
+                forceReset = true,
+                isPlaying = true
+            )
+        )
+    }
+
+    @Test
+    fun captureAttachmentPolicy_releasesRootMicImmediatelyWhenMyVoiceOff() {
+        assertTrue(AudioCaptureAttachmentPolicy.shouldReleaseRootMicImmediately(myVoiceEnabled = false))
+        assertFalse(AudioCaptureAttachmentPolicy.shouldReleaseRootMicImmediately(myVoiceEnabled = true))
+    }
 }
+

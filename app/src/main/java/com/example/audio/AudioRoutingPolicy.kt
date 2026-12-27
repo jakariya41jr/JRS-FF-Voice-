@@ -185,14 +185,16 @@ object RootSessionRecoveryPolicy {
 
     /**
      * Prevents accidental reset_injection -> SPEAKER downgrades while Root AudioPolicy is active
-     * and healthy, unless the caller explicitly forces a shutdown/toggle OFF.
+     * and healthy, or while audio is actively playing, unless the caller explicitly forces OFF.
      */
     fun shouldAllowResetInjection(
         currentMode: InjectionMode,
         isRootActiveAndHealthy: Boolean,
-        forceReset: Boolean
+        forceReset: Boolean,
+        isPlaying: Boolean = false
     ): Boolean {
         if (forceReset) return true
+        if (isPlaying && currentMode != InjectionMode.OFF) return false
         return !(currentMode == InjectionMode.ACTIVE_AUDIOPOLICY && isRootActiveAndHealthy)
     }
 
@@ -220,6 +222,8 @@ object AudioCaptureAttachmentPolicy {
     const val CAPTURE_RETRY_MAX_MS = 6000L
     const val MIC_CLOSE_DEBOUNCE_MS = 200L
 
+    fun shouldReleaseRootMicImmediately(myVoiceEnabled: Boolean): Boolean = !myVoiceEnabled
+
     fun isRoutableCaptureSource(source: Int): Boolean {
         return source == AudioCapturePresetPolicy.SOURCE_MIC ||
             source == AudioCapturePresetPolicy.SOURCE_VOICE_COMMUNICATION
@@ -246,3 +250,59 @@ object AudioCaptureAttachmentPolicy {
         return !hasRoutableCaptureSession(activeSources)
     }
 }
+
+object RootPolicyDiagnostics {
+    data class MixAttemptSpec(
+        val excludeUid: Boolean,
+        val presets: IntArray
+    )
+
+    fun classifyExcludeUidFailure(
+        sdkInt: Int,
+        regCode: Int? = null,
+        throwableName: String? = null,
+        detail: String? = null
+    ): String {
+        val cleanDetail = detail?.trim().orEmpty()
+        val combined = "$throwableName $cleanDetail"
+        return when {
+            combined.contains("SecurityException", ignoreCase = true) ||
+                combined.contains("permission", ignoreCase = true) ||
+                combined.contains("MODIFY_AUDIO_ROUTING", ignoreCase = true) -> {
+                val msg = cleanDetail.ifBlank { throwableName ?: "UID exclusion permission denied" }
+                "SecurityException: $msg"
+            }
+            sdkInt < 28 ||
+                combined.contains("NoSuchMethodException", ignoreCase = true) ||
+                combined.contains("NoSuchFieldException", ignoreCase = true) ||
+                combined.contains("SDK check", ignoreCase = true) ||
+                combined.contains("UnsupportedOperationException", ignoreCase = true) -> {
+                val msg = cleanDetail.ifBlank { throwableName ?: "UID exclusion API unsupported on SDK=$sdkInt" }
+                "SDK check (SDK=$sdkInt): $msg"
+            }
+            else -> {
+                val codePart = if (regCode != null) " (code=$regCode)" else ""
+                val msg = cleanDetail.ifBlank { throwableName ?: "AudioPolicy rejected UID exclusion rule" }
+                "OEM/AudioPolicy rejection$codePart: $msg"
+            }
+        }
+    }
+
+    /**
+     * Ordered mix registration plan for RootAudioPolicyProcess:
+     * When UID exclusion passes builder construction, try the UID-isolated mixes first,
+     * followed cleanly by compatible non-UID-excluded fallback mixes (omitting VOICE_RECOGNITION
+     * and UNPROCESSED) so OEM registerAudioPolicy rejections recover cleanly without failing startup.
+     */
+    fun buildMixRuleAttempts(probeExcludeUidApplied: Boolean): List<MixAttemptSpec> {
+        val out = ArrayList<MixAttemptSpec>(5)
+        if (probeExcludeUidApplied) {
+            AudioCapturePresetPolicy.buildRootPolicyPresetAttempts(excludeUidApplied = true)
+                .forEach { presets -> out.add(MixAttemptSpec(excludeUid = true, presets = presets)) }
+        }
+        AudioCapturePresetPolicy.buildRootPolicyPresetAttempts(excludeUidApplied = false)
+            .forEach { presets -> out.add(MixAttemptSpec(excludeUid = false, presets = presets)) }
+        return out
+    }
+}
+

@@ -285,6 +285,11 @@ class RootAudioInjectorClient(context: android.content.Context? = null) {
         return sendControlPacket(RootAudioPolicyProcess.CMD_PING, myVoiceEnabled)
     }
 
+    fun resumeUplink(myVoiceEnabled: Boolean): Boolean {
+        if (!isRunning) return false
+        return sendControlPacket(RootAudioPolicyProcess.CMD_RESUME_UPLINK, myVoiceEnabled)
+    }
+
     fun sendPcm(
         samples: ShortArray,
         sampleCount: Int,
@@ -338,7 +343,11 @@ class RootAudioInjectorClient(context: android.content.Context? = null) {
             val bb = ByteBuffer.allocate(byteLen).order(ByteOrder.LITTLE_ENDIAN)
             for (i in 0 until chunkCount) {
                 val normalized = (monoSamples[offset + i].toFloat() / 32768f) * clampedGain
-                val limited = PcmLimiterMath.softLimitNormalized(normalized, threshold = 0.85f)
+                val limited = PcmLimiterMath.softLimitWithCeiling(
+                    normalized,
+                    threshold = UplinkLimiterWithTelemetry.DEFAULT_THRESHOLD_LINEAR,
+                    ceiling = UplinkLimiterWithTelemetry.DEFAULT_CEILING_LINEAR
+                )
                 val s = (limited * 32767f)
                     .roundToInt()
                     .coerceIn(-32768, 32767)
@@ -397,10 +406,14 @@ class RootAudioInjectorClient(context: android.content.Context? = null) {
         return msg.startsWith("PolicyPresets=") ||
             msg.startsWith("MicCapture") ||
             msg.startsWith("MicWarmupFilled") ||
+            msg.startsWith("MicSourceReleased") ||
             msg.startsWith("MicHandoffRecover") ||
-            msg.startsWith("ExcludeUidApplied") ||
-            msg.startsWith("ExcludeUidSkip") ||
+            msg.startsWith("ExcludeUid") ||
+            msg.startsWith("MixFallback") ||
             msg.startsWith("VirtualMicWrite") ||
+            msg.startsWith("StreamState") ||
+            msg.startsWith("UnderrunTelemetry") ||
+            msg.startsWith("LimiterTelemetry") ||
             msg.startsWith("PcmPumpError") ||
             msg.startsWith("Config ")
     }

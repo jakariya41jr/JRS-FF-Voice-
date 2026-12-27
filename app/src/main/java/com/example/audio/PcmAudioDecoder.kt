@@ -9,8 +9,10 @@ import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.abs
+import kotlin.math.log10
 import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 import kotlin.math.tanh
 
 data class DecodedPcmInfo(
@@ -33,6 +35,11 @@ object PcmLimiterMath {
      */
     fun dbToLinear(db: Float): Float = 10f.pow(db / 20f)
 
+    fun linearToDbfs(linear: Float): Float {
+        val mag = abs(linear)
+        return if (mag <= 1e-6f) -120f else 20f * log10(mag)
+    }
+
     /**
      * Soft peak limiter returning a value in [-1f, 1f] using smooth tanh saturation above [threshold].
      * Preserves full-bandwidth low-frequency music and non-speech audio without hard clipping.
@@ -48,6 +55,26 @@ object PcmLimiterMath {
     }
 
     /**
+     * Soft peak limiter with explicit configurable ceiling in linear scale (default -1.0 dBFS = 0.89125f)
+     * so HAL / VoIP AGC never observes clipped peaks or pumps down.
+     */
+    fun softLimitWithCeiling(
+        normalized: Float,
+        threshold: Float = 0.74989f,
+        ceiling: Float = 0.89125f
+    ): Float {
+        val safeCeiling = ceiling.coerceIn(0.5f, 0.99f)
+        val safeThresh = threshold.coerceIn(0.4f, safeCeiling - 0.02f)
+        val headroom = safeCeiling - safeThresh
+        val mag = abs(normalized)
+        if (mag <= safeThresh) return normalized
+        val sign = if (normalized >= 0f) 1f else -1f
+        val excess = (mag - safeThresh) / headroom
+        val limited = safeThresh + headroom * tanh(excess.toDouble()).toFloat()
+        return sign * limited.coerceAtMost(safeCeiling)
+    }
+
+    /**
      * Soft peak limiter using smooth tanh saturation above -1.5 dBFS (~0.841)
      * so clips stay consistent without harsh digital clipping.
      */
@@ -58,7 +85,7 @@ object PcmLimiterMath {
     ) {
         for (i in 0 until sampleCount) {
             val normalized = (samples[i].toFloat() / 32768f) * linearGain
-            val limited = softLimitNormalized(normalized, threshold = 0.84f)
+            val limited = softLimitWithCeiling(normalized, threshold = 0.74989f, ceiling = 0.89125f)
             val scaled = (limited * 32767f).roundToInt().coerceIn(-32768, 32767)
             samples[i] = scaled.toShort()
         }
@@ -91,6 +118,253 @@ object PcmLimiterMath {
         out.write(header.array())
     }
 }
+
+/**
+ * Pure-Kotlin per-clip/track loudness analyzer targeting consistent speech & music loudness
+ * (-16 dBFS active RMS, -1.5 dBFS peak ceiling) before mixing to avoid abrupt level jumps
+ * or Android/VoIP AGC pumping.
+ */
+object PcmLoudnessNormalizer {
+    const val TARGET_RMS_DBFS: Float = -16.0f
+    const val TARGET_PEAK_CEILING_DBFS: Float = -1.5f
+    const val MIN_NORM_GAIN_DB: Float = -12.0f
+    const val MAX_NORM_GAIN_DB: Float = 12.0f
+
+    data class LoudnessAnalysis(
+        val inputRmsDbfs: Float,
+        val inputPeakDbfs: Float,
+        val appliedGainDb: Float,
+        val linearGain: Float
+    )
+
+    fun analyzeNormalizedGain(
+        samples: ShortArray,
+        sampleCount: Int = samples.size,
+        sampleRate: Int = 48000,
+        channels: Int = 1,
+        userGainDb: Float = 0f,
+        normalizeEnabled: Boolean = true
+    ): LoudnessAnalysis {
+        val count = sampleCount.coerceIn(0, samples.size)
+        if (count <= 0) {
+            val gDb = if (normalizeEnabled) userGainDb.coerceIn(-9f, 9f) else 0f
+            return LoudnessAnalysis(-120f, -120f, gDb, PcmLimiterMath.dbToLinear(gDb))
+        }
+
+        val safeRate = sampleRate.coerceAtLeast(8000)
+        val safeChannels = channels.coerceIn(1, 2)
+        val windowSamples = ((safeRate * 20 / 1000).coerceAtLeast(160)) * safeChannels
+
+        var peakLinear = 0f
+        var activeEnergySum = 0.0
+        var activeSampleTotal = 0L
+        var allEnergySum = 0.0
+
+        var idx = 0
+        while (idx < count) {
+            val end = minOf(idx + windowSamples, count)
+            var winSq = 0.0
+            for (i in idx until end) {
+                val f = samples[i].toFloat() / 32768f
+                val a = abs(f)
+                if (a > peakLinear) peakLinear = a
+                val sq = f * f.toDouble()
+                winSq += sq
+                allEnergySum += sq
+            }
+            val winLen = (end - idx).coerceAtLeast(1)
+            val winRms = sqrt(winSq / winLen)
+            // Gate silence/padding windows below -52 dBFS (~0.00251) so pauses don't skew clip loudness
+            if (winRms > 0.00251) {
+                activeEnergySum += winSq
+                activeSampleTotal += winLen
+            }
+            idx = end
+        }
+
+        val overallRms = sqrt((allEnergySum / count.toDouble()).coerceAtLeast(1e-12)).toFloat()
+        val activeRms = if (activeSampleTotal > 0L) {
+            sqrt((activeEnergySum / activeSampleTotal.toDouble()).coerceAtLeast(1e-12)).toFloat()
+        } else {
+            overallRms
+        }
+        val inRmsDbfs = PcmLimiterMath.linearToDbfs(activeRms)
+        val inPeakDbfs = PcmLimiterMath.linearToDbfs(peakLinear)
+
+        if (!normalizeEnabled) {
+            val cappedUserDb = userGainDb.coerceIn(-9f, 9f)
+            return LoudnessAnalysis(
+                inputRmsDbfs = inRmsDbfs,
+                inputPeakDbfs = inPeakDbfs,
+                appliedGainDb = cappedUserDb,
+                linearGain = PcmLimiterMath.dbToLinear(cappedUserDb)
+            )
+        }
+
+        val boundedUserDb = userGainDb.coerceIn(-9f, 9f)
+        val measuredAdjustDb = if (activeRms > 0.001f) {
+            (TARGET_RMS_DBFS - inRmsDbfs).coerceIn(MIN_NORM_GAIN_DB, MAX_NORM_GAIN_DB)
+        } else {
+            0f
+        }
+        // Prefer pre-computed user card gain if extreme noise floor made measurement empty,
+        // otherwise combine gently while keeping peaks safely bounded for soft limiting.
+        var targetGainDb = (measuredAdjustDb + (boundedUserDb * 0.35f)).coerceIn(MIN_NORM_GAIN_DB, MAX_NORM_GAIN_DB)
+        if (peakLinear > 0.001f) {
+            // Allow up to +3 dB soft saturation into the -1.5 dBFS ceiling without slamming the limiter
+            val maxPeakSafeDb = (TARGET_PEAK_CEILING_DBFS - inPeakDbfs) + 3.0f
+            targetGainDb = minOf(targetGainDb, maxPeakSafeDb).coerceIn(MIN_NORM_GAIN_DB, MAX_NORM_GAIN_DB)
+        }
+
+        return LoudnessAnalysis(
+            inputRmsDbfs = inRmsDbfs,
+            inputPeakDbfs = inPeakDbfs,
+            appliedGainDb = targetGainDb,
+            linearGain = PcmLimiterMath.dbToLinear(targetGainDb)
+        )
+    }
+}
+
+/**
+ * Smooth envelope-following normalizer for streaming long music tracks (>25s) where full-track
+ * pre-analysis is not available. Prevents AGC pumping with slow slew rate (<= 6 dB/s).
+ */
+class StreamingLoudnessNormalizer(
+    sampleRate: Int,
+    channels: Int,
+    userGainDb: Float = 0f,
+    private val normalizeEnabled: Boolean = true
+) {
+    private val safeRate = sampleRate.coerceAtLeast(8000)
+    private val safeChannels = channels.coerceIn(1, 2)
+    private val baseGainDb = if (normalizeEnabled) (userGainDb * 0.35f).coerceIn(-4f, 4f) else userGainDb.coerceIn(-9f, 9f)
+    private var currentGainDb: Float = if (normalizeEnabled) 0f else baseGainDb
+
+    fun applyChunk(samples: ShortArray, sampleCount: Int) {
+        val count = sampleCount.coerceIn(0, samples.size)
+        if (count <= 0) return
+
+        if (normalizeEnabled) {
+            var sqSum = 0.0
+            var peak = 0f
+            for (i in 0 until count) {
+                val f = samples[i].toFloat() / 32768f
+                val a = abs(f)
+                if (a > peak) peak = a
+                sqSum += f * f.toDouble()
+            }
+            val rms = sqrt((sqSum / count.toDouble()).coerceAtLeast(1e-12)).toFloat()
+            if (rms > 0.00251f) {
+                val rmsDb = PcmLimiterMath.linearToDbfs(rms)
+                val peakDb = PcmLimiterMath.linearToDbfs(peak)
+                val maxPeakSafeDb = (PcmLoudnessNormalizer.TARGET_PEAK_CEILING_DBFS - peakDb) + 2.5f
+                val desiredDb = minOf(
+                    (PcmLoudnessNormalizer.TARGET_RMS_DBFS - rmsDb + baseGainDb)
+                        .coerceIn(PcmLoudnessNormalizer.MIN_NORM_GAIN_DB, PcmLoudnessNormalizer.MAX_NORM_GAIN_DB),
+                    maxPeakSafeDb
+                ).coerceIn(PcmLoudnessNormalizer.MIN_NORM_GAIN_DB, PcmLoudnessNormalizer.MAX_NORM_GAIN_DB)
+
+                val chunkSec = (count / safeChannels).toFloat() / safeRate.toFloat()
+                // Fast ducking on loud peaks (up to 18 dB/s down), smooth upward recovery (<= 4.5 dB/s up)
+                val maxStep = if (desiredDb < currentGainDb) {
+                    (chunkSec * 18.0f).coerceAtLeast(0.15f)
+                } else {
+                    (chunkSec * 4.5f).coerceAtLeast(0.05f)
+                }
+                val delta = (desiredDb - currentGainDb).coerceIn(-maxStep, maxStep)
+                currentGainDb += delta
+            }
+        }
+
+        val linearGain = PcmLimiterMath.dbToLinear(currentGainDb)
+        PcmLimiterMath.applySteadyGainAndLimit(samples, count, linearGain)
+    }
+
+    fun currentAppliedGainDb(): Float = currentGainDb
+}
+
+/**
+ * Stateful 48 kHz uplink soft-limiter + peak ceiling guard (-1.0 dBFS ceiling, -2.5 dBFS onset)
+ * with exact gain-reduction telemetry in dB for diagnostic logging and AGC protection.
+ */
+class UplinkLimiterWithTelemetry(
+    val thresholdLinear: Float = DEFAULT_THRESHOLD_LINEAR,
+    val ceilingLinear: Float = DEFAULT_CEILING_LINEAR
+) {
+    companion object {
+        const val DEFAULT_THRESHOLD_LINEAR: Float = 0.74989f // -2.5 dBFS
+        const val DEFAULT_CEILING_LINEAR: Float = 0.89125f   // -1.0 dBFS
+        const val DEFAULT_CEILING_DBFS: Float = -1.0f
+    }
+
+    data class TelemetrySnapshot(
+        val peakGainReductionDb: Float,
+        val peakOutputDbfs: Float,
+        val limitedSamples: Long,
+        val processedSamples: Long
+    )
+
+    private var peakGrDb: Float = 0f
+    private var peakOutLinear: Float = 0f
+    private var limitedSamples: Long = 0L
+    private var processedSamples: Long = 0L
+
+    fun limitNormalizedSample(input: Float): Float {
+        processedSamples++
+        val inMag = abs(input)
+        val out = PcmLimiterMath.softLimitWithCeiling(input, thresholdLinear, ceilingLinear)
+        val outMag = abs(out)
+        if (outMag > peakOutLinear) {
+            peakOutLinear = outMag
+        }
+        if (inMag > thresholdLinear && outMag > 1e-6f && inMag > outMag) {
+            val grDb = 20f * log10(inMag / outMag)
+            if (grDb > peakGrDb) {
+                peakGrDb = grDb
+            }
+            limitedSamples++
+        }
+        return out
+    }
+
+    fun processSingle(samples: ShortArray, sampleCount: Int) {
+        val count = sampleCount.coerceIn(0, samples.size)
+        for (i in 0 until count) {
+            val limited = limitNormalizedSample(samples[i].toFloat() / 32768f)
+            samples[i] = (limited * 32767f).roundToInt().coerceIn(-32768, 32767).toShort()
+        }
+    }
+
+    fun processMix(
+        clipSamples: ShortArray,
+        micSamples: ShortArray,
+        outSamples: ShortArray,
+        sampleCount: Int
+    ) {
+        val count = sampleCount.coerceIn(0, minOf(clipSamples.size, micSamples.size, outSamples.size))
+        for (i in 0 until count) {
+            val c = clipSamples[i].toFloat() / 32768f
+            val m = micSamples[i].toFloat() / 32768f
+            val limited = limitNormalizedSample(c + m)
+            outSamples[i] = (limited * 32767f).roundToInt().coerceIn(-32768, 32767).toShort()
+        }
+    }
+
+    fun snapshotAndReset(): TelemetrySnapshot {
+        val snap = TelemetrySnapshot(
+            peakGainReductionDb = peakGrDb,
+            peakOutputDbfs = PcmLimiterMath.linearToDbfs(peakOutLinear),
+            limitedSamples = limitedSamples,
+            processedSamples = processedSamples
+        )
+        peakGrDb = 0f
+        peakOutLinear = 0f
+        limitedSamples = 0L
+        processedSamples = 0L
+        return snap
+    }
+}
+
 
 object PcmAudioDecoder {
     /**

@@ -665,15 +665,22 @@ class SoundEngine(
      */
     fun resetInjection(force: Boolean = false): Boolean {
         val currentMode = _injectionStatus.value.mode
+        val isPlayingNow = _playingCardId.value != null
         val rootHealthy = activeEngine.backendType == AudioBackendType.ROOT &&
             activeEngine.isRunning &&
             runCatching { rootEngine.sendPing(_myVoiceEnabled.value) }.getOrDefault(false)
-        if (!RootSessionRecoveryPolicy.shouldAllowResetInjection(currentMode, rootHealthy, force)) {
-            DiagnosticLogger.info("AUDIO", "Ignored unnecessary reset_injection while Root AudioPolicy is active and healthy")
+        if (!RootSessionRecoveryPolicy.shouldAllowResetInjection(currentMode, rootHealthy, force, isPlayingNow)) {
+            DiagnosticLogger.info(
+                "AUDIO",
+                "Ignored reset_injection while active/playing (mode=$currentMode, playing=$isPlayingNow, rootHealthy=$rootHealthy)"
+            )
             val desiredVoice = _myVoiceEnabled.value
             engineScope.launch(Dispatchers.IO) {
                 routeConfigMutex.withLock {
                     activeEngine.updateMyVoice(desiredVoice)
+                    if (activeEngine.backendType == AudioBackendType.ROOT && activeEngine.isRunning) {
+                        activeEngine.resumeUplink(desiredVoice)
+                    }
                     logActiveRoutingSnapshot("reset_injection_guarded")
                 }
             }
@@ -768,6 +775,10 @@ class SoundEngine(
                 if (seq < routeConfigSeq.get()) return@withLock
                 val desired = _myVoiceEnabled.value
                 activeEngine.updateMyVoice(desired)
+                if (!desired && activeEngine.backendType == AudioBackendType.ROOT && activeEngine.isRunning) {
+                    // Allow immediate AudioRecord.stop()+release() on Root side to settle before snapshot verification.
+                    delay(65L)
+                }
                 if (_injectionStatus.value.mode == InjectionMode.ACTIVE_ALSA_LOOPBACK && rootChecker.isRootGranted) {
                     rootChecker.applyAlsaUplinkState(
                         injecting = _playingCardId.value != null,
@@ -1036,13 +1047,21 @@ class SoundEngine(
             !cancelled.get()
         ) {
             val rendered = File(appContext.cacheDir, "jrs_shizuku_clip_${System.currentTimeMillis()}.wav")
-            val gain = (clipLinearGain * steadyVolumeScalar()).coerceIn(0f, 3.0f)
             val decodedForShizuku = PcmAudioDecoder.decodeAllPcm(file) {
                 cancelled.get() || playbackGeneration.get() != generation
             }
             val wavReady = if (decodedForShizuku != null) {
                 val gained = decodedForShizuku.samples
-                PcmLimiterMath.applySteadyGainAndLimit(gained, gained.size, gain)
+                val shizukuNorm = PcmLoudnessNormalizer.analyzeNormalizedGain(
+                    samples = gained,
+                    sampleCount = gained.size,
+                    sampleRate = decodedForShizuku.sampleRate,
+                    channels = decodedForShizuku.channelCount,
+                    userGainDb = card.normalizedGainDb,
+                    normalizeEnabled = prefs.normalizeVolume.value
+                )
+                val shizukuGain = (shizukuNorm.linearGain * steadyVolumeScalar()).coerceIn(0f, 3.0f)
+                PcmLimiterMath.applySteadyGainAndLimit(gained, gained.size, shizukuGain)
                 val targetRate = AudioCapturePresetPolicy.normalizeInjectionSampleRate(
                     isElevatedActive = true,
                     engineSampleRate = activeEngine.activeSampleRate
@@ -1063,7 +1082,8 @@ class SoundEngine(
                 )
                 PcmAudioDecoder.writeFullPcmShortsToWav(rendered, padded, padded.size, targetRate, 1)
             } else {
-                PcmAudioDecoder.renderNormalizedWav(file, rendered, gain) {
+                val fallbackGain = (clipLinearGain * steadyVolumeScalar()).coerceIn(0f, 3.0f)
+                PcmAudioDecoder.renderNormalizedWav(file, rendered, fallbackGain) {
                     cancelled.get() || playbackGeneration.get() != generation
                 }
             }
@@ -1140,7 +1160,26 @@ class SoundEngine(
                 if (preDecoded != null && !isCancelledNow()) {
                     val outRate = if (targetRate > 0) targetRate else preDecoded.sampleRate.coerceIn(8000, 48000)
                     val outCh = if (targetRate > 0) 1 else preDecoded.channelCount.coerceIn(1, 2)
-                    PcmLimiterMath.applySteadyGainAndLimit(preDecoded.samples, preDecoded.samples.size, clipLinearGain)
+                    val loudness = PcmLoudnessNormalizer.analyzeNormalizedGain(
+                        samples = preDecoded.samples,
+                        sampleCount = preDecoded.samples.size,
+                        sampleRate = preDecoded.sampleRate,
+                        channels = preDecoded.channelCount,
+                        userGainDb = card.normalizedGainDb,
+                        normalizeEnabled = prefs.normalizeVolume.value
+                    )
+                    DiagnosticLogger.info(
+                        "AUDIO",
+                        String.format(
+                            java.util.Locale.US,
+                            "ClipNormalized title=%s inRmsDb=%.1f inPeakDb=%.1f gainDb=%.1f",
+                            card.title.take(24),
+                            loudness.inputRmsDbfs,
+                            loudness.inputPeakDbfs,
+                            loudness.appliedGainDb
+                        )
+                    )
+                    PcmLimiterMath.applySteadyGainAndLimit(preDecoded.samples, preDecoded.samples.size, loudness.linearGain)
                     val matched = if (targetRate > 0) {
                         PcmResampler.toMonoAndResample(
                             samples = preDecoded.samples,
@@ -1197,6 +1236,7 @@ class SoundEngine(
 
                 // Streaming path for long music tracks (>25s): continuous-phase resampler + 4s ring buffer.
                 var streamResampler: StreamingLinearResampler? = null
+                var streamNormalizer: StreamingLoudnessNormalizer? = null
                 var streamRing: ReservedPcmRingBuffer? = null
                 var outRate = 48000
                 var outCh = 1
@@ -1214,6 +1254,12 @@ class SoundEngine(
                         if (targetRate > 0) {
                             streamResampler = StreamingLinearResampler(safeSr, safeCh, outRate)
                         }
+                        streamNormalizer = StreamingLoudnessNormalizer(
+                            sampleRate = safeSr,
+                            channels = safeCh,
+                            userGainDb = card.normalizedGainDb,
+                            normalizeEnabled = prefs.normalizeVolume.value
+                        )
                         val capSamples = ClipPcmFormatter.durationSamples(
                             outRate,
                             outCh,
@@ -1239,7 +1285,12 @@ class SoundEngine(
                     onPcmChunk = { samples, count, _ ->
                         val ring = streamRing ?: return@streamDecodedPcm
                         if (isCancelledNow()) return@streamDecodedPcm
-                        PcmLimiterMath.applySteadyGainAndLimit(samples, count, clipLinearGain)
+                        val normalizer = streamNormalizer
+                        if (normalizer != null) {
+                            normalizer.applyChunk(samples, count)
+                        } else {
+                            PcmLimiterMath.applySteadyGainAndLimit(samples, count, clipLinearGain)
+                        }
                         val prepared = streamResampler?.processChunk(samples, count)
                             ?: if (count == samples.size) samples else samples.copyOf(count)
                         if (prepared.isNotEmpty()) {
@@ -1569,7 +1620,29 @@ class SoundEngine(
 
         if (cancelled.get() || playbackGeneration.get() != generation) return false
 
-        PcmLimiterMath.applySteadyGainAndLimit(decoded.samples, decoded.samples.size, clipLinearGain)
+        val ttsLoudness = PcmLoudnessNormalizer.analyzeNormalizedGain(
+            samples = decoded.samples,
+            sampleCount = decoded.samples.size,
+            sampleRate = decoded.sampleRate,
+            channels = decoded.channelCount,
+            userGainDb = 0f,
+            normalizeEnabled = prefs.normalizeVolume.value
+        )
+        DiagnosticLogger.info(
+            "AUDIO",
+            String.format(
+                java.util.Locale.US,
+                "TtsNormalized inRmsDb=%.1f inPeakDb=%.1f gainDb=%.1f",
+                ttsLoudness.inputRmsDbfs,
+                ttsLoudness.inputPeakDbfs,
+                ttsLoudness.appliedGainDb
+            )
+        )
+        PcmLimiterMath.applySteadyGainAndLimit(
+            decoded.samples,
+            decoded.samples.size,
+            if (prefs.normalizeVolume.value) ttsLoudness.linearGain else clipLinearGain
+        )
 
         val backendType = activeEngine.backendType
         val isElevatedActive = (backendType == AudioBackendType.ROOT || backendType == AudioBackendType.SHIZUKU) &&
@@ -2218,8 +2291,12 @@ class SoundEngine(
         }
         DiagnosticLogger.info(
             "AUDIO",
-            "clip_start saw sources=[none]; waiting up to ${AudioCaptureAttachmentPolicy.CAPTURE_WAIT_TIMEOUT_MS}ms for MIC/VOICE_COMMUNICATION"
+            "clip_start saw sources=[none]; re-binding virtual mic & waiting up to ${AudioCaptureAttachmentPolicy.CAPTURE_WAIT_TIMEOUT_MS}ms for MIC/VOICE_COMMUNICATION"
         )
+        runCatching { audioManager.isMicrophoneMute = false }
+        if (activeEngine.backendType == AudioBackendType.ROOT && activeEngine.isRunning) {
+            runCatching { activeEngine.resumeUplink(_myVoiceEnabled.value) }
+        }
         val deadlineMs = System.currentTimeMillis() + AudioCaptureAttachmentPolicy.CAPTURE_WAIT_TIMEOUT_MS
         while (!isCancelledNow() && System.currentTimeMillis() < deadlineMs) {
             try {
@@ -2260,8 +2337,17 @@ class SoundEngine(
                     logActiveRoutingSnapshot("clip_start_capture_attached_late")
                     routeConfigMutex.withLock {
                         activeEngine.updateMyVoice(_myVoiceEnabled.value)
+                        if (activeEngine.backendType == AudioBackendType.ROOT && activeEngine.isRunning) {
+                            activeEngine.resumeUplink(_myVoiceEnabled.value)
+                        }
                     }
                     break
+                }
+                if (activeEngine.backendType == AudioBackendType.ROOT && activeEngine.isRunning) {
+                    runCatching { audioManager.isMicrophoneMute = false }
+                    routeConfigMutex.withLock {
+                        activeEngine.resumeUplink(_myVoiceEnabled.value)
+                    }
                 }
                 if (!AudioCaptureAttachmentPolicy.shouldRetryCaptureAttachment(elevatedActive, elapsed, polled)) {
                     break

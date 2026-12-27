@@ -112,6 +112,10 @@ class RootAudioInjectorEngine(
         return client.sendPing(myVoiceEnabled)
     }
 
+    override fun resumeUplink(myVoiceEnabled: Boolean): Boolean {
+        return client.resumeUplink(myVoiceEnabled)
+    }
+
     override fun stop() {
         client.stop()
     }
@@ -123,3 +127,4 @@ class RootAudioInjectorEngine(
 
     override fun getLogFile(): File? = null
 }
+
