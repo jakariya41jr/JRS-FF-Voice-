@@ -115,7 +115,7 @@ class FloatingOverlayService : Service() {
     private var displayManager: DisplayManager? = null
     private var lastDisplayRotation: Int = -1
     private var lastScreenBounds: Pair<Int, Int>? = null
-    private var bubbleSnapAnimator: ValueAnimator? = null
+    private var savedBubblePosition: Pair<Int, Int>? = null
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(displayId: Int) = Unit
         override fun onDisplayRemoved(displayId: Int) = Unit
@@ -126,7 +126,6 @@ class FloatingOverlayService : Service() {
             if (rotation != lastDisplayRotation || bounds != lastScreenBounds) {
                 lastDisplayRotation = rotation
                 lastScreenBounds = bounds
-                cancelBubbleSnap()
                 applyResponsiveOverlayLayout(forceUpdateWindow = true)
             }
         }
@@ -231,7 +230,6 @@ class FloatingOverlayService : Service() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        cancelBubbleSnap()
         lastDisplayRotation = displayManager?.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: lastDisplayRotation
         lastScreenBounds = readCurrentScreenBounds()
         applyResponsiveOverlayLayout(forceUpdateWindow = true, config = newConfig)
@@ -981,7 +979,6 @@ class FloatingOverlayService : Service() {
         bubble.setOnTouchListener { v, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    cancelBubbleSnap()
                     startX = params.x
                     startY = params.y
                     downRawX = event.rawX
@@ -1022,7 +1019,22 @@ class FloatingOverlayService : Service() {
                         val activeDims = currentDims ?: computeCurrentOverlayDims()
                         val bubbleW = bubble.width.coerceAtLeast(bubbleSize)
                         val bubbleH = bubble.height.coerceAtLeast(bubbleSize)
-                        snapBubbleToNearestEdge(root, params, bubbleW, bubbleH, activeDims.edgeMarginPx)
+                        val (screenW, screenH) = readCurrentScreenBounds()
+                        val (clampedX, clampedY) = OverlaySizingPolicy.clampWindowPosition(
+                            x = params.x,
+                            y = params.y,
+                            viewWidth = bubbleW,
+                            viewHeight = bubbleH,
+                            screenWidthPx = screenW,
+                            screenHeightPx = screenH,
+                            edgeMarginPx = activeDims.edgeMarginPx
+                        )
+                        params.x = clampedX
+                        params.y = clampedY
+                        savedBubblePosition = clampedX to clampedY
+                        if (root.isAttachedToWindow) {
+                            runCatching { windowManager.updateViewLayout(root, params) }
+                        }
                     }
                     true
                 }
@@ -1081,7 +1093,9 @@ class FloatingOverlayService : Service() {
         val params = layoutParams
 
         if (expanded) {
-            cancelBubbleSnap()
+            if (params != null) {
+                savedBubblePosition = params.x to params.y
+            }
             bubble.animate().cancel()
             panel.animate().cancel()
             bubble.visibility = View.GONE
@@ -1116,6 +1130,11 @@ class FloatingOverlayService : Service() {
                             bubble.alpha = 0f
                             bubble.scaleX = 0.82f
                             bubble.scaleY = 0.82f
+                            val restore = savedBubblePosition
+                            if (params != null && restore != null) {
+                                params.x = restore.first
+                                params.y = restore.second
+                            }
                             applyResponsiveOverlayLayout(forceUpdateWindow = root != null && params != null)
                             bubble.animate()
                                 .alpha(1f)
@@ -2365,57 +2384,7 @@ class FloatingOverlayService : Service() {
             .build()
     }
 
-    private fun cancelBubbleSnap() {
-        bubbleSnapAnimator?.cancel()
-        bubbleSnapAnimator = null
-    }
-
-    private fun snapBubbleToNearestEdge(
-        root: FrameLayout,
-        params: WindowManager.LayoutParams,
-        bubbleW: Int,
-        bubbleH: Int,
-        edgeMarginPx: Int
-    ) {
-        cancelBubbleSnap()
-        val (screenW, screenH) = readCurrentScreenBounds()
-        val targetXRaw = if (params.x + bubbleW / 2 < screenW / 2) {
-            edgeMarginPx
-        } else {
-            screenW - bubbleW - edgeMarginPx
-        }
-        val (targetX, targetY) = OverlaySizingPolicy.clampWindowPosition(
-            x = targetXRaw,
-            y = params.y,
-            viewWidth = bubbleW,
-            viewHeight = bubbleH,
-            screenWidthPx = screenW,
-            screenHeightPx = screenH,
-            edgeMarginPx = edgeMarginPx
-        )
-        params.y = targetY
-        val startX = params.x
-        if (startX == targetX) {
-            if (root.isAttachedToWindow) {
-                runCatching { windowManager.updateViewLayout(root, params) }
-            }
-            return
-        }
-        bubbleSnapAnimator = ValueAnimator.ofInt(startX, targetX).apply {
-            duration = 160L
-            interpolator = DecelerateInterpolator()
-            addUpdateListener { anim ->
-                if (!isExpanded && root.isAttachedToWindow) {
-                    params.x = anim.animatedValue as Int
-                    runCatching { windowManager.updateViewLayout(root, params) }
-                }
-            }
-            start()
-        }
-    }
-
     override fun onDestroy() {
-        cancelBubbleSnap()
         displayManager?.unregisterDisplayListener(displayListener)
         displayManager = null
         restoreOverlayNonFocusable()
