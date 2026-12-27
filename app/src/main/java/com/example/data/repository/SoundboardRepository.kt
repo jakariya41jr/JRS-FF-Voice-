@@ -44,6 +44,7 @@ class SoundboardRepository(
 
     suspend fun importMultipleAudioUris(
         uris: List<Uri>,
+        targetFolderId: Long? = null,
         onProgress: (current: Int, total: Int) -> Unit = { _, _ -> }
     ): BatchImportResult = withContext(Dispatchers.IO) {
         val uniqueUris = uris.distinct()
@@ -75,7 +76,8 @@ class SoundboardRepository(
         }
 
         if (preparedCards.isNotEmpty()) {
-            soundDao.insertCards(preparedCards)
+            val insertedIds = soundDao.insertCards(preparedCards)
+            linkCardsToFolderIfPresent(insertedIds, targetFolderId)
         }
         BatchImportResult(
             addedCount = preparedCards.size,
@@ -86,6 +88,7 @@ class SoundboardRepository(
 
     suspend fun importMultipleVideoUris(
         uris: List<Uri>,
+        targetFolderId: Long? = null,
         onProgress: (current: Int, total: Int) -> Unit = { _, _ -> }
     ): BatchImportResult = withContext(Dispatchers.IO) {
         val uniqueUris = uris.distinct()
@@ -117,7 +120,8 @@ class SoundboardRepository(
         }
 
         if (preparedCards.isNotEmpty()) {
-            soundDao.insertCards(preparedCards)
+            val insertedIds = soundDao.insertCards(preparedCards)
+            linkCardsToFolderIfPresent(insertedIds, targetFolderId)
         }
         BatchImportResult(
             addedCount = preparedCards.size,
@@ -126,8 +130,21 @@ class SoundboardRepository(
         )
     }
 
-    suspend fun importAudioFromVideoUri(uri: Uri): Boolean {
-        return importMultipleVideoUris(listOf(uri)).addedCount > 0
+    private suspend fun linkCardsToFolderIfPresent(insertedIds: List<Long>, targetFolderId: Long?) {
+        if (targetFolderId == null || insertedIds.isEmpty()) return
+        val folderExists = folderDao.getAllFoldersOnce().any { it.id == targetFolderId }
+        if (!folderExists) return
+        insertedIds.forEach { cardId ->
+            if (cardId > 0L) {
+                folderDao.insertCrossRef(
+                    SoundCardFolderCrossRef(cardId = cardId, folderId = targetFolderId)
+                )
+            }
+        }
+    }
+
+    suspend fun importAudioFromVideoUri(uri: Uri, targetFolderId: Long? = null): Boolean {
+        return importMultipleVideoUris(listOf(uri), targetFolderId = targetFolderId).addedCount > 0
     }
 
     suspend fun setCardThumbnail(card: SoundCardEntity, imageUri: Uri?): Boolean {

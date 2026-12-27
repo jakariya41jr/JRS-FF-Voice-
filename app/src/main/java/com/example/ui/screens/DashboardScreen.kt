@@ -375,6 +375,7 @@ fun DashboardScreen(
 
     if (showAddAudioDialog) {
         AddAudioDialog(
+            targetFolderName = activeFolder?.name,
             onDismiss = { showAddAudioDialog = false },
             onImportAudioFiles = {
                 showAddAudioDialog = false
@@ -790,8 +791,14 @@ private fun ControlDeckCard(
         animationSpec = tween(200),
         label = "status_bg"
     )
+    val idleBorderAccent = when (activeBackend) {
+        ActivePrivilegeBackend.ROOT -> EmeraldActive.copy(alpha = 0.78f)
+        ActivePrivilegeBackend.SHIZUKU -> VioletPlaying.copy(alpha = 0.78f)
+        ActivePrivilegeBackend.CHECKING -> AmberHighlight.copy(alpha = 0.78f)
+        ActivePrivilegeBackend.NONE -> CyanVoice.copy(alpha = 0.72f)
+    }
     val statusBorder by animateColorAsState(
-        targetValue = if (routeState == AudioRouteState.IDLE_MIC_BLOCKED) MutedBorder else targetStatusColor,
+        targetValue = if (routeState == AudioRouteState.IDLE_MIC_BLOCKED) idleBorderAccent else targetStatusColor,
         animationSpec = tween(200),
         label = "status_border"
     )
@@ -834,17 +841,17 @@ private fun ControlDeckCard(
         label = "my_voice_bg"
     )
     val myVoiceBorder by animateColorAsState(
-        targetValue = if (myVoiceEnabled) EmeraldActive else MutedBorder,
+        targetValue = if (myVoiceEnabled) EmeraldActive else CyanVoice.copy(alpha = 0.65f),
         animationSpec = tween(180),
         label = "my_voice_border"
     )
     val overlayBtnBg by animateColorAsState(
-        targetValue = if (isOverlayRunning) EmeraldActive else MutedCard,
+        targetValue = if (isOverlayRunning) EmeraldActive else CyanVoice.copy(alpha = 0.14f),
         animationSpec = tween(180),
         label = "overlay_btn_bg"
     )
     val overlayBtnContent by animateColorAsState(
-        targetValue = if (isOverlayRunning) Color(0xFF051A12) else MaterialTheme.colorScheme.onSurface,
+        targetValue = if (isOverlayRunning) Color(0xFF051A12) else CyanVoice,
         animationSpec = tween(180),
         label = "overlay_btn_content"
     )
@@ -907,7 +914,7 @@ private fun ControlDeckCard(
         InjectionMode.ACTIVE_AUDIOPOLICY, InjectionMode.ACTIVE_ALSA_LOOPBACK -> EmeraldActive
         InjectionMode.STARTING, InjectionMode.SPEAKER_FALLBACK -> AmberHighlight
         InjectionMode.FAILED -> SoftRedStop
-        InjectionMode.OFF -> MutedBorder
+        InjectionMode.OFF -> AmberHighlight.copy(alpha = 0.72f)
     }
     val injToggleTitle = when (injectionStatus.mode) {
         InjectionMode.ACTIVE_AUDIOPOLICY, InjectionMode.ACTIVE_ALSA_LOOPBACK -> "Injection: ON"
@@ -945,7 +952,7 @@ private fun ControlDeckCard(
             Surface(
                 shape = RoundedCornerShape(14.dp),
                 color = statusBg,
-                border = BorderStroke(1.dp, statusBorder),
+                border = BorderStroke(1.25.dp, statusBorder),
                 modifier = Modifier
                     .weight(1f)
                     .heightIn(min = cardMinHeight)
@@ -1036,7 +1043,7 @@ private fun ControlDeckCard(
             Surface(
                 shape = RoundedCornerShape(14.dp),
                 color = injBtnBg,
-                border = BorderStroke(1.dp, injToggleBorder),
+                border = BorderStroke(1.25.dp, injToggleBorder),
                 modifier = Modifier
                     .weight(1f)
                     .heightIn(min = cardMinHeight)
@@ -1106,7 +1113,7 @@ private fun ControlDeckCard(
         Surface(
             shape = RoundedCornerShape(14.dp),
             color = myVoiceBg,
-            border = BorderStroke(1.dp, myVoiceBorder),
+            border = BorderStroke(1.25.dp, myVoiceBorder),
             modifier = Modifier.fillMaxWidth()
         ) {
             Row(
@@ -1189,7 +1196,10 @@ private fun ControlDeckCard(
                             disabledContainerColor = MutedCard.copy(alpha = 0.5f),
                             disabledContentColor = MutedText
                         ),
-                        border = BorderStroke(1.dp, if (isOverlayRunning) EmeraldActive else MutedBorder),
+                        border = BorderStroke(
+                            1.25.dp,
+                            if (isOverlayRunning) EmeraldActive else CyanVoice.copy(alpha = 0.85f)
+                        ),
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
                             .weight(1f)
@@ -1869,6 +1879,7 @@ private fun SoundLibraryHeader(
 
 @Composable
 private fun AddAudioDialog(
+    targetFolderName: String?,
     onDismiss: () -> Unit,
     onImportAudioFiles: () -> Unit,
     onExtractFromVideo: () -> Unit
@@ -1882,6 +1893,34 @@ private fun AddAudioDialog(
         title = { Text("Add Audio") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (!targetFolderName.isNullOrBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = CyanVoice.copy(alpha = 0.12f),
+                        border = BorderStroke(1.dp, CyanVoice.copy(alpha = 0.35f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Folder,
+                                contentDescription = null,
+                                tint = CyanVoice,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Adding to: $targetFolderName & All Sounds",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = CyanVoice,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
                 Surface(
                     shape = RoundedCornerShape(14.dp),
                     color = MutedCard,

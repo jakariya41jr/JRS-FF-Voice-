@@ -715,6 +715,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiMessages.tryEmit("Import already in progress...")
             return
         }
+        val targetFolderId = _selectedFolderId.value
+        val targetFolderName = targetFolderId?.let { id ->
+            folders.value.firstOrNull { it.id == id }?.name
+        }
         viewModelScope.launch {
             _isImporting.value = true
             _importState.value = BatchImportState(
@@ -724,7 +728,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 total = uniqueUris.size
             )
             try {
-                val result = repository.importMultipleAudioUris(uniqueUris) { current, total ->
+                val result = repository.importMultipleAudioUris(
+                    uris = uniqueUris,
+                    targetFolderId = targetFolderId
+                ) { current, total ->
                     _importState.value = BatchImportState(
                         isImporting = true,
                         kind = "Audio",
@@ -732,11 +739,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         total = total
                     )
                 }
+                val dest = if (!targetFolderName.isNullOrBlank()) {
+                    " to $targetFolderName & All Sounds"
+                } else {
+                    " to library"
+                }
                 val msg = when {
                     result.addedCount > 0 && result.failedCount > 0 ->
-                        "Added ${result.addedCount} audio clip(s) (${result.failedCount} skipped)."
+                        "Added ${result.addedCount} audio clip(s)$dest (${result.failedCount} skipped)."
                     result.addedCount > 0 ->
-                        "Added ${result.addedCount} audio clip(s) to library."
+                        "Added ${result.addedCount} audio clip(s)$dest."
                     else ->
                         "Failed to load selected audio file(s)."
                 }
@@ -755,6 +767,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiMessages.tryEmit("Import already in progress...")
             return
         }
+        val targetFolderId = _selectedFolderId.value
+        val targetFolderName = targetFolderId?.let { id ->
+            folders.value.firstOrNull { it.id == id }?.name
+        }
         viewModelScope.launch {
             _isImporting.value = true
             _importState.value = BatchImportState(
@@ -764,7 +780,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 total = uniqueUris.size
             )
             try {
-                val result = repository.importMultipleVideoUris(uniqueUris) { current, total ->
+                val result = repository.importMultipleVideoUris(
+                    uris = uniqueUris,
+                    targetFolderId = targetFolderId
+                ) { current, total ->
                     _importState.value = BatchImportState(
                         isImporting = true,
                         kind = "Video",
@@ -772,11 +791,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         total = total
                     )
                 }
+                val dest = if (!targetFolderName.isNullOrBlank()) {
+                    " to $targetFolderName & All Sounds"
+                } else {
+                    ""
+                }
                 val msg = when {
                     result.addedCount > 0 && result.failedCount > 0 ->
-                        "Extracted ${result.addedCount} video clip(s) with covers (${result.failedCount} skipped)."
+                        "Extracted ${result.addedCount} video clip(s) with covers$dest (${result.failedCount} skipped)."
                     result.addedCount > 0 ->
-                        "Extracted ${result.addedCount} video clip(s) with covers."
+                        "Extracted ${result.addedCount} video clip(s) with covers$dest."
                     else ->
                         "Could not extract audio from selected video(s)."
                 }

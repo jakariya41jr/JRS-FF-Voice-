@@ -18,7 +18,7 @@ interface SoundDao {
     suspend fun insertCard(card: SoundCardEntity): Long
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertCards(cards: List<SoundCardEntity>)
+    suspend fun insertCards(cards: List<SoundCardEntity>): List<Long>
 
     @Query("UPDATE sound_cards SET title = :newTitle WHERE id = :id")
     suspend fun renameCard(id: Long, newTitle: String)
