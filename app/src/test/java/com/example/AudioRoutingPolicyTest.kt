@@ -258,4 +258,114 @@ class AudioRoutingPolicyTest {
         assertFalse(AudioCaptureAttachmentPolicy.shouldWaitForCaptureSession(isElevatedActive = true, activeSources = intArrayOf(AudioCapturePresetPolicy.SOURCE_VOICE_COMMUNICATION)))
         assertFalse(AudioCaptureAttachmentPolicy.shouldWaitForCaptureSession(isElevatedActive = false, activeSources = intArrayOf()))
     }
+
+    @Test
+    fun shouldAutoAttachOnTrigger_neverAutoStartsWhenInjectionOff() {
+        assertFalse(
+            RootSessionRecoveryPolicy.shouldAutoAttachOnTrigger(
+                userRequestedInjection = false,
+                currentMode = InjectionMode.OFF,
+                isEngineRunning = false,
+                isRecovering = false
+            )
+        )
+        assertFalse(
+            RootSessionRecoveryPolicy.shouldAutoAttachOnTrigger(
+                userRequestedInjection = false,
+                currentMode = InjectionMode.SPEAKER_FALLBACK,
+                isEngineRunning = false,
+                isRecovering = false
+            )
+        )
+        assertFalse(
+            RootSessionRecoveryPolicy.shouldAutoAttachOnTrigger(
+                userRequestedInjection = false,
+                currentMode = InjectionMode.FAILED,
+                isEngineRunning = false,
+                isRecovering = false
+            )
+        )
+        assertFalse(
+            RootSessionRecoveryPolicy.shouldAutoAttachOnTrigger(
+                userRequestedInjection = true,
+                currentMode = InjectionMode.ACTIVE_AUDIOPOLICY,
+                isEngineRunning = true,
+                isRecovering = false
+            )
+        )
+        assertFalse(
+            RootSessionRecoveryPolicy.shouldAutoAttachOnTrigger(
+                userRequestedInjection = true,
+                currentMode = InjectionMode.STARTING,
+                isEngineRunning = false,
+                isRecovering = false
+            )
+        )
+        assertFalse(
+            RootSessionRecoveryPolicy.shouldAutoAttachOnTrigger(
+                userRequestedInjection = true,
+                currentMode = InjectionMode.OFF,
+                isEngineRunning = false,
+                isRecovering = true
+            )
+        )
+        assertTrue(
+            RootSessionRecoveryPolicy.shouldAutoAttachOnTrigger(
+                userRequestedInjection = true,
+                currentMode = InjectionMode.OFF,
+                isEngineRunning = false,
+                isRecovering = false
+            )
+        )
+        assertTrue(
+            RootSessionRecoveryPolicy.shouldAutoAttachOnTrigger(
+                userRequestedInjection = false,
+                currentMode = InjectionMode.ACTIVE_AUDIOPOLICY,
+                isEngineRunning = false,
+                isRecovering = false
+            )
+        )
+    }
+
+    @Test
+    fun normalizeInjectionSampleRate_defaultsElevatedTo48kHz() {
+        assertEquals(0, AudioCapturePresetPolicy.normalizeInjectionSampleRate(isElevatedActive = false, engineSampleRate = 48000))
+        assertEquals(48000, AudioCapturePresetPolicy.normalizeInjectionSampleRate(isElevatedActive = true, engineSampleRate = 0))
+        assertEquals(48000, AudioCapturePresetPolicy.normalizeInjectionSampleRate(isElevatedActive = true, engineSampleRate = 8000))
+        assertEquals(48000, AudioCapturePresetPolicy.normalizeInjectionSampleRate(isElevatedActive = true, engineSampleRate = 48000))
+        assertEquals(16000, AudioCapturePresetPolicy.normalizeInjectionSampleRate(isElevatedActive = true, engineSampleRate = 16000))
+        assertEquals(48000, AudioCapturePresetPolicy.normalizeInjectionSampleRate(isElevatedActive = true, engineSampleRate = 96000))
+    }
+
+    @Test
+    fun shouldRetryCaptureAttachment_holdsWithinWindowUntilSourceAttaches() {
+        assertTrue(
+            AudioCaptureAttachmentPolicy.shouldRetryCaptureAttachment(
+                isElevatedActive = true,
+                elapsedMs = 500L,
+                activeSources = intArrayOf()
+            )
+        )
+        assertFalse(
+            AudioCaptureAttachmentPolicy.shouldRetryCaptureAttachment(
+                isElevatedActive = true,
+                elapsedMs = AudioCaptureAttachmentPolicy.CAPTURE_RETRY_MAX_MS,
+                activeSources = intArrayOf()
+            )
+        )
+        assertFalse(
+            AudioCaptureAttachmentPolicy.shouldRetryCaptureAttachment(
+                isElevatedActive = true,
+                elapsedMs = 500L,
+                activeSources = intArrayOf(AudioCapturePresetPolicy.SOURCE_MIC)
+            )
+        )
+        assertFalse(
+            AudioCaptureAttachmentPolicy.shouldRetryCaptureAttachment(
+                isElevatedActive = false,
+                elapsedMs = 500L,
+                activeSources = intArrayOf()
+            )
+        )
+    }
 }

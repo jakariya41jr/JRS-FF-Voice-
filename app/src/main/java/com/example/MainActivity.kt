@@ -74,8 +74,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         if (isFinishing && !isChangingConfigurations) {
-            viewModel.shutdownIfOverlayClosed()
-            viewModel.invalidateSessionForRecentsDismissal("MainActivity.onDestroy(isFinishing)")
+            DiagnosticLogger.info(
+                "AUTH",
+                "MainActivity.onDestroy(isFinishing) — preserving active session, Keep-Alive, and audio routing state"
+            )
         }
         super.onDestroy()
     }

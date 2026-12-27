@@ -55,6 +55,25 @@ object AudioCapturePresetPolicy {
         return list.toIntArray()
     }
 
+    const val DEFAULT_MIX_SAMPLE_RATE = 48000
+
+    /**
+     * Normalizes the mix sample rate for elevated AudioPolicy injection so clips, music, and TTS
+     * always feed a consistent 48 kHz mix stream (falling back to 48 kHz rather than 16 kHz if the
+     * engine rate is transiently unset during recovery).
+     */
+    fun normalizeInjectionSampleRate(
+        isElevatedActive: Boolean,
+        engineSampleRate: Int
+    ): Int {
+        if (!isElevatedActive) return 0
+        return if (engineSampleRate in 16000..48000) {
+            engineSampleRate
+        } else {
+            DEFAULT_MIX_SAMPLE_RATE
+        }
+    }
+
     fun sourceName(source: Int): String = when (source) {
         SOURCE_DEFAULT -> "DEFAULT"
         SOURCE_MIC -> "MIC"
@@ -137,11 +156,29 @@ object RootSessionRecoveryPolicy {
         if (forceReset) return true
         return !(currentMode == InjectionMode.ACTIVE_AUDIOPOLICY && isRootActiveAndHealthy)
     }
+
+    /**
+     * Strictly respects the user's explicit Injection state on lifecycle/overlay triggers
+     * (`app_resume`, `overlay_start`, `overlay_task_removed`, `keepalive_*`). Never auto-starts
+     * Root AudioPolicy or `app_process` when Injection Mode is OFF (or already running/starting).
+     */
+    fun shouldAutoAttachOnTrigger(
+        userRequestedInjection: Boolean,
+        currentMode: InjectionMode,
+        isEngineRunning: Boolean,
+        isRecovering: Boolean
+    ): Boolean {
+        if (currentMode == InjectionMode.ACTIVE_AUDIOPOLICY && isEngineRunning) return false
+        if (currentMode == InjectionMode.STARTING || isRecovering) return false
+        return userRequestedInjection || currentMode == InjectionMode.ACTIVE_AUDIOPOLICY
+    }
 }
 
 object AudioCaptureAttachmentPolicy {
-    const val CAPTURE_WAIT_TIMEOUT_MS = 600L
+    const val CAPTURE_WAIT_TIMEOUT_MS = 1200L
     const val CAPTURE_WAIT_POLL_MS = 60L
+    const val CAPTURE_RETRY_INTERVAL_MS = 250L
+    const val CAPTURE_RETRY_MAX_MS = 6000L
     const val MIC_CLOSE_DEBOUNCE_MS = 200L
 
     fun isRoutableCaptureSource(source: Int): Boolean {
@@ -158,5 +195,15 @@ object AudioCaptureAttachmentPolicy {
         activeSources: IntArray
     ): Boolean {
         return isElevatedActive && !hasRoutableCaptureSession(activeSources)
+    }
+
+    fun shouldRetryCaptureAttachment(
+        isElevatedActive: Boolean,
+        elapsedMs: Long,
+        activeSources: IntArray
+    ): Boolean {
+        if (!isElevatedActive) return false
+        if (elapsedMs >= CAPTURE_RETRY_MAX_MS) return false
+        return !hasRoutableCaptureSession(activeSources)
     }
 }

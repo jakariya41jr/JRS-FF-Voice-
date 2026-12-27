@@ -640,10 +640,12 @@ class SoundEngine(
             return true
         }
 
-        val shouldAutoAttach = userRequestedInjection.get() ||
-            currentMode == InjectionMode.ACTIVE_AUDIOPOLICY ||
-            (trigger == "app_resume" && rootChecker.isRootGranted && pref == PrivilegeModePreference.ROOT) ||
-            (trigger == "overlay_start" && (rootChecker.isRootGranted || pref == PrivilegeModePreference.SHIZUKU))
+        val shouldAutoAttach = RootSessionRecoveryPolicy.shouldAutoAttachOnTrigger(
+            userRequestedInjection = userRequestedInjection.get(),
+            currentMode = currentMode,
+            isEngineRunning = activeEngine.isRunning,
+            isRecovering = isRecoveringRoot.get()
+        )
         if (!shouldAutoAttach) return false
 
         DiagnosticLogger.info("AUDIO", "Re-attaching audio injection (trigger=$trigger, pref=$pref, prevMode=$currentMode)")
@@ -712,6 +714,10 @@ class SoundEngine(
         val shouldEnable = currentMode == InjectionMode.OFF ||
             currentMode == InjectionMode.FAILED ||
             currentMode == InjectionMode.SPEAKER_FALLBACK
+        DiagnosticLogger.info(
+            "AUDIO",
+            "Injection toggled by user (prevMode=$currentMode, target=${if (shouldEnable) "ON" else "OFF"}, backend=${activeEngine.backendType})"
+        )
         return setInjectionEnabled(shouldEnable)
     }
 
@@ -1031,7 +1037,10 @@ class SoundEngine(
             val wavReady = if (decodedForShizuku != null) {
                 val gained = decodedForShizuku.samples
                 PcmLimiterMath.applySteadyGainAndLimit(gained, gained.size, gain)
-                val targetRate = activeEngine.activeSampleRate.coerceIn(16000, 48000)
+                val targetRate = AudioCapturePresetPolicy.normalizeInjectionSampleRate(
+                    isElevatedActive = true,
+                    engineSampleRate = activeEngine.activeSampleRate
+                )
                 val resampled = PcmResampler.toMonoAndResample(
                     samples = gained,
                     sampleCount = gained.size,
@@ -1085,16 +1094,19 @@ class SoundEngine(
         val isRootActiveOrRecovering = backendType == AudioBackendType.ROOT &&
             (activeEngine.isRunning || isRecoveringRoot.get())
         val isElevatedActive = isRootActiveOrRecovering || (backendType == AudioBackendType.SHIZUKU && activeEngine.isRunning)
-        val targetRate = if (isElevatedActive) {
-            activeEngine.activeSampleRate.coerceIn(16000, 48000)
-        } else {
-            0 // Match decoded stream native sample rate on Speaker-only mode
-        }
+        val targetRate = AudioCapturePresetPolicy.normalizeInjectionSampleRate(
+            isElevatedActive = isElevatedActive,
+            engineSampleRate = activeEngine.activeSampleRate
+        )
 
         // Wait briefly when elevated AudioPolicy is active but no MIC / VOICE_COMMUNICATION capture
-        // session has attached yet (sources=[none]) so clips enter the active uplink cleanly.
+        // session has attached yet (sources=[none]). If still none after the initial wait window,
+        // hold a bounded retry watcher during playback so late-attaching sessions stay routed.
         if (isElevatedActive && !isCancelledNow()) {
-            waitForActiveCaptureSession(isCancelledNow)
+            val attachedNow = waitForActiveCaptureSession(isCancelledNow)
+            if (!attachedNow && !isCancelledNow()) {
+                startCaptureAttachmentRetryWatcher(generation, isCancelledNow)
+            }
         }
         logActiveRoutingSnapshot("clip_start")
 
@@ -1557,7 +1569,10 @@ class SoundEngine(
         val isElevatedActive = (backendType == AudioBackendType.ROOT || backendType == AudioBackendType.SHIZUKU) &&
             activeEngine.isRunning
         val targetRate = if (isElevatedActive) {
-            activeEngine.activeSampleRate.coerceIn(16000, 48000)
+            AudioCapturePresetPolicy.normalizeInjectionSampleRate(
+                isElevatedActive = true,
+                engineSampleRate = activeEngine.activeSampleRate
+            )
         } else {
             decoded.sampleRate.coerceIn(8000, 48000)
         }
@@ -1649,7 +1664,7 @@ class SoundEngine(
                 .setAudioAttributes(
                     AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                         .build()
                 )
                 .setAudioFormat(
@@ -2149,10 +2164,10 @@ class SoundEngine(
         }.getOrNull()
     }
 
-    private fun waitForActiveCaptureSession(isCancelledNow: () -> Boolean) {
-        val initialSources = readActiveRecordingSources() ?: return
+    private fun waitForActiveCaptureSession(isCancelledNow: () -> Boolean): Boolean {
+        val initialSources = readActiveRecordingSources() ?: return true
         if (!AudioCaptureAttachmentPolicy.shouldWaitForCaptureSession(true, initialSources)) {
-            return
+            return true
         }
         DiagnosticLogger.info(
             "AUDIO",
@@ -2165,14 +2180,46 @@ class SoundEngine(
             } catch (_: InterruptedException) {
                 break
             }
-            val polled = readActiveRecordingSources() ?: return
+            val polled = readActiveRecordingSources() ?: return true
             if (AudioCaptureAttachmentPolicy.hasRoutableCaptureSession(polled)) {
                 logActiveRoutingSnapshot("clip_start_capture_attached")
-                return
+                return true
             }
         }
         if (!isCancelledNow()) {
             logActiveRoutingSnapshot("clip_start_capture_still_none")
+        }
+        return false
+    }
+
+    private fun startCaptureAttachmentRetryWatcher(
+        generation: Long,
+        isCancelledNow: () -> Boolean
+    ) {
+        engineScope.launch(Dispatchers.IO) {
+            val startMs = System.currentTimeMillis()
+            DiagnosticLogger.info(
+                "AUDIO",
+                "clip_start_capture_hold_retry started (interval=${AudioCaptureAttachmentPolicy.CAPTURE_RETRY_INTERVAL_MS}ms, max=${AudioCaptureAttachmentPolicy.CAPTURE_RETRY_MAX_MS}ms)"
+            )
+            while (!isCancelledNow() && playbackGeneration.get() == generation) {
+                delay(AudioCaptureAttachmentPolicy.CAPTURE_RETRY_INTERVAL_MS)
+                val elapsed = System.currentTimeMillis() - startMs
+                val elevatedActive = (activeEngine.backendType == AudioBackendType.ROOT ||
+                    activeEngine.backendType == AudioBackendType.SHIZUKU) &&
+                    (activeEngine.isRunning || isRecoveringRoot.get())
+                val polled = readActiveRecordingSources() ?: break
+                if (AudioCaptureAttachmentPolicy.hasRoutableCaptureSession(polled)) {
+                    logActiveRoutingSnapshot("clip_start_capture_attached_late")
+                    routeConfigMutex.withLock {
+                        activeEngine.updateMyVoice(_myVoiceEnabled.value)
+                    }
+                    break
+                }
+                if (!AudioCaptureAttachmentPolicy.shouldRetryCaptureAttachment(elevatedActive, elapsed, polled)) {
+                    break
+                }
+            }
         }
     }
 

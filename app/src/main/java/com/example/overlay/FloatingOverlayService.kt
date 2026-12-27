@@ -208,6 +208,7 @@ class FloatingOverlayService : Service() {
         }
 
         container.soundEngine.setOverlayRunning(true)
+        // Only re-attach if the user had already turned Injection ON; never auto-start when OFF.
         container.soundEngine.ensureActiveInjectionAttached("overlay_start")
 
         if (rootContainer == null) {

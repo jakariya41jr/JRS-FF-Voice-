@@ -460,6 +460,7 @@ object RootAudioPolicyProcess {
 
         val running = AtomicBoolean(true)
         val myVoiceEnabled = AtomicBoolean(false)
+        val micWakeLock = Object()
         val clipResetSeq = AtomicInteger(0)
         val ringBuffer = ShortRingBuffer(session.sampleRate * 4) // 4s lossless reserved ring buffer for clips, music & TTS
         val micRingBuffer = ShortRingBuffer((session.sampleRate / 2).coerceAtLeast(8000)) // 500ms live mic jitter buffer
@@ -480,6 +481,11 @@ object RootAudioPolicyProcess {
                         CMD_CONFIG -> {
                             val newVoice = voiceFlag.toInt() != 0
                             val changed = myVoiceEnabled.getAndSet(newVoice) != newVoice
+                            if (newVoice) {
+                                synchronized(micWakeLock) {
+                                    micWakeLock.notifyAll()
+                                }
+                            }
                             if (changed) {
                                 emitLine("LOG:Config myVoice=$newVoice clipRingAvail=${ringBuffer.available()} micRingAvail=${micRingBuffer.available()}")
                             }
@@ -536,7 +542,7 @@ object RootAudioPolicyProcess {
         // Isolate AudioRecord open/read/close off the audio pump so toggling My Voice
         // never stalls, starves, or mutes active clip/music uplink output.
         val micCaptureThread = Thread {
-            runMicCaptureLoop(session, running, myVoiceEnabled, micRingBuffer)
+            runMicCaptureLoop(session, running, myVoiceEnabled, micRingBuffer, micWakeLock)
         }
         micCaptureThread.name = "JrsRootMicCapture"
         micCaptureThread.isDaemon = true
@@ -578,7 +584,8 @@ object RootAudioPolicyProcess {
         session: PolicySession,
         running: AtomicBoolean,
         myVoiceEnabled: AtomicBoolean,
-        micRingBuffer: ShortRingBuffer
+        micRingBuffer: ShortRingBuffer,
+        micWakeLock: Object
     ) {
         runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) }
         val frameSamples = (session.sampleRate / 50).coerceAtLeast(320)
@@ -607,10 +614,14 @@ object RootAudioPolicyProcess {
                     }
                     consecutiveZeroReads = 0
                     openFailCount = 0
-                    try {
-                        Thread.sleep(15L)
-                    } catch (_: InterruptedException) {
-                        break
+                    synchronized(micWakeLock) {
+                        if (!myVoiceEnabled.get() && running.get()) {
+                            try {
+                                micWakeLock.wait(25L)
+                            } catch (_: InterruptedException) {
+                                return
+                            }
+                        }
                     }
                     continue
                 }
@@ -637,6 +648,23 @@ object RootAudioPolicyProcess {
                         continue
                     }
                     openFailCount = 0
+                    // Warm/pre-fill up to 2 frames (40ms) right after open so live voice is not starved at start.
+                    var warmedSamples = 0
+                    for (warmIdx in 0 until 2) {
+                        if (!running.get() || !myVoiceEnabled.get()) break
+                        val warmRead = runCatching {
+                            micRecord.read(micBuf, 0, frameSamples, AudioRecord.READ_BLOCKING)
+                        }.getOrDefault(-1)
+                        if (warmRead > 0) {
+                            micRingBuffer.push(micBuf, warmRead)
+                            warmedSamples += warmRead
+                        } else {
+                            break
+                        }
+                    }
+                    if (warmedSamples > 0) {
+                        emitLine("LOG:MicWarmupFilled samples=$warmedSamples micRingAvail=${micRingBuffer.available()}")
+                    }
                 }
 
                 val read = runCatching {
@@ -1067,15 +1095,35 @@ object RootAudioPolicyProcess {
                         }
 
                         var excludeApplied = false
+                        var excludeSkipReason: String? = null
+                        val myUid = Integer.valueOf(Process.myUid())
                         try {
                             val addMixRuleMethod = mixingRuleBuilderClass.getMethod(
                                 "addMixRule",
                                 Int::class.javaPrimitiveType,
                                 Any::class.java
                             )
-                            addMixRuleMethod.invoke(ruleBuilder, ruleExcludeUid, Integer.valueOf(Process.myUid()))
+                            addMixRuleMethod.invoke(ruleBuilder, ruleExcludeUid, myUid)
                             excludeApplied = true
-                        } catch (_: Throwable) {
+                        } catch (t1: Throwable) {
+                            excludeSkipReason = "addMixRule:${formatThrowable(t1)}"
+                            // Android 14+ fallback: try excludeMixRule(RULE_MATCH_UID, uid) if available.
+                            try {
+                                val ruleMatchUid = mixingRuleClass.getField("RULE_MATCH_UID").getInt(null)
+                                val excludeMixRuleMethod = mixingRuleBuilderClass.getMethod(
+                                    "excludeMixRule",
+                                    Int::class.javaPrimitiveType,
+                                    Any::class.java
+                                )
+                                excludeMixRuleMethod.invoke(ruleBuilder, ruleMatchUid, myUid)
+                                excludeApplied = true
+                                excludeSkipReason = null
+                            } catch (t2: Throwable) {
+                                excludeSkipReason = "$excludeSkipReason|excludeMixRule:${formatThrowable(t2)}"
+                            }
+                        }
+                        if (!excludeApplied && excludeSkipReason != null) {
+                            emitLine("LOG:ExcludeUidSkip ${excludeSkipReason.take(180)}")
                         }
 
                         val mixingRule = mixingRuleBuilderClass.getMethod("build").invoke(ruleBuilder)
