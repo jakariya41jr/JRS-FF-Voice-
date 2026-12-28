@@ -164,8 +164,18 @@ class SessionManager(
     }
 
     fun isCurrentlyAuthorized(nowMillis: Long = System.currentTimeMillis()): Boolean {
-        val allowed = isAuthorizedInternal(_session.value, _runtimeConfig.value, nowMillis)
-        syncMirrorsFromNative(nowMillis)
+        val active = _session.value
+        val cfg = _runtimeConfig.value
+        val nativeAuth = coreOps.isAuthorized(nowMillis)
+        val allowed = active != null && cfg != null && nativeAuth
+        val reauthNeeded = if (nativeAuth) coreOps.isReauthRequired() else true
+        if (_activeSessionVerified.value != nativeAuth) {
+            _activeSessionVerified.value = nativeAuth
+        }
+        val nextReauth = reauthNeeded || !nativeAuth
+        if (_requireReauthOnNextOpen.value != nextReauth) {
+            _requireReauthOnNextOpen.value = nextReauth
+        }
         return allowed
     }
 
@@ -181,7 +191,12 @@ class SessionManager(
     private fun syncMirrorsFromNative(nowMillis: Long = System.currentTimeMillis()) {
         val authorized = coreOps.isAuthorized(nowMillis)
         val reauthNeeded = coreOps.isReauthRequired()
-        _activeSessionVerified.value = authorized
-        _requireReauthOnNextOpen.value = reauthNeeded || !authorized
+        if (_activeSessionVerified.value != authorized) {
+            _activeSessionVerified.value = authorized
+        }
+        val nextReauth = reauthNeeded || !authorized
+        if (_requireReauthOnNextOpen.value != nextReauth) {
+            _requireReauthOnNextOpen.value = nextReauth
+        }
     }
 }

@@ -1,7 +1,9 @@
 #include <jni.h>
 #include <dirent.h>
+#include <sys/resource.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdint>
@@ -10,6 +12,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifndef JRS_STRICT_ANTITAMPER
@@ -173,11 +176,8 @@ bool detectTracerPid() {
 }
 
 bool detectInjectedHooksInMaps() {
-    const std::string mapsPath = JRS_OBF("/proc/self/maps", 0x4B);
-    FILE* f = std::fopen(mapsPath.c_str(), "r");
-    if (f == nullptr) return false;
-
-    const std::vector<std::string> signatures = {
+    static const std::string mapsPath = JRS_OBF("/proc/self/maps", 0x4B);
+    static const std::vector<std::string> signatures = {
         JRS_OBF("frida-agent", 0x15),
         JRS_OBF("frida-gadget", 0x26),
         JRS_OBF("frida-server", 0x37),
@@ -196,12 +196,19 @@ bool detectInjectedHooksInMaps() {
         JRS_OBF("libpine", 0x1E)
     };
 
+    FILE* f = std::fopen(mapsPath.c_str(), "r");
+    if (f == nullptr) return false;
+
     char line[512];
     bool detected = false;
     while (std::fgets(line, sizeof(line), f) != nullptr) {
-        std::string lo = toLowerAscii(std::string(line));
+        for (char* p = line; *p != '\0'; ++p) {
+            if (*p >= 'A' && *p <= 'Z') {
+                *p = static_cast<char>(*p + ('a' - 'A'));
+            }
+        }
         for (const auto& sig : signatures) {
-            if (containsStr(lo, sig)) {
+            if (std::strstr(line, sig.c_str()) != nullptr) {
                 detected = true;
                 break;
             }
@@ -213,12 +220,9 @@ bool detectInjectedHooksInMaps() {
 }
 
 bool detectSuspiciousThreads() {
-    const std::string taskDir = JRS_OBF("/proc/self/task", 0x52);
-    DIR* dir = opendir(taskDir.c_str());
-    if (dir == nullptr) return false;
-
-    const std::string commSuffix = JRS_OBF("/comm", 0x71);
-    const std::vector<std::string> threadSigs = {
+    static const std::string taskDir = JRS_OBF("/proc/self/task", 0x52);
+    static const std::string commSuffix = JRS_OBF("/comm", 0x71);
+    static const std::vector<std::string> threadSigs = {
         JRS_OBF("gum-js-loop", 0x6A),
         JRS_OBF("pool-frida", 0x29),
         JRS_OBF("frida-agent", 0x15),
@@ -226,18 +230,26 @@ bool detectSuspiciousThreads() {
         JRS_OBF("linjector", 0x59)
     };
 
+    DIR* dir = opendir(taskDir.c_str());
+    if (dir == nullptr) return false;
+
+    char commPath[128];
+    char buf[64];
     bool detected = false;
     struct dirent* entry;
     while ((entry = readdir(dir)) != nullptr) {
         if (entry->d_name[0] == '.') continue;
-        std::string commPath = taskDir + "/" + entry->d_name + commSuffix;
-        FILE* f = std::fopen(commPath.c_str(), "r");
+        std::snprintf(commPath, sizeof(commPath), "%s/%s%s", taskDir.c_str(), entry->d_name, commSuffix.c_str());
+        FILE* f = std::fopen(commPath, "r");
         if (f == nullptr) continue;
-        char buf[64] = {0};
         if (std::fgets(buf, sizeof(buf), f) != nullptr) {
-            std::string lo = toLowerAscii(trimAscii(std::string(buf)));
+            for (char* p = buf; *p != '\0'; ++p) {
+                if (*p >= 'A' && *p <= 'Z') {
+                    *p = static_cast<char>(*p + ('a' - 'A'));
+                }
+            }
             for (const auto& sig : threadSigs) {
-                if (containsStr(lo, sig)) {
+                if (std::strstr(buf, sig.c_str()) != nullptr) {
                     detected = true;
                     break;
                 }
@@ -371,33 +383,50 @@ struct NativeSessionState {
 std::mutex g_mutex;
 NativeSessionState g_session;
 bool g_requireReauth = true;
-bool g_integrityCompromised = false;
-std::chrono::steady_clock::time_point g_lastProbeTime{};
-bool g_probeInitialized = false;
+std::atomic<bool> g_integrityCompromised{false};
+std::once_flag g_watchdogOnce;
 
-constexpr auto kIntegrityProbeInterval = std::chrono::seconds(4);
-
-void tripIntegrityLockLocked() {
-    g_integrityCompromised = true;
+void tripIntegrityLock() {
+    g_integrityCompromised.store(true, std::memory_order_release);
+    std::lock_guard<std::mutex> lock(g_mutex);
     g_requireReauth = true;
     g_session.wipe();
 }
 
-bool verifyRuntimeIntegrityLocked(bool forceNow) {
-    if (g_integrityCompromised) {
+// Non-blocking O(1) check for hot paths (safe to call from audio pump threads).
+bool isIntegrityCleanFast() {
+    return !g_integrityCompromised.load(std::memory_order_acquire);
+}
+
+// Active /proc scan performed ONLY outside g_mutex (at load, login, and low-priority watchdog).
+bool runIntegrityCheckNow() {
+    if (!isIntegrityCleanFast()) {
         return false;
     }
-    const auto now = std::chrono::steady_clock::now();
-    if (!forceNow && g_probeInitialized && (now - g_lastProbeTime) < kIntegrityProbeInterval) {
-        return true;
-    }
-    g_lastProbeTime = now;
-    g_probeInitialized = true;
     if (runActiveTamperProbe()) {
-        tripIntegrityLockLocked();
+        tripIntegrityLock();
         return false;
     }
     return true;
+}
+
+void startIntegrityWatchdogOnce() {
+#if JRS_STRICT_ANTITAMPER == 1
+    std::call_once(g_watchdogOnce, []() {
+        std::thread([]() {
+            // Lowest CPU priority so audio pump threads (THREAD_PRIORITY_AUDIO) never stall.
+            setpriority(PRIO_PROCESS, 0, 19);
+            while (isIntegrityCleanFast()) {
+                std::this_thread::sleep_for(std::chrono::seconds(10));
+                if (!isIntegrityCleanFast()) break;
+                if (runActiveTamperProbe()) {
+                    tripIntegrityLock();
+                    break;
+                }
+            }
+        }).detach();
+    });
+#endif
 }
 
 bool isTokenTimeValidLocked(const NativeSessionState& s, int64_t nowMs) {
@@ -410,9 +439,10 @@ bool isTokenTimeValidLocked(const NativeSessionState& s, int64_t nowMs) {
     return true;
 }
 
-int32_t evaluateGateLocked(int64_t nowMs, bool forceIntegrityProbe = false) {
+int32_t evaluateGateLocked(int64_t nowMs) {
     // 0 = GRANTED, 1 = UNAUTHENTICATED, 2 = EXPIRED, 3 = BANNED, 4 = TAMPERED
-    if (!verifyRuntimeIntegrityLocked(forceIntegrityProbe)) {
+    // Strictly O(1) in-memory check — zero /proc I/O on the real-time audio path.
+    if (!isIntegrityCleanFast()) {
         return 4;
     }
     if (g_session.committed && g_session.configBanned) {
@@ -665,11 +695,8 @@ std::string normalizeSegment(const std::string& raw, const std::string& label) {
 // zero exported Java_com_example_* symbol names in the compiled .so binary)
 // ---------------------------------------------------------------------------
 static jstring implBuildEndpoint(JNIEnv* env, jclass /*cls*/, jstring jBaseUrl, jint kind) {
-    {
-        std::lock_guard<std::mutex> lock(g_mutex);
-        if (!verifyRuntimeIntegrityLocked(false)) {
-            return env->NewStringUTF("");
-        }
+    if (!isIntegrityCleanFast()) {
+        return env->NewStringUTF("");
     }
 
     std::string base = trimAscii(jstrToStd(env, jBaseUrl));
@@ -753,7 +780,7 @@ static jobjectArray implBuildHeaders(
     }
 
     std::lock_guard<std::mutex> lock(g_mutex);
-    const int32_t gate = evaluateGateLocked(static_cast<int64_t>(nowMillis), requiresAuth == JNI_TRUE);
+    const int32_t gate = evaluateGateLocked(static_cast<int64_t>(nowMillis));
     if (gate == 0) {
         kv.push_back(JRS_OBF("Authorization", 0x1F));
         kv.push_back(JRS_OBF("Bearer ", 0x4C) + g_session.token);
@@ -778,11 +805,8 @@ static jobjectArray implEvaluateKeyResponse(
     jstring jDeviceHash,
     jlong nowMillis
 ) {
-    {
-        std::lock_guard<std::mutex> lock(g_mutex);
-        if (!verifyRuntimeIntegrityLocked(true)) {
-            return toJStringArray(env, {"4", "", "0", "0", "0", ""});
-        }
+    if (!runIntegrityCheckNow()) {
+        return toJStringArray(env, {"4", "", "0", "0", "0", ""});
     }
 
     const std::string body = trimAscii(jstrToStd(env, jRawBody));
@@ -904,11 +928,8 @@ static jobjectArray implEvaluateProtectedConfig(
     jint httpCode,
     jstring jRawBody
 ) {
-    {
-        std::lock_guard<std::mutex> lock(g_mutex);
-        if (!verifyRuntimeIntegrityLocked(false)) {
-            return toJStringArray(env, {"REJECTED", "1", "0", "0", "0", ""});
-        }
+    if (!isIntegrityCleanFast()) {
+        return toJStringArray(env, {"REJECTED", "1", "0", "0", "0", ""});
     }
 
     if (httpCode < 200 || httpCode > 299) {
@@ -951,11 +972,8 @@ static jobjectArray implEvaluateProtectedConfig(
 }
 
 static jint implEvaluateEnforcement(JNIEnv* env, jclass /*cls*/, jint httpCode, jstring jRawBody) {
-    {
-        std::lock_guard<std::mutex> lock(g_mutex);
-        if (!verifyRuntimeIntegrityLocked(false)) {
-            return 3;
-        }
+    if (!isIntegrityCleanFast()) {
+        return 3;
     }
 
     const std::string body = trimAscii(jstrToStd(env, jRawBody));
@@ -998,12 +1016,14 @@ static jboolean implCommitSession(
     jboolean configValidated,
     jboolean configBanned
 ) {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    g_session.wipe();
-
-    if (!verifyRuntimeIntegrityLocked(true)) {
+    if (!runIntegrityCheckNow()) {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        g_session.wipe();
         return JNI_FALSE;
     }
+
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_session.wipe();
 
     std::string token = jstrToStd(env, jToken);
     std::string cred = jstrToStd(env, jCredentialCode);
@@ -1032,7 +1052,7 @@ static jboolean implCommitSession(
 
 static void implUpdateConfigState(JNIEnv* /*env*/, jclass /*cls*/, jboolean validated, jboolean banned) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (!verifyRuntimeIntegrityLocked(false)) return;
+    if (!isIntegrityCleanFast()) return;
     if (!g_session.committed) return;
     g_session.configValidated = (validated == JNI_TRUE);
     g_session.configBanned = (banned == JNI_TRUE);
@@ -1055,7 +1075,7 @@ static void implLockForReauth(JNIEnv* /*env*/, jclass /*cls*/) {
 
 static jboolean implIsReauthRequired(JNIEnv* /*env*/, jclass /*cls*/) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (!verifyRuntimeIntegrityLocked(false)) return JNI_TRUE;
+    if (!isIntegrityCleanFast()) return JNI_TRUE;
     return (g_requireReauth || !g_session.committed) ? JNI_TRUE : JNI_FALSE;
 }
 
@@ -1189,11 +1209,9 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* /*reserved*/) {
         return JNI_ERR;
     }
 
-    // Run initial root-friendly runtime integrity check at library load time.
-    {
-        std::lock_guard<std::mutex> lock(g_mutex);
-        verifyRuntimeIntegrityLocked(true);
-    }
+    // Run initial root-friendly integrity check at load, then monitor off the audio path.
+    runIntegrityCheckNow();
+    startIntegrityWatchdogOnce();
 
     return JNI_VERSION_1_6;
 }
