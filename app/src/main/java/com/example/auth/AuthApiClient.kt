@@ -29,6 +29,8 @@ object KeyVerifyMessages {
         "সেশন মেয়াদোত্তীর্ণ বা অকার্যকর হয়েছে। অনুগ্রহ করে আবার লগইন করুন।"
     const val NETWORK_ERROR =
         "সার্ভারের সাথে সংযোগ করা যাচ্ছে না। অনুগ্রহ করে ইন্টারনেট সংযোগ পরীক্ষা করে আবার চেষ্টা করুন।"
+    const val SECURITY_LOCK =
+        "নিরাপত্তা যাচাই ব্যর্থ হয়েছে। অনুগ্রহ করে অ্যাপটি বন্ধ করে আবার লগইন করুন।"
     const val SESSION_ACTIVE = "সেশন সফলভাবে যাচাই হয়েছে।"
 }
 
@@ -233,6 +235,7 @@ class AuthApiClient(
             val reason = when (gate) {
                 com.example.security.NativeGateStatus.BANNED -> KeyVerifyMessages.DEVICE_BANNED
                 com.example.security.NativeGateStatus.EXPIRED -> KeyVerifyMessages.EXPIRED_KEY
+                com.example.security.NativeGateStatus.TAMPERED -> KeyVerifyMessages.SECURITY_LOCK
                 else -> KeyVerifyMessages.SESSION_EXPIRED_LOGIN_REQUIRED
             }
             sessionManager.clearSession(reason)

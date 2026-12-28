@@ -1692,6 +1692,40 @@ class ExampleUnitTest {
             )
         )
     }
+
+    @Test
+    fun `tampered native gate locks session cleanly and obfuscated key decodes deterministically`() {
+        assertEquals(
+            com.example.security.NativeGateStatus.TAMPERED,
+            com.example.security.NativeGateStatus.fromCode(4)
+        )
+
+        val decoded = com.example.security.ObfuscatedStrings.fallbackHmacKey()
+        assertEquals("com.jrs.ffvoice::stable-device-id-v1", decoded)
+
+        val tamperedOps = object : com.example.security.SecurityCoreOps by TestSecurityCoreOps() {
+            override fun checkAccessGate(nowMillis: Long): com.example.security.NativeGateStatus =
+                com.example.security.NativeGateStatus.TAMPERED
+            override fun isAuthorized(nowMillis: Long): Boolean = false
+            override fun getActiveToken(nowMillis: Long): String? = null
+        }
+        val sessionManager = com.example.auth.SessionManager(coreOps = tamperedOps)
+        val authGuard = com.example.auth.AuthGuard(sessionManager)
+
+        var lockedMsg: String? = null
+        val allowed = authGuard.requireValidAccessOrLock { msg -> lockedMsg = msg }
+        assertFalse(allowed)
+        assertEquals(com.example.auth.KeyVerifyMessages.SECURITY_LOCK, lockedMsg)
+        assertEquals(com.example.auth.KeyVerifyMessages.SECURITY_LOCK, sessionManager.sessionNotice.value)
+        assertNull(sessionManager.currentTokenOrNull())
+
+        val expiryDisplay = com.example.auth.SessionExpiryFormatter.format(
+            session = null,
+            gateStatus = com.example.security.NativeGateStatus.TAMPERED
+        )
+        assertEquals(com.example.auth.SessionExpiryState.EXPIRED, expiryDisplay.state)
+        assertEquals("Session locked", expiryDisplay.headline)
+    }
 }
 
 

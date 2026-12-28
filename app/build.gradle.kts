@@ -17,8 +17,22 @@ android {
     versionName = "2.2.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-    val authBaseUrl = System.getenv("JRS_AUTH_BASE_URL") ?: "https://jrs-ff-voice-server.vercel.app"
-    buildConfigField("String", "AUTH_BASE_URL", "\"$authBaseUrl\"")
+    val envAuthBaseUrl = System.getenv("JRS_AUTH_BASE_URL")?.trim()?.trimEnd('/').orEmpty()
+    externalNativeBuild {
+      cmake {
+        if (envAuthBaseUrl.isNotEmpty() && envAuthBaseUrl != "https://jrs-ff-voice-server.vercel.app") {
+          val xorKey = 0x9B
+          val encodedHex = envAuthBaseUrl.toByteArray(Charsets.UTF_8).mapIndexed { i, b ->
+            val mask = (xorKey + i * 29) and 0xFF
+            "%02x".format((b.toInt() and 0xFF) xor mask)
+          }.joinToString("")
+          arguments += listOf(
+            "-DJRS_CUSTOM_URL_HEX=$encodedHex",
+            "-DJRS_CUSTOM_URL_KEY=$xorKey"
+          )
+        }
+      }
+    }
 
     ndk {
       abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
@@ -46,13 +60,24 @@ android {
   buildTypes {
     release {
       isCrunchPngs = false
-      isMinifyEnabled = false
+      isMinifyEnabled = true
+      isShrinkResources = true
+      externalNativeBuild {
+        cmake {
+          arguments += listOf("-DJRS_STRICT_ANTITAMPER=ON")
+        }
+      }
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
       // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
       // AI Studio.
       signingConfig = signingConfigs.getByName("release")
     }
     debug {
+      externalNativeBuild {
+        cmake {
+          arguments += listOf("-DJRS_STRICT_ANTITAMPER=OFF")
+        }
+      }
       // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
       // AI Studio.
       signingConfig = signingConfigs.getByName("debugConfig")

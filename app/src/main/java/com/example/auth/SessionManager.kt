@@ -97,6 +97,8 @@ class SessionManager(
             _session.value = null
             _runtimeConfig.value = null
             val notice = when {
+                gate == NativeGateStatus.TAMPERED ->
+                    KeyVerifyMessages.SECURITY_LOCK
                 gate == NativeGateStatus.BANNED || config.banned ->
                     KeyVerifyMessages.DEVICE_BANNED
                 gate == NativeGateStatus.EXPIRED ->

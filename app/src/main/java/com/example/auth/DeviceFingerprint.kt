@@ -6,6 +6,7 @@ import android.media.MediaDrm
 import android.os.Build
 import android.provider.Settings
 import com.example.security.NativeSecurityBridge
+import com.example.security.ObfuscatedStrings
 import com.example.security.SecurityCoreOps
 import java.util.Locale
 import java.util.UUID
@@ -26,7 +27,6 @@ import javax.crypto.spec.SecretKeySpec
  * Security rule: NEVER display this hash in UI, Toasts, Snackbars, or Logcat.
  */
 object DeviceFingerprint {
-    private const val FALLBACK_HMAC_KEY = "com.jrs.ffvoice::stable-device-id-v1"
     private const val MIN_WIDEVINE_BYTES = 8
     private const val WIDEVINE_PREFIX = "wdv:"
 
@@ -107,8 +107,10 @@ object DeviceFingerprint {
         ).joinToString("|")
 
         val mac = Mac.getInstance("HmacSHA256")
-        mac.init(SecretKeySpec(FALLBACK_HMAC_KEY.toByteArray(Charsets.UTF_8), "HmacSHA256"))
+        val hmacKey = ObfuscatedStrings.fallbackHmacKey().toByteArray(Charsets.UTF_8)
+        mac.init(SecretKeySpec(hmacKey, "HmacSHA256"))
         val digest = mac.doFinal(payload.toByteArray(Charsets.UTF_8))
+        hmacKey.fill(0)
         return buildString(digest.size * 2) {
             for (b in digest) {
                 val hex = (b.toInt() and 0xFF).toString(16)

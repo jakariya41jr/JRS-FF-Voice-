@@ -34,6 +34,12 @@ class AuthGuard(
                 onLocked?.invoke(bannedMsg)
                 false
             }
+            NativeGateStatus.TAMPERED -> {
+                val lockMsg = KeyVerifyMessages.SECURITY_LOCK
+                sessionManager.clearSession(lockMsg)
+                onLocked?.invoke(lockMsg)
+                false
+            }
             NativeGateStatus.UNAUTHENTICATED -> {
                 sessionManager.clearSession(null)
                 false

@@ -21,7 +21,7 @@ internal class TestSecurityCoreOps : SecurityCoreOps {
     private var requireReauth = true
 
     override fun buildEndpoint(baseUrl: String, kind: Int): String {
-        val base = baseUrl.trimEnd('/')
+        val base = baseUrl.ifBlank { "https://jrs-ff-voice-server.vercel.app" }.trimEnd('/')
         return when (kind) {
             0 -> "$base/config"
             1 -> "$base/api/index"

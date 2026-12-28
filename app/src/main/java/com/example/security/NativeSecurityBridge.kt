@@ -23,7 +23,8 @@ enum class NativeGateStatus(val code: Int) {
     GRANTED(0),
     UNAUTHENTICATED(1),
     EXPIRED(2),
-    BANNED(3);
+    BANNED(3),
+    TAMPERED(4);
 
     companion object {
         fun fromCode(code: Int): NativeGateStatus {
