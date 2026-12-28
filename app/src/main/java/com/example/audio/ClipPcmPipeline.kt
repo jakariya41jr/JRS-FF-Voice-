@@ -394,8 +394,9 @@ object ClipPcmFormatter {
     const val CLIP_FADE_IN_MS: Long = 6L
     const val CLIP_FADE_OUT_MS: Long = 16L
     const val PREBUFFER_DURATION_MS: Long = 160L
+    const val STREAM_PREBUFFER_DURATION_MS: Long = 320L
     const val ROOT_PREBUFFER_DURATION_MS: Long = 100L
-    const val RING_BUFFER_DURATION_MS: Long = 4000L
+    const val RING_BUFFER_DURATION_MS: Long = 8000L
     const val MAX_PREBUFFER_CLIP_SAMPLES: Int = 48000 * 2 * 25 // ~25s stereo / 50s mono
 
     fun frameSamples(sampleRate: Int, channels: Int, frameMs: Int = FRAME_DURATION_MS): Int {

@@ -1175,16 +1175,17 @@ class SoundEngine(
         var decodeSucceeded = false
         val formatReadyLatch = java.util.concurrent.CountDownLatch(1)
 
+        val expectedPreDecode = card.durationMs in 1L..18_000L && file.length() in 1L..1_500_000L
+
         // Producer thread decodes, limits, continuously resamples (zero phase jumps),
-        // shapes soft edges + tail silence, and fills the reserved 4s PCM ring buffer.
+        // shapes soft edges + tail silence, and fills the reserved 8s PCM ring buffer.
         val producerThread = Thread {
             try {
                 runCatching { AndroidProcess.setThreadPriority(AndroidProcess.THREAD_PRIORITY_MORE_FAVORABLE) }
 
                 // Only pre-buffer short clips (<= 18s and <= 1.5MB) in memory so longer songs and
                 // heavy MP3/M4A/MP4 files start streaming within ~20ms and never time out formatReadyLatch.
-                val shouldPreDecode = card.durationMs in 1L..18_000L && file.length() in 1L..1_500_000L
-                val preDecoded = if (shouldPreDecode) {
+                val preDecoded = if (expectedPreDecode) {
                     PcmAudioDecoder.decodeAllPcm(
                         file = file,
                         maxSamples = ClipPcmFormatter.MAX_PREBUFFER_CLIP_SAMPLES,
@@ -1294,7 +1295,9 @@ class SoundEngine(
                         streamNormalizer = StreamingLoudnessNormalizer(
                             sampleRate = safeSr,
                             channels = safeCh,
-                            userGainDb = card.normalizedGainDb,
+                            // Never blindly apply positive intro-measured gain to full songs (>18s),
+                            // while preserving attenuation so loud tracks stay steady and clear.
+                            userGainDb = card.normalizedGainDb.coerceIn(-9f, 0f),
                             normalizeEnabled = prefs.normalizeVolume.value
                         )
                         val capSamples = ClipPcmFormatter.durationSamples(
@@ -1404,13 +1407,19 @@ class SoundEngine(
             return false
         }
 
-        // Wait for 160ms pre-buffer cushion (or full EOS for ultra-short clips) before starting sink.
+        // Wait for pre-buffer cushion (320ms for streaming songs, 160ms for short clips) before starting sink.
+        val prebufferMs = if (expectedPreDecode) {
+            ClipPcmFormatter.PREBUFFER_DURATION_MS
+        } else {
+            ClipPcmFormatter.STREAM_PREBUFFER_DURATION_MS
+        }
+        val prebufferWaitTimeoutMs = if (expectedPreDecode) 450L else 1200L
         val prebufferSamples = ClipPcmFormatter.durationSamples(
             resolvedRate,
             resolvedChannels,
-            ClipPcmFormatter.PREBUFFER_DURATION_MS
+            prebufferMs
         )
-        ring.waitForPrebufferOrEos(prebufferSamples, timeoutMs = 450L, isCancelled = isCancelledNow)
+        ring.waitForPrebufferOrEos(prebufferSamples, timeoutMs = prebufferWaitTimeoutMs, isCancelled = isCancelledNow)
         if (isCancelledNow()) {
             ring.wakeAll()
             runCatching { producerThread.join(250L) }
@@ -1564,25 +1573,38 @@ class SoundEngine(
                             .coerceIn(0f, 1f)
                     }
 
-                    // Prime elevated uplink with the initial pre-buffer cushion before engaging steady 20ms pacing.
-                    if (elevatedUplinkActive || track == null) {
-                        if (totalConsumedSamples <= prebufferSamples.toLong()) {
-                            nextFrameDeadlineNs = System.nanoTime()
-                        } else {
-                            nextFrameDeadlineNs += frameMs * 1_000_000L
-                            val sleepNs = nextFrameDeadlineNs - System.nanoTime()
-                            if (sleepNs > 1_000_000L) {
-                                try {
-                                    Thread.sleep(sleepNs / 1_000_000L, (sleepNs % 1_000_000L).toInt())
-                                } catch (_: InterruptedException) {
-                                    break
-                                }
-                            } else if (sleepNs < -frameMs * 3_000_000L) {
-                                // Resync deadline cleanly after heavy system jitter rather than bursting.
+                        // Prime elevated uplink with the initial pre-buffer cushion before engaging steady 20ms pacing.
+                        if (elevatedUplinkActive || track == null) {
+                            if (totalConsumedSamples <= prebufferSamples.toLong()) {
                                 nextFrameDeadlineNs = System.nanoTime()
+                            } else {
+                                var pacedFrameMs = frameMs
+                                if (activeEngine.backendType == AudioBackendType.ROOT && activeEngine.isRunning) {
+                                    val remoteBuf = injectorClient.remoteClipBufferedSamples
+                                    if (remoteBuf >= 0) {
+                                        val lowWater = (resolvedRate * 240L) / 1000L
+                                        val highWater = (resolvedRate * 600L) / 1000L
+                                        if (remoteBuf < lowWater) {
+                                            pacedFrameMs = (frameMs - 1L).coerceAtLeast(18L)
+                                        } else if (remoteBuf > highWater) {
+                                            pacedFrameMs = frameMs + 1L
+                                        }
+                                    }
+                                }
+                                nextFrameDeadlineNs += pacedFrameMs * 1_000_000L
+                                val sleepNs = nextFrameDeadlineNs - System.nanoTime()
+                                if (sleepNs > 1_000_000L) {
+                                    try {
+                                        Thread.sleep(sleepNs / 1_000_000L, (sleepNs % 1_000_000L).toInt())
+                                    } catch (_: InterruptedException) {
+                                        break
+                                    }
+                                } else if (sleepNs < -frameMs * 10_000_000L) {
+                                    // Resync deadline only after severe jitter (>200ms); minor spikes catch up into 4s Root ring.
+                                    nextFrameDeadlineNs = System.nanoTime()
+                                }
                             }
                         }
-                    }
                 }
             } catch (_: Throwable) {
             }

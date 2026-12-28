@@ -474,7 +474,7 @@ object RootAudioPolicyProcess {
         val activeMicRecordRef = arrayOfNulls<AudioRecord>(1)
         val activeMicSourceRef = IntArray(1) { -1 }
         val clipResetSeq = AtomicInteger(0)
-        val ringBuffer = ShortRingBuffer(session.sampleRate.coerceAtLeast(16000)) // 1.0s clip ring buffer
+        val ringBuffer = ShortRingBuffer(session.sampleRate.coerceAtLeast(16000) * 4) // 4.0s clip ring buffer
         val micRingBuffer = ShortRingBuffer((session.sampleRate / 2).coerceAtLeast(8000)) // 0.5s live mic ring buffer
 
         emitLine("READY:AUDIOPOLICY:${session.sampleRate}:${session.excludeUidApplied}")
@@ -520,6 +520,8 @@ object RootAudioPolicyProcess {
             try {
                 runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_MORE_FAVORABLE) }
                 val dis = DataInputStream(BufferedInputStream(System.`in`, 32768))
+                var pcmReadBytes = ByteArray(8192)
+                var pcmReadShorts = ShortArray(4096)
                 while (running.get()) {
                     val cmd = dis.readByte()
                     val voiceFlag = dis.readByte()
@@ -553,14 +555,18 @@ object RootAudioPolicyProcess {
                         CMD_PCM -> {
                             // Never let an in-flight CMD_PCM overwrite a rapid My Voice toggle (CMD_CONFIG).
                             if (len in 2..262144) {
-                                val bytes = ByteArray(len)
-                                dis.readFully(bytes)
+                                if (len > pcmReadBytes.size) {
+                                    pcmReadBytes = ByteArray(len)
+                                }
+                                dis.readFully(pcmReadBytes, 0, len)
                                 val shortCount = len / 2
-                                val shorts = ShortArray(shortCount)
-                                ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+                                if (shortCount > pcmReadShorts.size) {
+                                    pcmReadShorts = ShortArray(shortCount)
+                                }
+                                ByteBuffer.wrap(pcmReadBytes, 0, shortCount * 2).order(ByteOrder.LITTLE_ENDIAN)
                                     .asShortBuffer()
-                                    .get(shorts)
-                                ringBuffer.push(shorts, shortCount)
+                                    .get(pcmReadShorts, 0, shortCount)
+                                ringBuffer.push(pcmReadShorts, shortCount)
                             } else if (len > 0) {
                                 dis.skipBytes(len)
                             }
@@ -893,6 +899,7 @@ object RootAudioPolicyProcess {
         var micPhase = PumpStreamPhase.IDLE
         var lastSeenResetSeq = clipResetSeq.get()
         var pumpFrameCounter = 0L
+        var lastReportedBufNonZero = false
 
         fun transitionClipPhase(next: PumpStreamPhase, clipAvail: Int) {
             if (clipPhase != next) {
@@ -925,14 +932,24 @@ object RootAudioPolicyProcess {
                 val curResetSeq = clipResetSeq.get()
                 if (curResetSeq != lastSeenResetSeq) {
                     lastSeenResetSeq = curResetSeq
+                    lastReportedBufNonZero = false
                     transitionClipPhase(PumpStreamPhase.IDLE, ringBuffer.available())
                 }
 
                 val clipCount = ringBuffer.popInto(clipFrame, frameSamples)
+                val availAfterPop = ringBuffer.available()
                 if (clipCount > 0) {
-                    transitionClipPhase(PumpStreamPhase.ACTIVE, ringBuffer.available())
+                    transitionClipPhase(PumpStreamPhase.ACTIVE, availAfterPop)
+                    if (pumpFrameCounter % 25L == 0L) {
+                        emitLine("BUF:$availAfterPop")
+                        lastReportedBufNonZero = availAfterPop > 0
+                    }
                 } else {
                     transitionClipPhase(PumpStreamPhase.IDLE, 0)
+                    if (lastReportedBufNonZero) {
+                        emitLine("BUF:0")
+                        lastReportedBufNonZero = false
+                    }
                 }
 
                 val wantMic = myVoiceEnabled.get()

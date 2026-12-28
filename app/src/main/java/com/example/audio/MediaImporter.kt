@@ -363,55 +363,74 @@ class MediaImporter(private val context: Context) {
             codec.configure(format, null, null, 0)
             codec.start()
 
+            val durationUs = if (format.containsKey(MediaFormat.KEY_DURATION)) {
+                format.getLong(MediaFormat.KEY_DURATION).coerceAtLeast(0L)
+            } else 0L
+            val samplePointsUs = if (durationUs > 15_000_000L) {
+                longArrayOf(0L, durationUs / 4L, durationUs / 2L, (durationUs * 3L) / 4L)
+            } else {
+                longArrayOf(0L)
+            }
+            val framesPerWindow = if (samplePointsUs.size > 1) 45 else 120
+
             val info = MediaCodec.BufferInfo()
-            var sawInputEos = false
-            var sawOutputEos = false
             var sumSq = 0.0
             var sampleCount = 0L
             var peakNorm = 0.0
-            var decodedFrames = 0
-            var loopIterations = 0
 
-            while (!sawOutputEos && decodedFrames < 120 && loopIterations < 400) {
-                loopIterations++
-                if (!sawInputEos) {
-                    val inIdx = codec.dequeueInputBuffer(5000)
-                    if (inIdx >= 0) {
-                        val inBuf = codec.getInputBuffer(inIdx)
-                        if (inBuf != null) {
-                            val size = extractor.readSampleData(inBuf, 0)
-                            if (size < 0) {
-                                codec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                                sawInputEos = true
-                            } else {
-                                codec.queueInputBuffer(inIdx, 0, size, extractor.sampleTime, 0)
-                                extractor.advance()
+            for (seekUs in samplePointsUs) {
+                if (seekUs > 0L) {
+                    runCatching {
+                        extractor.seekTo(seekUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                        codec.flush()
+                    }
+                }
+                var sawInputEos = false
+                var sawOutputEos = false
+                var decodedFrames = 0
+                var loopIterations = 0
+
+                while (!sawOutputEos && decodedFrames < framesPerWindow && loopIterations < 160) {
+                    loopIterations++
+                    if (!sawInputEos) {
+                        val inIdx = codec.dequeueInputBuffer(5000)
+                        if (inIdx >= 0) {
+                            val inBuf = codec.getInputBuffer(inIdx)
+                            if (inBuf != null) {
+                                val size = extractor.readSampleData(inBuf, 0)
+                                if (size < 0) {
+                                    codec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                    sawInputEos = true
+                                } else {
+                                    codec.queueInputBuffer(inIdx, 0, size, extractor.sampleTime, 0)
+                                    extractor.advance()
+                                }
                             }
                         }
                     }
-                }
 
-                val outIdx = codec.dequeueOutputBuffer(info, 5000)
-                if (outIdx >= 0) {
-                    val outBuf = codec.getOutputBuffer(outIdx)
-                    if (outBuf != null && info.size > 0) {
-                        outBuf.position(info.offset)
-                        outBuf.limit(info.offset + info.size)
-                        val shorts = outBuf.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
-                        while (shorts.hasRemaining()) {
-                            val s = shorts.get().toDouble() / 32768.0
-                            sumSq += s * s
-                            sampleCount++
-                            peakNorm = max(peakNorm, abs(s))
+                    val outIdx = codec.dequeueOutputBuffer(info, 5000)
+                    if (outIdx >= 0) {
+                        val outBuf = codec.getOutputBuffer(outIdx)
+                        if (outBuf != null && info.size > 0) {
+                            outBuf.position(info.offset)
+                            outBuf.limit(info.offset + info.size)
+                            val shorts = outBuf.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+                            while (shorts.hasRemaining()) {
+                                val s = shorts.get().toDouble() / 32768.0
+                                sumSq += s * s
+                                sampleCount++
+                                peakNorm = max(peakNorm, abs(s))
+                            }
+                            decodedFrames++
                         }
-                        decodedFrames++
+                        codec.releaseOutputBuffer(outIdx, false)
+                        if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                            sawOutputEos = true
+                        }
+                    } else if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER && sawInputEos) {
+                        break
                     }
-                    codec.releaseOutputBuffer(outIdx, false)
-                    if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
-                        sawOutputEos = true
-                    }
-                } else if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER && sawInputEos) {
-                    break
                 }
             }
 

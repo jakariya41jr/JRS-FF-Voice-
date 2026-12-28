@@ -245,11 +245,11 @@ class StreamingLoudnessNormalizer(
         val count = sampleCount.coerceIn(0, samples.size)
         if (count <= 0) return
         if (currentGainDb in -0.05f..0.05f) {
-            // Near unity: pass untouched unless sample exceeds soft ceiling.
+            // Near unity: pass untouched unless sample approaches -2.5 dBFS ceiling so VoIP AGC stays steady.
             for (i in 0 until count) {
                 val n = samples[i].toFloat() / 32768f
-                if (abs(n) > 0.85f) {
-                    val limited = PcmLimiterMath.softLimitNormalized(n, 0.85f)
+                if (abs(n) > 0.74989f) {
+                    val limited = PcmLimiterMath.softLimitWithCeiling(n, threshold = 0.74989f, ceiling = 0.89125f)
                     samples[i] = (limited * 32767f).roundToInt().coerceIn(-32768, 32767).toShort()
                 }
             }
