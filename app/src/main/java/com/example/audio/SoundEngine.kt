@@ -15,6 +15,7 @@ import android.os.Looper
 import android.os.Process as AndroidProcess
 import com.example.data.db.SoundCardEntity
 import com.example.data.prefs.AppPreferences
+import com.example.security.NativeSecurityBridge
 import com.example.system.ActivePrivilegeBackend
 import com.example.system.DiagnosticLogger
 import com.example.system.PrivilegeModePreference
@@ -37,6 +38,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
 
@@ -101,8 +103,23 @@ class SoundEngine(
     fun shizukuLogFile(): File? = shizukuEngine.getLogFile()
 
     private val playbackGeneration = AtomicLong(0L)
+    private val activeAudioStreamDepth = AtomicInteger(0)
     private val injectionGeneration = AtomicLong(0L)
     private val routeConfigSeq = AtomicLong(0L)
+
+    private inline fun <T> withAudioStreamActive(block: () -> T): T {
+        if (activeAudioStreamDepth.getAndIncrement() == 0) {
+            NativeSecurityBridge.setAudioStreamActive(true)
+        }
+        return try {
+            block()
+        } finally {
+            if (activeAudioStreamDepth.decrementAndGet() <= 0) {
+                activeAudioStreamDepth.set(0)
+                NativeSecurityBridge.setAudioStreamActive(false)
+            }
+        }
+    }
     private val routeConfigMutex = Mutex()
     private val userRequestedInjection = AtomicBoolean(false)
     private val isRecoveringRoot = AtomicBoolean(false)
@@ -1458,10 +1475,11 @@ class SoundEngine(
 
         val mixerThread = Thread {
             runCatching { AndroidProcess.setThreadPriority(AndroidProcess.THREAD_PRIORITY_AUDIO) }
-            try {
-                var nextFrameDeadlineNs = System.nanoTime()
+            withAudioStreamActive {
+                try {
+                    var nextFrameDeadlineNs = System.nanoTime()
                 while (!isCancelledNow()) {
-                    if (chunkCounter % 25 == 0 && !accessGateCheck()) {
+                    if (chunkCounter > 0 && chunkCounter % 100 == 0 && !accessGateCheck()) {
                         cancelled.set(true)
                         engineScope.launch { shutdown() }
                         break
@@ -1567,6 +1585,7 @@ class SoundEngine(
                     }
                 }
             } catch (_: Throwable) {
+            }
             }
         }.apply {
             name = "JrsClipMixerPump"
@@ -1824,14 +1843,15 @@ class SoundEngine(
         )
         var sentSamples = 0L
         var lastTtsTrackVol = steadyVolumeScalar()
-        try {
-            while (offset < paddedSamples.size && !cancelled.get() && playbackGeneration.get() == generation) {
-                if (chunkCounter % 25 == 0 && !accessGateCheck()) {
-                    cancelled.set(true)
-                    engineScope.launch { shutdown() }
-                    break
-                }
-                chunkCounter++
+        withAudioStreamActive {
+            try {
+                while (offset < paddedSamples.size && !cancelled.get() && playbackGeneration.get() == generation) {
+                    if (chunkCounter > 0 && chunkCounter % 100 == 0 && !accessGateCheck()) {
+                        cancelled.set(true)
+                        engineScope.launch { shutdown() }
+                        break
+                    }
+                    chunkCounter++
 
                 val take = minOf(chunkSamples, paddedSamples.size - offset)
                 val volScalar = steadyVolumeScalar()
@@ -1949,6 +1969,7 @@ class SoundEngine(
                     runCatching { target.delete() }
                 }
             }
+        }
         }
         return true
     }

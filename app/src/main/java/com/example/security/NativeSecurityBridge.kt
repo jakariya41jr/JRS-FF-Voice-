@@ -106,6 +106,7 @@ interface SecurityCoreOps {
         manufacturer: String?,
         androidId: String?
     ): String
+    fun setAudioStreamActive(active: Boolean) {}
 }
 
 /**
@@ -297,6 +298,11 @@ object NativeSecurityBridge : SecurityCoreOps {
         )
     }
 
+    override fun setAudioStreamActive(active: Boolean) {
+        if (!isLoaded) return
+        nativeSetAudioStreamActive(active)
+    }
+
     @JvmStatic
     private external fun nativeBuildEndpoint(baseUrl: String, kind: Int): String
 
@@ -378,4 +384,7 @@ object NativeSecurityBridge : SecurityCoreOps {
         manufacturer: String,
         androidId: String
     ): String
+
+    @JvmStatic
+    private external fun nativeSetAudioStreamActive(active: Boolean)
 }

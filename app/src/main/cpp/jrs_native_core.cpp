@@ -384,13 +384,39 @@ std::mutex g_mutex;
 NativeSessionState g_session;
 bool g_requireReauth = true;
 std::atomic<bool> g_integrityCompromised{false};
+std::atomic<bool> g_audioStreamActive{false};
+std::atomic<int32_t> g_fastGateState{1};
+std::atomic<int64_t> g_fastExpiresAtMs{0};
+std::atomic<bool> g_fastReauthRequired{true};
 std::once_flag g_watchdogOnce;
+
+void syncFastGateAtomicsLocked() {
+    if (g_integrityCompromised.load(std::memory_order_acquire)) {
+        g_fastGateState.store(4, std::memory_order_release);
+        g_fastExpiresAtMs.store(0, std::memory_order_release);
+        g_fastReauthRequired.store(true, std::memory_order_release);
+        return;
+    }
+    const bool reauth = g_requireReauth || !g_session.committed;
+    g_fastReauthRequired.store(reauth, std::memory_order_release);
+    if (g_session.committed && g_session.configBanned) {
+        g_fastGateState.store(3, std::memory_order_release);
+        g_fastExpiresAtMs.store(0, std::memory_order_release);
+    } else if (reauth || !g_session.configValidated || g_session.token.empty() || g_session.credentialCode.empty()) {
+        g_fastGateState.store(1, std::memory_order_release);
+        g_fastExpiresAtMs.store(0, std::memory_order_release);
+    } else {
+        g_fastExpiresAtMs.store(g_session.expiresAtMs, std::memory_order_release);
+        g_fastGateState.store(0, std::memory_order_release);
+    }
+}
 
 void tripIntegrityLock() {
     g_integrityCompromised.store(true, std::memory_order_release);
     std::lock_guard<std::mutex> lock(g_mutex);
     g_requireReauth = true;
     g_session.wipe();
+    syncFastGateAtomicsLocked();
 }
 
 // Non-blocking O(1) check for hot paths (safe to call from audio pump threads).
@@ -398,7 +424,22 @@ bool isIntegrityCleanFast() {
     return !g_integrityCompromised.load(std::memory_order_acquire);
 }
 
-// Active /proc scan performed ONLY outside g_mutex (at load, login, and low-priority watchdog).
+int32_t evaluateFastGateLockFree(int64_t nowMs) {
+    if (!isIntegrityCleanFast()) {
+        return 4;
+    }
+    const int32_t state = g_fastGateState.load(std::memory_order_acquire);
+    if (state != 0) {
+        return state;
+    }
+    const int64_t expiresAt = g_fastExpiresAtMs.load(std::memory_order_acquire);
+    if (expiresAt > 0 && nowMs >= expiresAt) {
+        return 2;
+    }
+    return 0;
+}
+
+// Active /proc scan performed ONLY outside g_mutex (at load, login, and idle watchdog).
 bool runIntegrityCheckNow() {
     if (!isIntegrityCleanFast()) {
         return false;
@@ -417,9 +458,12 @@ void startIntegrityWatchdogOnce() {
             // Lowest CPU priority so audio pump threads (THREAD_PRIORITY_AUDIO) never stall.
             setpriority(PRIO_PROCESS, 0, 19);
             while (isIntegrityCleanFast()) {
-                std::this_thread::sleep_for(std::chrono::seconds(10));
+                std::this_thread::sleep_for(std::chrono::seconds(15));
                 if (!isIntegrityCleanFast()) break;
-                if (runActiveTamperProbe()) {
+                // Avoid /proc/self/maps (mmap_read_lock) and /proc/self/task storms while live audio streams.
+                const bool streaming = g_audioStreamActive.load(std::memory_order_acquire);
+                const bool compromised = streaming ? detectTracerPid() : runActiveTamperProbe();
+                if (compromised) {
                     tripIntegrityLock();
                     break;
                 }
@@ -788,6 +832,7 @@ static jobjectArray implBuildHeaders(
         kv.push_back(g_session.token);
     } else if (requiresAuth == JNI_TRUE) {
         g_session.wipe();
+        syncFastGateAtomicsLocked();
         return nullptr;
     } else if (gate == 4) {
         return nullptr;
@@ -1019,6 +1064,7 @@ static jboolean implCommitSession(
     if (!runIntegrityCheckNow()) {
         std::lock_guard<std::mutex> lock(g_mutex);
         g_session.wipe();
+        syncFastGateAtomicsLocked();
         return JNI_FALSE;
     }
 
@@ -1032,6 +1078,7 @@ static jboolean implCommitSession(
         secureWipe(token);
         secureWipe(cred);
         g_requireReauth = true;
+        syncFastGateAtomicsLocked();
         return JNI_FALSE;
     }
 
@@ -1047,6 +1094,7 @@ static jboolean implCommitSession(
     g_session.committed = true;
 
     g_requireReauth = g_session.configBanned;
+    syncFastGateAtomicsLocked();
     return g_session.configBanned ? JNI_FALSE : JNI_TRUE;
 }
 
@@ -1059,29 +1107,34 @@ static void implUpdateConfigState(JNIEnv* /*env*/, jclass /*cls*/, jboolean vali
     if (!g_session.configValidated || g_session.configBanned) {
         g_requireReauth = true;
     }
+    syncFastGateAtomicsLocked();
 }
 
 static void implClearSession(JNIEnv* /*env*/, jclass /*cls*/) {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_requireReauth = true;
     g_session.wipe();
+    syncFastGateAtomicsLocked();
 }
 
 static void implLockForReauth(JNIEnv* /*env*/, jclass /*cls*/) {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_requireReauth = true;
     g_session.wipe();
+    syncFastGateAtomicsLocked();
+}
+
+static void implSetAudioStreamActive(JNIEnv* /*env*/, jclass /*cls*/, jboolean active) {
+    g_audioStreamActive.store(active == JNI_TRUE, std::memory_order_release);
 }
 
 static jboolean implIsReauthRequired(JNIEnv* /*env*/, jclass /*cls*/) {
-    std::lock_guard<std::mutex> lock(g_mutex);
     if (!isIntegrityCleanFast()) return JNI_TRUE;
-    return (g_requireReauth || !g_session.committed) ? JNI_TRUE : JNI_FALSE;
+    return g_fastReauthRequired.load(std::memory_order_acquire) ? JNI_TRUE : JNI_FALSE;
 }
 
 static jboolean implIsAuthorized(JNIEnv* /*env*/, jclass /*cls*/, jlong nowMillis) {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    return evaluateGateLocked(static_cast<int64_t>(nowMillis)) == 0 ? JNI_TRUE : JNI_FALSE;
+    return evaluateFastGateLockFree(static_cast<int64_t>(nowMillis)) == 0 ? JNI_TRUE : JNI_FALSE;
 }
 
 static jint implCheckAccessGate(JNIEnv* /*env*/, jclass /*cls*/, jlong nowMillis) {
@@ -1179,6 +1232,8 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* /*reserved*/) {
     const std::string s14 = JRS_OBF("(J)Ljava/lang/String;", 0x2E);
     const std::string n15 = JRS_OBF("nativeComputeDeviceHash", 0x2F);
     const std::string s15 = JRS_OBF("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", 0x30);
+    const std::string n16 = JRS_OBF("nativeSetAudioStreamActive", 0x31);
+    const std::string s16 = JRS_OBF("(Z)V", 0x32);
 
     const JNINativeMethod methods[] = {
         {n0.c_str(),  s0.c_str(),  reinterpret_cast<void*>(implBuildEndpoint)},
@@ -1197,6 +1252,7 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* /*reserved*/) {
         {n13.c_str(), s13.c_str(), reinterpret_cast<void*>(implCheckAccessGate)},
         {n14.c_str(), s14.c_str(), reinterpret_cast<void*>(implGetActiveToken)},
         {n15.c_str(), s15.c_str(), reinterpret_cast<void*>(implComputeDeviceHash)},
+        {n16.c_str(), s16.c_str(), reinterpret_cast<void*>(implSetAudioStreamActive)},
     };
 
     const jint rc = env->RegisterNatives(
