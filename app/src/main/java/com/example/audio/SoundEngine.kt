@@ -1177,6 +1177,9 @@ class SoundEngine(
         val formatReadyLatch = java.util.concurrent.CountDownLatch(1)
 
         val expectedPreDecode = card.durationMs in 1L..18_000L && file.length() in 1L..1_500_000L
+        val actualStreamPath = java.util.concurrent.atomic.AtomicReference(
+            if (expectedPreDecode) "predecoded" else "streaming"
+        )
 
         // Producer thread decodes, limits, continuously resamples (zero phase jumps),
         // shapes soft edges + tail silence, and fills the reserved 8s PCM ring buffer.
@@ -1273,7 +1276,8 @@ class SoundEngine(
                     return@Thread
                 }
 
-                // Streaming path for long music tracks (>25s): continuous-phase resampler + 4s ring buffer.
+                // Streaming path for long music tracks (>18s): continuous-phase resampler + 8s ring buffer.
+                actualStreamPath.set("streaming")
                 var streamResampler: StreamingLinearResampler? = null
                 var streamNormalizer: StreamingLoudnessNormalizer? = null
                 var streamRing: ReservedPcmRingBuffer? = null
@@ -1281,12 +1285,11 @@ class SoundEngine(
                 var outCh = 1
                 var fadeInFramePos = 0
 
-                val streamingGainDb = PcmLoudnessNormalizer.analyzeStreamingTrackGain(
-                    file = file,
-                    normalizeEnabled = prefs.normalizeVolume.value,
-                    fallbackGainDb = card.normalizedGainDb,
-                    isCancelled = isCancelledNow
-                )
+                val streamingGainDb = if (prefs.normalizeVolume.value) {
+                    card.normalizedGainDb.coerceIn(PcmLoudnessNormalizer.MIN_NORM_GAIN_DB, 6.0f)
+                } else {
+                    0f
+                }
 
                 val decodedInfo = PcmAudioDecoder.streamDecodedPcm(
                     file = file,
@@ -1500,6 +1503,8 @@ class SoundEngine(
         val guardrail = UnderrunGuardrail(sampleRate = resolvedRate, channels = resolvedChannels)
         var dryAfterEos = false
         var lastTrackVol = steadyVolumeScalar()
+        var lastLoopNs = 0L
+        var maxLoopGapMs = 0L
 
         val mixerThread = Thread {
             runCatching { AndroidProcess.setThreadPriority(AndroidProcess.THREAD_PRIORITY_AUDIO) }
@@ -1507,6 +1512,12 @@ class SoundEngine(
                 try {
                     var nextFrameDeadlineNs = System.nanoTime()
                 while (!isCancelledNow()) {
+                    val nowLoopNs = System.nanoTime()
+                    if (lastLoopNs > 0L) {
+                        val gapMs = (nowLoopNs - lastLoopNs) / 1_000_000L
+                        if (gapMs > maxLoopGapMs) maxLoopGapMs = gapMs
+                    }
+                    lastLoopNs = nowLoopNs
                     val read = ring.readInto(mixerFrame, 0, frameSamples)
                     val isEos = ring.isEndOfStream
                     val hasSamplesToSend: Boolean
@@ -1697,6 +1708,14 @@ class SoundEngine(
                 runCatching { cleanupTarget.delete() }
             }
         }
+        DiagnosticLogger.info(
+            "AUDIO",
+            "ClipSummary title=${card.title.take(24)} path=${actualStreamPath.get()} " +
+                "rate=${resolvedRate}Hz ch=$resolvedChannels dur=${System.currentTimeMillis() - playbackStartMs}ms " +
+                "underruns=${guardrail.underrunEvents} drops=${ring.droppedSamplesTotal} maxGapMs=$maxLoopGapMs " +
+                "rootRunning=${activeEngine.backendType == AudioBackendType.ROOT && activeEngine.isRunning} " +
+                "completed=$completedNormally"
+        )
         return decodeSucceeded || dryAfterEos || totalConsumedSamples > 0L
     }
 
@@ -2118,6 +2137,11 @@ class SoundEngine(
         generation: Long,
         onCompleted: (() -> Unit)? = null
     ): Boolean {
+        DiagnosticLogger.warn(
+            "AUDIO",
+            "MediaPlayer fallback active title=${card.title.take(24)} dur=${card.durationMs}ms " +
+                "rootRunning=${activeEngine.backendType == AudioBackendType.ROOT && activeEngine.isRunning}"
+        )
         val player = MediaPlayer()
         return try {
             player.setAudioAttributes(

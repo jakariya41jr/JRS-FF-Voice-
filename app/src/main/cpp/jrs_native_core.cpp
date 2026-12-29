@@ -460,10 +460,11 @@ void startIntegrityWatchdogOnce() {
             while (isIntegrityCleanFast()) {
                 std::this_thread::sleep_for(std::chrono::seconds(15));
                 if (!isIntegrityCleanFast()) break;
-                // Avoid /proc/self/maps (mmap_read_lock) and /proc/self/task storms while live audio streams.
-                const bool streaming = g_audioStreamActive.load(std::memory_order_acquire);
-                const bool compromised = streaming ? detectTracerPid() : runActiveTamperProbe();
-                if (compromised) {
+                // Pause all /proc checks (including TracerPid) while live audio streams to guarantee zero interference.
+                if (g_audioStreamActive.load(std::memory_order_acquire)) {
+                    continue;
+                }
+                if (runActiveTamperProbe()) {
                     tripIntegrityLock();
                     break;
                 }

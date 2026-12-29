@@ -900,6 +900,11 @@ object RootAudioPolicyProcess {
         var lastSeenResetSeq = clipResetSeq.get()
         var pumpFrameCounter = 0L
         var wasClipGap = true
+        var clipHadAudio = false
+        var midClipUnderruns = 0L
+        var silentFramesAfterClip = 0
+        var maxPumpGapMs = 0L
+        var lastPumpNs = 0L
 
         fun transitionClipPhase(next: PumpStreamPhase, @Suppress("UNUSED_PARAMETER") clipAvail: Int) {
             clipPhase = next
@@ -930,9 +935,19 @@ object RootAudioPolicyProcess {
                     transitionClipPhase(PumpStreamPhase.IDLE, ringBuffer.available())
                 }
 
+                val nowPumpNs = System.nanoTime()
+                if (lastPumpNs > 0L && clipHadAudio) {
+                    val gapMs = (nowPumpNs - lastPumpNs) / 1_000_000L
+                    if (gapMs > maxPumpGapMs) maxPumpGapMs = gapMs
+                }
+                lastPumpNs = nowPumpNs
+
                 val clipCount = ringBuffer.popInto(clipFrame, frameSamples)
                 if (clipCount > 0) {
                     if (wasClipGap) {
+                        if (clipHadAudio) {
+                            midClipUnderruns++
+                        }
                         val fadeInLen = minOf(64, clipCount)
                         for (i in 0 until fadeInLen) {
                             val t = (i + 1).toFloat() / fadeInLen.toFloat()
@@ -940,9 +955,23 @@ object RootAudioPolicyProcess {
                             clipFrame[i] = (clipFrame[i].toFloat() * gain).roundToInt().toShort()
                         }
                     }
+                    clipHadAudio = true
+                    silentFramesAfterClip = 0
                     wasClipGap = clipCount < frameSamples
                     transitionClipPhase(PumpStreamPhase.ACTIVE, ringBuffer.available())
                 } else {
+                    if (clipHadAudio) {
+                        silentFramesAfterClip++
+                        if (silentFramesAfterClip >= 25) {
+                            if (midClipUnderruns > 0L || maxPumpGapMs > 45L) {
+                                emitLine("LOG:UnderrunTelemetry midClipUnderruns=$midClipUnderruns maxPumpGapMs=$maxPumpGapMs")
+                            }
+                            clipHadAudio = false
+                            midClipUnderruns = 0L
+                            maxPumpGapMs = 0L
+                            silentFramesAfterClip = 0
+                        }
+                    }
                     wasClipGap = true
                     transitionClipPhase(PumpStreamPhase.IDLE, 0)
                 }
