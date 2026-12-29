@@ -1280,6 +1280,13 @@ class SoundEngine(
                 var outCh = 1
                 var fadeInFramePos = 0
 
+                val streamingGainDb = PcmLoudnessNormalizer.analyzeStreamingTrackGain(
+                    file = file,
+                    normalizeEnabled = prefs.normalizeVolume.value,
+                    fallbackGainDb = card.normalizedGainDb,
+                    isCancelled = isCancelledNow
+                )
+
                 val decodedInfo = PcmAudioDecoder.streamDecodedPcm(
                     file = file,
                     isCancelled = isCancelledNow,
@@ -1295,9 +1302,7 @@ class SoundEngine(
                         streamNormalizer = StreamingLoudnessNormalizer(
                             sampleRate = safeSr,
                             channels = safeCh,
-                            // Never blindly apply positive intro-measured gain to full songs (>18s),
-                            // while preserving attenuation so loud tracks stay steady and clear.
-                            userGainDb = card.normalizedGainDb.coerceIn(-9f, 0f),
+                            userGainDb = streamingGainDb,
                             normalizeEnabled = prefs.normalizeVolume.value
                         )
                         val capSamples = ClipPcmFormatter.durationSamples(
@@ -1407,7 +1412,7 @@ class SoundEngine(
             return false
         }
 
-        // Wait for pre-buffer cushion (320ms for streaming songs, 160ms for short clips) before starting sink.
+        // Wait for pre-buffer cushion (480ms for streaming songs, 160ms for short clips) before starting sink.
         val prebufferMs = if (expectedPreDecode) {
             ClipPcmFormatter.PREBUFFER_DURATION_MS
         } else {
@@ -1578,20 +1583,7 @@ class SoundEngine(
                             if (totalConsumedSamples <= prebufferSamples.toLong()) {
                                 nextFrameDeadlineNs = System.nanoTime()
                             } else {
-                                var pacedFrameMs = frameMs
-                                if (activeEngine.backendType == AudioBackendType.ROOT && activeEngine.isRunning) {
-                                    val remoteBuf = injectorClient.remoteClipBufferedSamples
-                                    if (remoteBuf >= 0) {
-                                        val lowWater = (resolvedRate * 240L) / 1000L
-                                        val highWater = (resolvedRate * 600L) / 1000L
-                                        if (remoteBuf < lowWater) {
-                                            pacedFrameMs = (frameMs - 1L).coerceAtLeast(18L)
-                                        } else if (remoteBuf > highWater) {
-                                            pacedFrameMs = frameMs + 1L
-                                        }
-                                    }
-                                }
-                                nextFrameDeadlineNs += pacedFrameMs * 1_000_000L
+                                nextFrameDeadlineNs += frameMs * 1_000_000L
                                 val sleepNs = nextFrameDeadlineNs - System.nanoTime()
                                 if (sleepNs > 1_000_000L) {
                                     try {
@@ -1599,8 +1591,8 @@ class SoundEngine(
                                     } catch (_: InterruptedException) {
                                         break
                                     }
-                                } else if (sleepNs < -frameMs * 10_000_000L) {
-                                    // Resync deadline only after severe jitter (>200ms); minor spikes catch up into 4s Root ring.
+                                } else if (sleepNs < -frameMs * 5_000_000L) {
+                                    // Resync deadline cleanly after heavy system jitter (>100ms) rather than bursting.
                                     nextFrameDeadlineNs = System.nanoTime()
                                 }
                             }

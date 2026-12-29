@@ -97,10 +97,6 @@ class RootAudioInjectorClient(context: android.content.Context? = null) {
     @Volatile
     private var lastPongAtMs: Long = 0L
 
-    @Volatile
-    var remoteClipBufferedSamples: Int = -1
-        private set
-
     private val pcmPayloadBytes = ByteArray(4096 * 2)
     private val pcmPayloadBuffer: ByteBuffer = ByteBuffer.wrap(pcmPayloadBytes).order(ByteOrder.LITTLE_ENDIAN)
 
@@ -209,8 +205,6 @@ class RootAudioInjectorClient(context: android.content.Context? = null) {
                             }
                         } else if (trimmed == "PONG") {
                             lastPongAtMs = System.currentTimeMillis()
-                        } else if (trimmed.startsWith("BUF:")) {
-                            remoteClipBufferedSamples = trimmed.removePrefix("BUF:").trim().toIntOrNull() ?: -1
                         } else if (trimmed.startsWith("ATTACH_OK")) {
                             attachVerifyOk = true
                             attachLatch?.countDown()
@@ -234,7 +228,6 @@ class RootAudioInjectorClient(context: android.content.Context? = null) {
             } finally {
                 val wasReady = startResult is InjectorStartResult.Ready
                 val wasRunning = running.getAndSet(false)
-                remoteClipBufferedSamples = -1
                 if (startResult == null) {
                     val detail = if (collectedLogs.isNotEmpty()) {
                         collectedLogs.joinToString(" | ").take(200)
@@ -302,7 +295,6 @@ class RootAudioInjectorClient(context: android.content.Context? = null) {
     }
 
     fun stopClip(myVoiceEnabled: Boolean) {
-        remoteClipBufferedSamples = -1
         if (!isRunning) return
         sendControlPacket(RootAudioPolicyProcess.CMD_STOP_CLIP, myVoiceEnabled)
     }
@@ -394,11 +386,7 @@ class RootAudioInjectorClient(context: android.content.Context? = null) {
                 pcmPayloadBuffer.clear()
                 for (i in 0 until chunkCount) {
                     val normalized = (monoSamples[offset + i].toFloat() / 32768f) * clampedGain
-                    val limited = PcmLimiterMath.softLimitWithCeiling(
-                        normalized = normalized,
-                        threshold = 0.74989f,
-                        ceiling = 0.89125f
-                    )
+                    val limited = PcmLimiterMath.softLimitNormalized(normalized, threshold = 0.85f)
                     val scaled = kotlin.math.round(limited * 32767f).toInt().coerceIn(-32768, 32767)
                     pcmPayloadBuffer.putShort(scaled.toShort())
                 }

@@ -85,7 +85,7 @@ object PcmLimiterMath {
     ) {
         for (i in 0 until sampleCount) {
             val normalized = (samples[i].toFloat() / 32768f) * linearGain
-            val limited = softLimitWithCeiling(normalized, threshold = 0.74989f, ceiling = 0.89125f)
+            val limited = softLimitNormalized(normalized, threshold = 0.85f)
             val scaled = (limited * 32767f).roundToInt().coerceIn(-32768, 32767)
             samples[i] = scaled.toShort()
         }
@@ -221,6 +221,175 @@ object PcmLoudnessNormalizer {
             linearGain = PcmLimiterMath.dbToLinear(targetGainDb)
         )
     }
+
+    /**
+     * Fast multi-window RMS & peak probe for long streaming songs (>18s) so already-imported
+     * tracks match short clips at -16 dBFS active RMS / -1.5 dBFS peak ceiling without reading
+     * the whole file into memory or relying on a quiet-intro gain value.
+     */
+    fun analyzeStreamingTrackGain(
+        file: File,
+        normalizeEnabled: Boolean,
+        fallbackGainDb: Float,
+        isCancelled: () -> Boolean = { false }
+    ): Float {
+        if (!normalizeEnabled || isCancelled()) return 0f
+        val safeFallback = fallbackGainDb.coerceIn(-9f, 0f)
+        val extractor = MediaExtractor()
+        var codec: MediaCodec? = null
+        return try {
+            extractor.setDataSource(file.absolutePath)
+            var audioIdx = -1
+            var format: MediaFormat? = null
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+                if (mime.startsWith("audio/")) {
+                    audioIdx = i
+                    format = fmt
+                    break
+                }
+            }
+            if (audioIdx == -1 || format == null) return safeFallback
+            val mime = format.getString(MediaFormat.KEY_MIME) ?: return safeFallback
+            val durationUs = if (format.containsKey(MediaFormat.KEY_DURATION)) {
+                format.getLong(MediaFormat.KEY_DURATION).coerceAtLeast(0L)
+            } else 0L
+
+            extractor.selectTrack(audioIdx)
+            codec = MediaCodec.createDecoderByType(mime)
+            codec.configure(format, null, null, 0)
+            codec.start()
+
+            val points = if (durationUs > 10_000_000L) {
+                longArrayOf(
+                    durationUs / 10L,
+                    (durationUs * 35L) / 100L,
+                    (durationUs * 60L) / 100L,
+                    (durationUs * 80L) / 100L
+                )
+            } else {
+                longArrayOf(0L)
+            }
+
+            val info = MediaCodec.BufferInfo()
+            var activeSqSum = 0.0
+            var activeSamples = 0L
+            var totalSqSum = 0.0
+            var totalSamples = 0L
+            var peakLinear = 0.0
+            val pcm16Encoding = 2
+            var outEncoding = if (format.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                format.getInteger(MediaFormat.KEY_PCM_ENCODING)
+            } else pcm16Encoding
+
+            for (seekUs in points) {
+                if (isCancelled()) return safeFallback
+                if (seekUs > 0L) {
+                    runCatching {
+                        extractor.seekTo(seekUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                        codec.flush()
+                    }
+                }
+                var sawInEos = false
+                var sawOutEos = false
+                var frames = 0
+                var loops = 0
+                while (!sawOutEos && frames < 24 && loops < 80 && !isCancelled()) {
+                    loops++
+                    if (!sawInEos) {
+                        val inIdx = codec.dequeueInputBuffer(3000)
+                        if (inIdx >= 0) {
+                            val inBuf = codec.getInputBuffer(inIdx)
+                            if (inBuf != null) {
+                                val size = extractor.readSampleData(inBuf, 0)
+                                if (size < 0) {
+                                    codec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                    sawInEos = true
+                                } else {
+                                    codec.queueInputBuffer(inIdx, 0, size, extractor.sampleTime.coerceAtLeast(0L), 0)
+                                    extractor.advance()
+                                }
+                            }
+                        }
+                    }
+                    val outIdx = codec.dequeueOutputBuffer(info, 3000)
+                    if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        val outFmt = codec.outputFormat
+                        if (outFmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                            outEncoding = outFmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
+                        }
+                        if (outEncoding != pcm16Encoding) {
+                            return safeFallback
+                        }
+                    } else if (outIdx >= 0) {
+                        if (outEncoding != pcm16Encoding) {
+                            codec.releaseOutputBuffer(outIdx, false)
+                            return safeFallback
+                        }
+                        val outBuf = codec.getOutputBuffer(outIdx)
+                        if (outBuf != null && info.size > 0) {
+                            outBuf.position(info.offset)
+                            outBuf.limit(info.offset + info.size)
+                            val sb = outBuf.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+                            var winSq = 0.0
+                            val winCount = sb.remaining()
+                            while (sb.hasRemaining()) {
+                                val s = sb.get().toDouble() / 32768.0
+                                val sq = s * s
+                                winSq += sq
+                                totalSqSum += sq
+                                totalSamples++
+                                val a = abs(s)
+                                if (a > peakLinear) peakLinear = a
+                            }
+                            if (winCount > 0) {
+                                val winRms = sqrt(winSq / winCount)
+                                if (winRms > 0.00251) {
+                                    activeSqSum += winSq
+                                    activeSamples += winCount
+                                }
+                            }
+                            frames++
+                        }
+                        codec.releaseOutputBuffer(outIdx, false)
+                        if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                            sawOutEos = true
+                        }
+                    } else if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER && sawInEos) {
+                        break
+                    }
+                }
+            }
+
+            if (totalSamples == 0L || totalSqSum <= 1e-12) return safeFallback
+            val rms = if (activeSamples > 0L) {
+                sqrt((activeSqSum / activeSamples.toDouble()).coerceAtLeast(1e-12)).toFloat()
+            } else {
+                sqrt((totalSqSum / totalSamples.toDouble()).coerceAtLeast(1e-12)).toFloat()
+            }
+            val inRmsDbfs = PcmLimiterMath.linearToDbfs(rms)
+            val inPeakDbfs = PcmLimiterMath.linearToDbfs(peakLinear.toFloat())
+            var targetGainDb = (TARGET_RMS_DBFS - inRmsDbfs).coerceIn(MIN_NORM_GAIN_DB, 3.0f)
+            if (peakLinear > 0.001) {
+                val maxPeakSafeDb = TARGET_PEAK_CEILING_DBFS - inPeakDbfs
+                targetGainDb = minOf(targetGainDb, maxPeakSafeDb).coerceIn(MIN_NORM_GAIN_DB, 3.0f)
+            }
+            targetGainDb
+        } catch (_: Throwable) {
+            safeFallback
+        } finally {
+            try {
+                codec?.stop()
+                codec?.release()
+            } catch (_: Throwable) {
+            }
+            try {
+                extractor.release()
+            } catch (_: Throwable) {
+            }
+        }
+    }
 }
 
 /**
@@ -235,7 +404,7 @@ class StreamingLoudnessNormalizer(
     private val normalizeEnabled: Boolean = true
 ) {
     private val currentGainDb: Float = if (normalizeEnabled) {
-        userGainDb.coerceIn(-9f, 6f)
+        userGainDb.coerceIn(PcmLoudnessNormalizer.MIN_NORM_GAIN_DB, 6f)
     } else {
         0f
     }
@@ -245,11 +414,11 @@ class StreamingLoudnessNormalizer(
         val count = sampleCount.coerceIn(0, samples.size)
         if (count <= 0) return
         if (currentGainDb in -0.05f..0.05f) {
-            // Near unity: pass untouched unless sample approaches -2.5 dBFS ceiling so VoIP AGC stays steady.
+            // Near unity: pass untouched unless sample exceeds soft ceiling so normalized songs stay crisp.
             for (i in 0 until count) {
                 val n = samples[i].toFloat() / 32768f
-                if (abs(n) > 0.74989f) {
-                    val limited = PcmLimiterMath.softLimitWithCeiling(n, threshold = 0.74989f, ceiling = 0.89125f)
+                if (abs(n) > 0.85f) {
+                    val limited = PcmLimiterMath.softLimitNormalized(n, 0.85f)
                     samples[i] = (limited * 32767f).roundToInt().coerceIn(-32768, 32767).toShort()
                 }
             }

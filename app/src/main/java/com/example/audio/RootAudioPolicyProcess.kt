@@ -899,20 +899,13 @@ object RootAudioPolicyProcess {
         var micPhase = PumpStreamPhase.IDLE
         var lastSeenResetSeq = clipResetSeq.get()
         var pumpFrameCounter = 0L
-        var lastReportedBufNonZero = false
 
-        fun transitionClipPhase(next: PumpStreamPhase, clipAvail: Int) {
-            if (clipPhase != next) {
-                emitLine("LOG:StreamState component=CLIP from=$clipPhase to=$next clipRingAvail=$clipAvail")
-                clipPhase = next
-            }
+        fun transitionClipPhase(next: PumpStreamPhase, @Suppress("UNUSED_PARAMETER") clipAvail: Int) {
+            clipPhase = next
         }
 
-        fun transitionMicPhase(next: PumpStreamPhase, micAvail: Int) {
-            if (micPhase != next) {
-                emitLine("LOG:StreamState component=MIC_PUMP from=$micPhase to=$next micRingAvail=$micAvail")
-                micPhase = next
-            }
+        fun transitionMicPhase(next: PumpStreamPhase, @Suppress("UNUSED_PARAMETER") micAvail: Int) {
+            micPhase = next
         }
 
         try {
@@ -932,24 +925,14 @@ object RootAudioPolicyProcess {
                 val curResetSeq = clipResetSeq.get()
                 if (curResetSeq != lastSeenResetSeq) {
                     lastSeenResetSeq = curResetSeq
-                    lastReportedBufNonZero = false
                     transitionClipPhase(PumpStreamPhase.IDLE, ringBuffer.available())
                 }
 
                 val clipCount = ringBuffer.popInto(clipFrame, frameSamples)
-                val availAfterPop = ringBuffer.available()
                 if (clipCount > 0) {
-                    transitionClipPhase(PumpStreamPhase.ACTIVE, availAfterPop)
-                    if (pumpFrameCounter % 25L == 0L) {
-                        emitLine("BUF:$availAfterPop")
-                        lastReportedBufNonZero = availAfterPop > 0
-                    }
+                    transitionClipPhase(PumpStreamPhase.ACTIVE, ringBuffer.available())
                 } else {
                     transitionClipPhase(PumpStreamPhase.IDLE, 0)
-                    if (lastReportedBufNonZero) {
-                        emitLine("BUF:0")
-                        lastReportedBufNonZero = false
-                    }
                 }
 
                 val wantMic = myVoiceEnabled.get()
@@ -989,8 +972,16 @@ object RootAudioPolicyProcess {
                         writeUplinkFrameBlocking(session.virtualMicTrack, mixFrame, frameSamples, running)
                     }
                     clipCount > 0 -> {
-                        for (i in clipCount until frameSamples) {
-                            clipFrame[i] = 0
+                        if (clipCount < frameSamples) {
+                            val tailLen = minOf(128, frameSamples - clipCount)
+                            val startSample = clipFrame[clipCount - 1].toFloat()
+                            for (i in 0 until tailLen) {
+                                val fade = 1f - ((i + 1).toFloat() / tailLen.toFloat())
+                                clipFrame[clipCount + i] = (startSample * fade).roundToInt().toShort()
+                            }
+                            for (i in (clipCount + tailLen) until frameSamples) {
+                                clipFrame[i] = 0
+                            }
                         }
                         writeUplinkFrameBlocking(session.virtualMicTrack, clipFrame, frameSamples, running)
                     }
