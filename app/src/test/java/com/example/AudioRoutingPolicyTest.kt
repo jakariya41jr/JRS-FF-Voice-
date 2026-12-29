@@ -5,6 +5,7 @@ import com.example.audio.AudioCapturePresetPolicy
 import com.example.audio.AudioPolicyStatusDecoder
 import com.example.audio.AudioserverVerifyParser
 import com.example.audio.InjectionMode
+import com.example.audio.OutputDeviceRoutingPolicy
 import com.example.audio.RootSessionRecoveryPolicy
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -509,6 +510,69 @@ class AudioRoutingPolicyTest {
     fun captureAttachmentPolicy_releasesRootMicImmediatelyWhenMyVoiceOff() {
         assertTrue(AudioCaptureAttachmentPolicy.shouldReleaseRootMicImmediately(myVoiceEnabled = false))
         assertFalse(AudioCaptureAttachmentPolicy.shouldReleaseRootMicImmediately(myVoiceEnabled = true))
+    }
+
+    @Test
+    fun outputDeviceRoutingPolicy_pinsSpeakerOnlyWhenNoHeadsetAndNotInCellularCall() {
+        val speakerAndEarpiece = intArrayOf(
+            OutputDeviceRoutingPolicy.TYPE_BUILTIN_EARPIECE,
+            OutputDeviceRoutingPolicy.TYPE_BUILTIN_SPEAKER
+        )
+        assertTrue(
+            OutputDeviceRoutingPolicy.shouldPinToBuiltInSpeaker(
+                audioMode = RootSessionRecoveryPolicy.AUDIO_MODE_NORMAL,
+                connectedOutputTypes = speakerAndEarpiece
+            )
+        )
+        assertTrue(
+            OutputDeviceRoutingPolicy.shouldPinToBuiltInSpeaker(
+                audioMode = RootSessionRecoveryPolicy.AUDIO_MODE_IN_COMMUNICATION,
+                connectedOutputTypes = speakerAndEarpiece
+            )
+        )
+        assertFalse(
+            OutputDeviceRoutingPolicy.shouldPinToBuiltInSpeaker(
+                audioMode = RootSessionRecoveryPolicy.AUDIO_MODE_IN_CALL,
+                connectedOutputTypes = speakerAndEarpiece
+            )
+        )
+        assertFalse(
+            OutputDeviceRoutingPolicy.shouldPinToBuiltInSpeaker(
+                audioMode = RootSessionRecoveryPolicy.AUDIO_MODE_IN_COMMUNICATION,
+                connectedOutputTypes = intArrayOf(
+                    OutputDeviceRoutingPolicy.TYPE_BUILTIN_SPEAKER,
+                    OutputDeviceRoutingPolicy.TYPE_WIRED_HEADSET
+                )
+            )
+        )
+        assertFalse(
+            OutputDeviceRoutingPolicy.shouldPinToBuiltInSpeaker(
+                audioMode = RootSessionRecoveryPolicy.AUDIO_MODE_NORMAL,
+                connectedOutputTypes = intArrayOf(
+                    OutputDeviceRoutingPolicy.TYPE_BUILTIN_SPEAKER,
+                    OutputDeviceRoutingPolicy.TYPE_BLUETOOTH_A2DP
+                )
+            )
+        )
+        assertFalse(
+            OutputDeviceRoutingPolicy.shouldPinToBuiltInSpeaker(
+                audioMode = RootSessionRecoveryPolicy.AUDIO_MODE_NORMAL,
+                connectedOutputTypes = intArrayOf(
+                    OutputDeviceRoutingPolicy.TYPE_BUILTIN_SPEAKER,
+                    OutputDeviceRoutingPolicy.TYPE_USB_HEADSET
+                )
+            )
+        )
+        assertTrue(OutputDeviceRoutingPolicy.shouldUseStereoMonitor(1))
+        assertFalse(OutputDeviceRoutingPolicy.shouldUseStereoMonitor(2))
+
+        val bufBytes = OutputDeviceRoutingPolicy.monitorBufferBytes(
+            minBufferBytes = 4096,
+            prebufferFrames = 23040,
+            frameCount = 960,
+            monitorChannels = 2
+        )
+        assertTrue(bufBytes >= (23040 + 960 * 4) * 2 * 2)
     }
 }
 

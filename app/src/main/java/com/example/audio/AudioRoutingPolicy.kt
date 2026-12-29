@@ -388,3 +388,60 @@ object AudioserverVerifyParser {
         )
     }
 }
+
+/**
+ * Pure-Kotlin local monitor output routing policy so soundboard/music preview never gets trapped
+ * in the earpiece during MODE_IN_COMMUNICATION while respecting wired/USB/Bluetooth headsets
+ * and active cellular SIM calls.
+ */
+object OutputDeviceRoutingPolicy {
+    // Stable android.media.AudioDeviceInfo type constants
+    const val TYPE_BUILTIN_EARPIECE = 1
+    const val TYPE_BUILTIN_SPEAKER = 2
+    const val TYPE_WIRED_HEADSET = 3
+    const val TYPE_WIRED_HEADPHONES = 4
+    const val TYPE_BLUETOOTH_SCO = 7
+    const val TYPE_BLUETOOTH_A2DP = 8
+    const val TYPE_USB_DEVICE = 11
+    const val TYPE_USB_HEADSET = 22
+    const val TYPE_HEARING_AID = 23
+    const val TYPE_BLE_HEADSET = 26
+    const val TYPE_BLE_SPEAKER = 27
+
+    private val externalOutputTypes = setOf(
+        TYPE_WIRED_HEADSET,
+        TYPE_WIRED_HEADPHONES,
+        TYPE_BLUETOOTH_SCO,
+        TYPE_BLUETOOTH_A2DP,
+        TYPE_USB_DEVICE,
+        TYPE_USB_HEADSET,
+        TYPE_HEARING_AID,
+        TYPE_BLE_HEADSET,
+        TYPE_BLE_SPEAKER
+    )
+
+    fun shouldPinToBuiltInSpeaker(
+        audioMode: Int,
+        connectedOutputTypes: IntArray
+    ): Boolean {
+        if (audioMode == RootSessionRecoveryPolicy.AUDIO_MODE_IN_CALL) return false
+        if (connectedOutputTypes.any { it in externalOutputTypes }) return false
+        return connectedOutputTypes.any { it == TYPE_BUILTIN_SPEAKER }
+    }
+
+    fun shouldUseStereoMonitor(sourceChannels: Int): Boolean = sourceChannels <= 1
+
+    fun monitorBufferBytes(
+        minBufferBytes: Int,
+        prebufferFrames: Int,
+        frameCount: Int,
+        monitorChannels: Int
+    ): Int {
+        val safeChannels = monitorChannels.coerceIn(1, 2)
+        val safeMin = minBufferBytes.coerceAtLeast(4096)
+        val neededFrames = prebufferFrames.coerceAtLeast(0) + frameCount.coerceAtLeast(0) * 4
+        val neededBytes = neededFrames * safeChannels * 2
+        return maxOf(safeMin * 2, neededBytes)
+    }
+}
+

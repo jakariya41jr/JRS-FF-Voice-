@@ -2,6 +2,7 @@ package com.example.audio
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecordingConfiguration
@@ -1434,21 +1435,27 @@ class SoundEngine(
             return false
         }
 
-        val chConfig = if (resolvedChannels <= 1) {
-            AudioFormat.CHANNEL_OUT_MONO
-        } else {
-            AudioFormat.CHANNEL_OUT_STEREO
-        }
+        val monitorChannels = 2
+        val monitorChConfig = AudioFormat.CHANNEL_OUT_STEREO
         val minBuf = AudioTrack.getMinBufferSize(
             resolvedRate,
-            chConfig,
+            monitorChConfig,
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(4096)
         val frameSamples = ClipPcmFormatter.frameSamples(resolvedRate, resolvedChannels, ClipPcmFormatter.FRAME_DURATION_MS)
         val frameMs = ClipPcmFormatter.FRAME_DURATION_MS.toLong()
+        val framesPerChunk = (frameSamples / resolvedChannels.coerceAtLeast(1)).coerceAtLeast(160)
+        val prebufferFrames = (prebufferSamples / resolvedChannels.coerceAtLeast(1)).coerceAtLeast(framesPerChunk)
+        val trackBufBytes = OutputDeviceRoutingPolicy.monitorBufferBytes(
+            minBufferBytes = minBuf,
+            prebufferFrames = prebufferFrames,
+            frameCount = framesPerChunk,
+            monitorChannels = monitorChannels
+        )
+        val preferredSpeaker = findPreferredSpeakerIfNoHeadset()
 
-        // Local monitor plays on USAGE_MEDIA so Android VoIP AEC never suppresses it
-        // and AudioPolicy loopback capture (MIC / VOICE_COMMUNICATION) stays isolated.
+        // Local monitor plays stereo on USAGE_MEDIA pinned to built-in speaker (when no headset/BT is
+        // connected and not in a cellular call) so OEM HALs never route mono previews to the earpiece.
         val track: AudioTrack? = runCatching {
             AudioTrack.Builder()
                 .setAudioAttributes(
@@ -1461,13 +1468,16 @@ class SoundEngine(
                     AudioFormat.Builder()
                         .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                         .setSampleRate(resolvedRate)
-                        .setChannelMask(chConfig)
+                        .setChannelMask(monitorChConfig)
                         .build()
                 )
-                .setBufferSizeInBytes(maxOf(minBuf * 2, frameSamples * 8))
+                .setBufferSizeInBytes(trackBufBytes)
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .build()
                 .also { newTrack ->
+                    if (preferredSpeaker != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        runCatching { newTrack.setPreferredDevice(preferredSpeaker) }
+                    }
                     newTrack.setVolume(steadyVolumeScalar())
                     newTrack.play()
                     activeTrack = newTrack
@@ -1483,6 +1493,11 @@ class SoundEngine(
             .coerceAtLeast(frameSamples.toLong())
 
         val mixerFrame = ShortArray(frameSamples)
+        val monitorStereoFrame = if (OutputDeviceRoutingPolicy.shouldUseStereoMonitor(resolvedChannels)) {
+            ShortArray(framesPerChunk * monitorChannels)
+        } else {
+            null
+        }
         val guardrail = UnderrunGuardrail(sampleRate = resolvedRate, channels = resolvedChannels)
         var dryAfterEos = false
         var lastTrackVol = steadyVolumeScalar()
@@ -1561,13 +1576,29 @@ class SoundEngine(
                                     track.setVolume(volScalar)
                                     lastTrackVol = volScalar
                                 }
+                                val outBuf: ShortArray
+                                val outSamples: Int
+                                if (monitorStereoFrame != null) {
+                                    val copyFrames = minOf(frameSamples, monitorStereoFrame.size / 2)
+                                    var d = 0
+                                    for (i in 0 until copyFrames) {
+                                        val s = mixerFrame[i]
+                                        monitorStereoFrame[d++] = s
+                                        monitorStereoFrame[d++] = s
+                                    }
+                                    outBuf = monitorStereoFrame
+                                    outSamples = d
+                                } else {
+                                    outBuf = mixerFrame
+                                    outSamples = frameSamples
+                                }
                                 val written = if (elevatedUplinkActive) {
                                     // Non-blocking monitor write prevents a stalled VoIP/speaker route from starving Root or Shizuku uplink.
-                                    track.write(mixerFrame, 0, frameSamples, AudioTrack.WRITE_NON_BLOCKING).coerceAtLeast(0)
+                                    track.write(outBuf, 0, outSamples, AudioTrack.WRITE_NON_BLOCKING).coerceAtLeast(0)
                                 } else {
-                                    writeAllBlocking(track, mixerFrame, 0, frameSamples, isCancelledNow)
+                                    writeAllBlocking(track, outBuf, 0, outSamples, isCancelledNow)
                                 }
-                                totalWrittenFrames += (written / resolvedChannels.coerceAtLeast(1))
+                                totalWrittenFrames += (written / monitorChannels)
                             } catch (_: Throwable) {
                             }
                         }
@@ -1805,17 +1836,28 @@ class SoundEngine(
             }
         }
 
-        val chConfig = if (targetChannels <= 1) {
-            AudioFormat.CHANNEL_OUT_MONO
-        } else {
-            AudioFormat.CHANNEL_OUT_STEREO
-        }
+        val monitorChannels = 2
+        val monitorChConfig = AudioFormat.CHANNEL_OUT_STEREO
         val minBuf = AudioTrack.getMinBufferSize(
             targetRate,
-            chConfig,
+            monitorChConfig,
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(4096)
         val chunkSamples = TtsAudioBufferingHelper.computeChunkSamples(targetRate, targetChannels, chunkMs = 20)
+        val prebufferSamples = ClipPcmFormatter.durationSamples(
+            targetRate,
+            targetChannels,
+            ClipPcmFormatter.PREBUFFER_DURATION_MS
+        )
+        val chunkFrames = (chunkSamples / targetChannels.coerceAtLeast(1)).coerceAtLeast(160)
+        val prebufferFrames = (prebufferSamples / targetChannels.coerceAtLeast(1)).coerceAtLeast(chunkFrames)
+        val ttsBufBytes = OutputDeviceRoutingPolicy.monitorBufferBytes(
+            minBufferBytes = minBuf,
+            prebufferFrames = prebufferFrames,
+            frameCount = chunkFrames,
+            monitorChannels = monitorChannels
+        )
+        val preferredSpeaker = findPreferredSpeakerIfNoHeadset()
 
         val localTrack = try {
             AudioTrack.Builder()
@@ -1829,16 +1871,19 @@ class SoundEngine(
                     AudioFormat.Builder()
                         .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                         .setSampleRate(targetRate)
-                        .setChannelMask(chConfig)
+                        .setChannelMask(monitorChConfig)
                         .build()
                 )
-                .setBufferSizeInBytes(maxOf(minBuf * 2, chunkSamples * 4))
+                .setBufferSizeInBytes(ttsBufBytes)
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .build()
         } catch (_: Throwable) {
             return false
         }
 
+        if (preferredSpeaker != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            runCatching { localTrack.setPreferredDevice(preferredSpeaker) }
+        }
         localTrack.setVolume(steadyVolumeScalar())
         localTrack.play()
         activeTrack = localTrack
@@ -1850,11 +1895,11 @@ class SoundEngine(
         var nextFrameDeadlineNs = System.nanoTime()
         val chunkDurationNs = ((chunkSamples / targetChannels.coerceAtLeast(1)).toLong() * 1_000_000_000L) /
             targetRate.coerceAtLeast(1)
-        val prebufferSamples = ClipPcmFormatter.durationSamples(
-            targetRate,
-            targetChannels,
-            ClipPcmFormatter.PREBUFFER_DURATION_MS
-        )
+        val ttsStereoFrame = if (OutputDeviceRoutingPolicy.shouldUseStereoMonitor(targetChannels)) {
+            ShortArray(chunkFrames * monitorChannels)
+        } else {
+            null
+        }
         var sentSamples = 0L
         var lastTtsTrackVol = steadyVolumeScalar()
         withAudioStreamActive {
@@ -1891,21 +1936,40 @@ class SoundEngine(
                     localTrack.setVolume(volScalar)
                     lastTtsTrackVol = volScalar
                 }
+                val outBuf: ShortArray
+                val outOff: Int
+                val outLen: Int
+                if (ttsStereoFrame != null) {
+                    val copyFrames = minOf(take, ttsStereoFrame.size / 2)
+                    var d = 0
+                    for (i in 0 until copyFrames) {
+                        val s = paddedSamples[offset + i]
+                        ttsStereoFrame[d++] = s
+                        ttsStereoFrame[d++] = s
+                    }
+                    outBuf = ttsStereoFrame
+                    outOff = 0
+                    outLen = d
+                } else {
+                    outBuf = paddedSamples
+                    outOff = offset
+                    outLen = take
+                }
                 val written = if (elevatedUplinkActive) {
                     // Never block or abort elevated TTS uplink if the local speaker monitor route stalls
                     // during a cellular/SIM call, VoIP call, or voice-note recording.
                     runCatching {
-                        localTrack.write(paddedSamples, offset, take, AudioTrack.WRITE_NON_BLOCKING).coerceAtLeast(0)
+                        localTrack.write(outBuf, outOff, outLen, AudioTrack.WRITE_NON_BLOCKING).coerceAtLeast(0)
                     }.getOrDefault(0)
                 } else {
-                    writeAllBlocking(localTrack, paddedSamples, offset, take) {
+                    writeAllBlocking(localTrack, outBuf, outOff, outLen) {
                         cancelled.get() || playbackGeneration.get() != generation
                     }
                 }
                 if (!elevatedUplinkActive && written <= 0) break
                 offset += take
                 sentSamples += take
-                totalWrittenFrames += (written / targetChannels.coerceAtLeast(1))
+                totalWrittenFrames += (written / monitorChannels)
 
                 if (playbackGeneration.get() == generation && paddedSamples.isNotEmpty()) {
                     _playbackProgress.value = (offset.toFloat() / paddedSamples.size.toFloat()).coerceIn(0f, 1f)
@@ -2071,6 +2135,10 @@ class SoundEngine(
                 true
             }
             player.prepare()
+            val preferredSpeaker = findPreferredSpeakerIfNoHeadset()
+            if (preferredSpeaker != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                runCatching { player.setPreferredDevice(preferredSpeaker) }
+            }
             val gain = steadyVolumeScalar()
             player.setVolume(gain, gain)
             attachFallbackLimiter(player.audioSessionId, card.normalizedGainDb)
@@ -2334,6 +2402,18 @@ class SoundEngine(
             rootChecker.stopLoopbackPlayback(proc, wav)
             runCatching { wav?.delete() }
         }
+    }
+
+    private fun findPreferredSpeakerIfNoHeadset(): AudioDeviceInfo? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return null
+        return runCatching {
+            val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            val types = IntArray(outputs.size) { outputs[it].type }
+            if (!OutputDeviceRoutingPolicy.shouldPinToBuiltInSpeaker(audioManager.mode, types)) {
+                return null
+            }
+            outputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+        }.getOrNull()
     }
 
     private fun restoreNormalAudioState() {
@@ -2631,6 +2711,22 @@ class SoundEngine(
             } else {
                 "api<24"
             }
+            val outputTypes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                runCatching {
+                    audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                        .map { it.type }
+                        .distinct()
+                        .joinToString(",")
+                        .ifBlank { "none" }
+                }.getOrDefault("err")
+            } else {
+                "api<23"
+            }
+            val prefSpk = findPreferredSpeakerIfNoHeadset() != null
+            val spkOn = runCatching {
+                @Suppress("DEPRECATION")
+                audioManager.isSpeakerphoneOn
+            }.getOrDefault(false)
             val rootErr = rootEngine.lastError?.take(120) ?: "none"
             val rootExclUid = (rootEngine as? RootAudioInjectorEngine)?.excludeUidApplied ?: false
             val shizukuErr = shizukuEngine.lastError?.take(120) ?: "none"
@@ -2639,6 +2735,7 @@ class SoundEngine(
                 "Route[$trigger] pkg=${appContext.packageName} active=${activeEngine.backendType} " +
                     "mode=${_injectionStatus.value.mode} myVoice=${_myVoiceEnabled.value} " +
                     "playing=${_playingCardId.value != null} audioMode=${audioManager.mode} " +
+                    "spkOn=$spkOn prefSpk=$prefSpk outs=[$outputTypes] " +
                     "micMute=${audioManager.isMicrophoneMute} sources=[$activeSources] | " +
                     "root(run=${rootEngine.isRunning},rate=${rootEngine.activeSampleRate},exclUid=$rootExclUid,err=$rootErr) | " +
                     "shizuku(run=${shizukuEngine.isRunning},rate=${shizukuEngine.activeSampleRate},err=$shizukuErr)"
