@@ -50,10 +50,10 @@ class AppPreferences(context: Context) {
         if (!storedMode.isNullOrBlank()) {
             return CallMonitorMode.fromKey(storedMode)
         }
-        val migrated = CallMonitorMode.MUTE
+        val migrated = CallMonitorMode.FULL
         prefs.edit()
             .putString(KEY_CALL_MONITOR_MODE, migrated.storageKey)
-            .putBoolean(KEY_MUTE_MONITOR_IN_CALL, true)
+            .putBoolean(KEY_MUTE_MONITOR_IN_CALL, false)
             .apply()
         return migrated
     }
@@ -244,7 +244,7 @@ class AppPreferences(context: Context) {
     companion object {
         private const val KEY_VOLUME = "soundboard_volume"
         private const val KEY_NORMALIZE_VOLUME = "normalize_volume_enabled"
-        private const val KEY_CALL_MONITOR_MODE = "call_monitor_mode_v2"
+        private const val KEY_CALL_MONITOR_MODE = "call_monitor_mode_v3"
         private const val KEY_MUTE_MONITOR_IN_CALL = "mute_monitor_in_call_v1"
         private const val KEY_ROOT_HAL_GUARD = "root_hal_guard_enabled"
         private const val KEY_KEEP_ALIVE_ENABLED = "keep_alive_service_enabled_v1"

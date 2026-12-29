@@ -1204,6 +1204,11 @@ class SoundEngine(
             engineSampleRate = activeEngine.activeSampleRate
         )
 
+        // Clear any leftover ring buffer and stale BUF telemetry from a previous clip before starting the new stream.
+        if (isRootActiveOrRecovering && activeEngine.isRunning && !isCancelledNow()) {
+            activeEngine.stopClip(_myVoiceEnabled.value)
+        }
+
         // Immediately assert uplink lock and run capture-session attachment watcher asynchronously
         // so outgoing SFX/music starts instantaneously without blocking decode on sources=[none].
         if (isElevatedActive && !isCancelledNow()) {
@@ -1335,7 +1340,17 @@ class SoundEngine(
                 var fadeInFramePos = 0
 
                 val streamingGainDb = if (prefs.normalizeVolume.value) {
-                    card.normalizedGainDb.coerceIn(-3.0f, 3.0f)
+                    val rawDb = if (kotlin.math.abs(card.normalizedGainDb) < 0.05f) {
+                        PcmLoudnessNormalizer.analyzeStreamingTrackGain(
+                            file = file,
+                            normalizeEnabled = true,
+                            fallbackGainDb = 0f,
+                            isCancelled = isCancelledNow
+                        )
+                    } else {
+                        card.normalizedGainDb
+                    }
+                    rawDb.coerceIn(PcmLoudnessNormalizer.MIN_NORM_GAIN_DB, 6.0f)
                 } else {
                     0f
                 }
@@ -1647,17 +1662,11 @@ class SoundEngine(
                         hasSamplesToSend = true
                     }
 
-                    val rawVol = prefs.volume.value
                     val volScalar = steadyVolumeScalar()
                     val elevatedUplinkActive = (activeEngine.backendType == AudioBackendType.ROOT ||
                         activeEngine.backendType == AudioBackendType.SHIZUKU) && activeEngine.isRunning
                     val audioModeNow = cachedAudioMode.get()
-                    val uplinkVolScalar = if (elevatedUplinkActive) {
-                        OutputDeviceRoutingPolicy.resolveUplinkVolumeScalar(rawVol)
-                    } else {
-                        volScalar
-                    }
-                    val uplinkGain = uplinkVolScalar * OutputDeviceRoutingPolicy.voipUplinkHeadroomScalar(
+                    val uplinkGain = volScalar * OutputDeviceRoutingPolicy.voipUplinkHeadroomScalar(
                         audioMode = audioModeNow,
                         isElevatedActive = elevatedUplinkActive
                     )
