@@ -54,7 +54,6 @@ import com.example.MainActivity
 import com.example.R
 import com.example.audio.AudioBackendType
 import com.example.audio.AudioRouteState
-import com.example.audio.CallMonitorMode
 import com.example.audio.InjectionMode
 import com.example.audio.InjectionStatus
 import com.example.data.db.SoundCardEntity
@@ -97,11 +96,9 @@ class FloatingOverlayService : Service() {
     private var closeBtnView: TextView? = null
     private var injectionBtn: TextView? = null
     private var myVoiceBtn: TextView? = null
-    private var monitorBtnView: TextView? = null
     private var stopBtnView: TextView? = null
     private var voiceStopRowView: LinearLayout? = null
     private var voiceStopGapView: View? = null
-    private var voiceStopGap2View: View? = null
     private var mergedControlRowView: LinearLayout? = null
     private var miniTtsWrapperView: LinearLayout? = null
     private var miniTtsToggleHeader: TextView? = null
@@ -153,7 +150,6 @@ class FloatingOverlayService : Service() {
     private var lastTabSignature: String = ""
     private var lastRenderedKey: String = ""
     private var lastMyVoiceState: Boolean? = null
-    private var lastCallMonitorMode: CallMonitorMode? = null
     private var lastInjectionMode: InjectionMode? = null
     private var lastEngineBadgeTag: String? = null
 
@@ -402,11 +398,9 @@ class FloatingOverlayService : Service() {
         val panel = expandedPanel ?: return
         val injBtn = injectionBtn ?: return
         val voiceBtn = myVoiceBtn ?: return
-        val hearBtn = monitorBtnView ?: return
         val stopBtn = stopBtnView ?: return
         val voiceRow = voiceStopRowView ?: return
         val voiceGap = voiceStopGapView ?: return
-        val voiceGap2 = voiceStopGap2View ?: return
         val mergedRow = mergedControlRowView ?: return
         val statusCol = statusColumnView ?: return
         val statusTv = statusLabel ?: return
@@ -417,7 +411,7 @@ class FloatingOverlayService : Service() {
 
         val compact = dims.useSingleCompactControlRow
         val ctrlPadV = if (compact) dp(3) else resources.getDimensionPixelSize(R.dimen.overlay_control_padding_v)
-        val ctrlTextSp = if (compact) 9.0f else if (dims.isCompactHeight) 10.5f else 11.5f
+        val ctrlTextSp = if (compact) 9.5f else if (dims.isCompactHeight) 11f else 12f
         val rowGapPx = if (compact) dp(2) else sectionGap
 
         headerRow.setPadding(dp(2), 0, dp(2), if (compact) dp(2) else sectionGap)
@@ -450,47 +444,36 @@ class FloatingOverlayService : Service() {
             mergedRow.visibility = View.VISIBLE
             mergedRow.setPadding(0, 0, 0, rowGapPx)
 
-            injBtn.setPadding(dp(3), ctrlPadV, dp(3), ctrlPadV)
+            injBtn.setPadding(dp(4), ctrlPadV, dp(4), ctrlPadV)
             injBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, ctrlTextSp)
             injBtn.maxLines = 1
             injBtn.ellipsize = TextUtils.TruncateAt.END
-            voiceBtn.setPadding(dp(3), ctrlPadV, dp(3), ctrlPadV)
+            voiceBtn.setPadding(dp(4), ctrlPadV, dp(4), ctrlPadV)
             voiceBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, ctrlTextSp)
             voiceBtn.maxLines = 1
             voiceBtn.ellipsize = TextUtils.TruncateAt.END
-            hearBtn.setPadding(dp(3), ctrlPadV, dp(3), ctrlPadV)
-            hearBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, ctrlTextSp)
-            hearBtn.maxLines = 1
-            hearBtn.ellipsize = TextUtils.TruncateAt.END
-            stopBtn.setPadding(dp(3), ctrlPadV, dp(3), ctrlPadV)
+            stopBtn.setPadding(dp(4), ctrlPadV, dp(4), ctrlPadV)
             stopBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, ctrlTextSp)
             stopBtn.maxLines = 1
 
             reparentIfNeeded(
                 injBtn,
                 mergedRow,
-                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.05f).apply {
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.25f).apply {
                     marginEnd = dp(3)
                 }
             )
             reparentIfNeeded(
                 voiceBtn,
                 mergedRow,
-                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.95f).apply {
-                    marginEnd = dp(3)
-                }
-            )
-            reparentIfNeeded(
-                hearBtn,
-                mergedRow,
-                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.92f).apply {
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.05f).apply {
                     marginEnd = dp(3)
                 }
             )
             reparentIfNeeded(
                 stopBtn,
                 mergedRow,
-                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.62f)
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.70f)
             )
         } else {
             statusCol.orientation = LinearLayout.VERTICAL
@@ -517,15 +500,11 @@ class FloatingOverlayService : Service() {
 
             injBtn.setPadding(dp(8), ctrlPadV, dp(8), ctrlPadV)
             injBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, ctrlTextSp)
-            voiceBtn.setPadding(dp(5), ctrlPadV, dp(5), ctrlPadV)
+            voiceBtn.setPadding(dp(8), ctrlPadV, dp(8), ctrlPadV)
             voiceBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, ctrlTextSp)
             voiceBtn.maxLines = 1
             voiceBtn.ellipsize = TextUtils.TruncateAt.END
-            hearBtn.setPadding(dp(5), ctrlPadV, dp(5), ctrlPadV)
-            hearBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, ctrlTextSp)
-            hearBtn.maxLines = 1
-            hearBtn.ellipsize = TextUtils.TruncateAt.END
-            stopBtn.setPadding(dp(5), ctrlPadV, dp(5), ctrlPadV)
+            stopBtn.setPadding(dp(8), ctrlPadV, dp(8), ctrlPadV)
             stopBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, ctrlTextSp)
             stopBtn.maxLines = 1
 
@@ -543,27 +522,17 @@ class FloatingOverlayService : Service() {
             reparentIfNeeded(
                 voiceBtn,
                 voiceRow,
-                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.15f)
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.35f)
             )
             reparentIfNeeded(
                 voiceGap,
                 voiceRow,
-                LinearLayout.LayoutParams(dp(4), dp(1))
-            )
-            reparentIfNeeded(
-                hearBtn,
-                voiceRow,
-                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.95f)
-            )
-            reparentIfNeeded(
-                voiceGap2,
-                voiceRow,
-                LinearLayout.LayoutParams(dp(4), dp(1))
+                LinearLayout.LayoutParams(dp(6), dp(1))
             )
             reparentIfNeeded(
                 stopBtn,
                 voiceRow,
-                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.70f)
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.85f)
             )
         }
 
@@ -865,11 +834,11 @@ class FloatingOverlayService : Service() {
         val voiceToggle = TextView(this).apply {
             text = "My Voice: OFF"
             gravity = Gravity.CENTER
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (dims.isCompactHeight) 10.5f else 11.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (dims.isCompactHeight) 11f else 12f)
             paint.isFakeBoldText = true
             setTextColor(Color.parseColor("#9AA4B2"))
-            setPadding(dp(5), controlPadV, dp(5), controlPadV)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.15f)
+            setPadding(dp(8), controlPadV, dp(8), controlPadV)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.35f)
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#262B33"))
                 cornerRadius = dp(12).toFloat()
@@ -884,44 +853,18 @@ class FloatingOverlayService : Service() {
         myVoiceBtn = voiceToggle
 
         val rowGap = View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(4), dp(1))
+            layoutParams = LinearLayout.LayoutParams(dp(6), dp(1))
         }
         voiceStopGapView = rowGap
-
-        val monitorToggle = TextView(this).apply {
-            text = "Hear: OFF"
-            gravity = Gravity.CENTER
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (dims.isCompactHeight) 10.5f else 11.5f)
-            paint.isFakeBoldText = true
-            setTextColor(Color.parseColor("#9AA4B2"))
-            setPadding(dp(5), controlPadV, dp(5), controlPadV)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.95f)
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#262B33"))
-                cornerRadius = dp(12).toFloat()
-                setStroke(dp(1), Color.parseColor("#333B46"))
-            }
-            attachPressScale(this, 0.95f)
-            setOnClickListener {
-                val c = (application as JrsVoiceApp).container
-                c.soundEngine.cycleCallMonitorMode()
-            }
-        }
-        monitorBtnView = monitorToggle
-
-        val rowGap2 = View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(4), dp(1))
-        }
-        voiceStopGap2View = rowGap2
 
         val stopBtn = TextView(this).apply {
             text = "STOP"
             gravity = Gravity.CENTER
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (dims.isCompactHeight) 10.5f else 11.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (dims.isCompactHeight) 11f else 12f)
             paint.isFakeBoldText = true
             setTextColor(Color.WHITE)
-            setPadding(dp(5), controlPadV, dp(5), controlPadV)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.70f)
+            setPadding(dp(8), controlPadV, dp(8), controlPadV)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.85f)
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#EF4444"))
                 cornerRadius = dp(12).toFloat()
@@ -935,8 +878,6 @@ class FloatingOverlayService : Service() {
 
         voiceStopRow.addView(voiceToggle)
         voiceStopRow.addView(rowGap)
-        voiceStopRow.addView(monitorToggle)
-        voiceStopRow.addView(rowGap2)
         voiceStopRow.addView(stopBtn)
 
         // Horizontally scrollable Tab Bar: Pinned, All Sounds, and live Room v4 Custom Folders
@@ -1264,8 +1205,7 @@ class FloatingOverlayService : Service() {
             engine.myVoiceEnabled,
             engine.routeState,
             engine.injectionStatus,
-            engine.activeEngineType,
-            engine.callMonitorMode
+            engine.activeEngineType
         ) { values: Array<Any?> ->
             OverlayEngineData(
                 playingId = values[0] as Long?,
@@ -1273,8 +1213,7 @@ class FloatingOverlayService : Service() {
                 myVoice = values[2] as Boolean,
                 routeState = values[3] as AudioRouteState,
                 injectionStatus = values[4] as InjectionStatus,
-                activeEngineType = values[5] as AudioBackendType,
-                callMonitorMode = values[6] as CallMonitorMode
+                activeEngineType = values[5] as AudioBackendType
             )
         }
 
@@ -1299,8 +1238,7 @@ class FloatingOverlayService : Service() {
                     snap.eng.playingTitle,
                     snap.eng.myVoice,
                     snap.eng.injectionStatus,
-                    snap.eng.activeEngineType,
-                    snap.eng.callMonitorMode
+                    snap.eng.activeEngineType
                 )
                 renderTabStrip(forceUpdate = false)
                 renderSoundGrid(animateSwap = false)
@@ -1321,8 +1259,7 @@ class FloatingOverlayService : Service() {
         val myVoice: Boolean,
         val routeState: AudioRouteState,
         val injectionStatus: InjectionStatus,
-        val activeEngineType: AudioBackendType,
-        val callMonitorMode: CallMonitorMode
+        val activeEngineType: AudioBackendType
     )
 
     private data class OverlaySnapshot(
@@ -1335,15 +1272,13 @@ class FloatingOverlayService : Service() {
         playingTitle: String?,
         myVoice: Boolean,
         injectionStatus: InjectionStatus,
-        activeEngineType: AudioBackendType,
-        callMonitorMode: CallMonitorMode
+        activeEngineType: AudioBackendType
     ) {
         val bubble = bubbleView
         val statusTv = statusLabel
         val badgeTv = engineBadgeLabel
         val injBtn = injectionBtn
         val voiceBtn = myVoiceBtn
-        val hearBtn = monitorBtnView
 
         val engineBadge = OverlaySizingPolicy.resolveEngineBadge(
             activeBackendType = activeEngineType,
@@ -1508,50 +1443,6 @@ class FloatingOverlayService : Service() {
                     setColor(targetBg)
                     cornerRadius = dp(12).toFloat()
                     setStroke(dp(1), targetStroke)
-                }
-            }
-        }
-
-        if (hearBtn != null) {
-            val prevMode = lastCallMonitorMode
-            lastCallMonitorMode = callMonitorMode
-            hearBtn.text = callMonitorMode.overlayShortLabel
-
-            fun hearBg(mode: CallMonitorMode): Int = when (mode) {
-                CallMonitorMode.MUTE -> Color.parseColor("#262B33")
-                CallMonitorMode.LOW -> Color.parseColor("#3B2F13")
-                CallMonitorMode.FULL -> Color.parseColor("#10B981")
-            }
-
-            fun hearStroke(mode: CallMonitorMode): Int = when (mode) {
-                CallMonitorMode.MUTE -> Color.parseColor("#333B46")
-                CallMonitorMode.LOW -> Color.parseColor("#F59E0B")
-                CallMonitorMode.FULL -> Color.parseColor("#34D399")
-            }
-
-            fun hearText(mode: CallMonitorMode): Int = when (mode) {
-                CallMonitorMode.MUTE -> Color.parseColor("#9AA4B2")
-                CallMonitorMode.LOW -> Color.parseColor("#FBBF24")
-                CallMonitorMode.FULL -> Color.parseColor("#051A12")
-            }
-
-            if (prevMode != null && prevMode != callMonitorMode) {
-                animateButtonColors(
-                    hearBtn,
-                    hearBg(prevMode),
-                    hearBg(callMonitorMode),
-                    hearStroke(prevMode),
-                    hearStroke(callMonitorMode),
-                    hearText(prevMode),
-                    hearText(callMonitorMode),
-                    dp(12).toFloat()
-                )
-            } else {
-                hearBtn.setTextColor(hearText(callMonitorMode))
-                hearBtn.background = GradientDrawable().apply {
-                    setColor(hearBg(callMonitorMode))
-                    cornerRadius = dp(12).toFloat()
-                    setStroke(dp(1), hearStroke(callMonitorMode))
                 }
             }
         }
