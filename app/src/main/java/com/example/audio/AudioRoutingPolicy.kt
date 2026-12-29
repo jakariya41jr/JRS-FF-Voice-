@@ -518,6 +518,15 @@ object OutputDeviceRoutingPolicy {
         @Suppress("UNUSED_PARAMETER") isElevatedActive: Boolean
     ): Float = 1.0f
 
+    /**
+     * Maps the user's [0f, 1f] soundboard volume slider onto the elevated virtual-mic uplink.
+     * Uses linear scaling so default 85% keeps strong game/VoIP presence (preserving quiet music
+     * passages above GVoice VAD thresholds) while 0% mutes cleanly.
+     */
+    fun resolveUplinkVolumeScalar(sliderVolume: Float): Float {
+        return sliderVolume.coerceIn(0f, 1f)
+    }
+
     fun monitorBufferBytes(
         minBufferBytes: Int,
         prebufferFrames: Int,

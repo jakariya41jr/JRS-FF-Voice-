@@ -1013,11 +1013,7 @@ fun SettingsScreen(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        val effectiveMode = if (!muteMonitorInCall && callMonitorMode == CallMonitorMode.MUTE) {
-                            CallMonitorMode.FULL
-                        } else {
-                            callMonitorMode
-                        }
+                        val effectiveMode = callMonitorMode
                         listOf(
                             Triple(CallMonitorMode.MUTE, "Mute", "Best Call"),
                             Triple(CallMonitorMode.LOW, "Low 22%", "Soft Hear"),
@@ -1042,7 +1038,6 @@ fun SettingsScreen(
                                     .clip(RoundedCornerShape(12.dp))
                                     .clickable {
                                         onCallMonitorModeChange(option)
-                                        onMuteMonitorInCallChange(option == CallMonitorMode.MUTE)
                                     }
                                     .testTag("settings_call_monitor_${option.storageKey}")
                             ) {

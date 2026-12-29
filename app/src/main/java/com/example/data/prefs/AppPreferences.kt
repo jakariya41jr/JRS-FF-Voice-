@@ -50,15 +50,15 @@ class AppPreferences(context: Context) {
         if (!storedMode.isNullOrBlank()) {
             return CallMonitorMode.fromKey(storedMode)
         }
-        return if (prefs.contains(KEY_MUTE_MONITOR_IN_CALL)) {
-            if (prefs.getBoolean(KEY_MUTE_MONITOR_IN_CALL, false)) {
-                CallMonitorMode.MUTE
-            } else {
-                CallMonitorMode.FULL
-            }
+        val migrated = if (prefs.contains(KEY_MUTE_MONITOR_IN_CALL) &&
+            prefs.getBoolean(KEY_MUTE_MONITOR_IN_CALL, false)
+        ) {
+            CallMonitorMode.MUTE
         } else {
             CallMonitorMode.LOW
         }
+        prefs.edit().putString(KEY_CALL_MONITOR_MODE, migrated.storageKey).apply()
+        return migrated
     }
 
     private val _rootHalGuard = MutableStateFlow(prefs.getBoolean(KEY_ROOT_HAL_GUARD, true))
@@ -142,7 +142,7 @@ class AppPreferences(context: Context) {
     }
 
     fun setMuteMonitorInCall(enabled: Boolean) {
-        setCallMonitorMode(if (enabled) CallMonitorMode.MUTE else CallMonitorMode.FULL)
+        setCallMonitorMode(if (enabled) CallMonitorMode.MUTE else CallMonitorMode.LOW)
     }
 
     fun setRootHalGuard(enabled: Boolean) {

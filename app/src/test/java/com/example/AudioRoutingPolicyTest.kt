@@ -740,6 +740,10 @@ class AudioRoutingPolicyTest {
             ),
             1e-5f
         )
+
+        assertEquals(0f, OutputDeviceRoutingPolicy.resolveUplinkVolumeScalar(-0.2f), 1e-5f)
+        assertEquals(0.85f, OutputDeviceRoutingPolicy.resolveUplinkVolumeScalar(0.85f), 1e-5f)
+        assertEquals(1.0f, OutputDeviceRoutingPolicy.resolveUplinkVolumeScalar(1.5f), 1e-5f)
     }
 }
 

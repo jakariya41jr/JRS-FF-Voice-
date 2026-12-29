@@ -139,6 +139,12 @@ class SoundEngine(
     private var lastObservedCaptureSources: String = ""
 
     @Volatile
+    private var lastAppliedMicBlock: Boolean? = null
+
+    @Volatile
+    private var lastMicMixApplyMs: Long = 0L
+
+    @Volatile
     private var activeTrack: AudioTrack? = null
 
     @Volatile
@@ -275,7 +281,10 @@ class SoundEngine(
                         setActiveEngine(rootEngine)
                         rootEngine.updateMyVoice(_myVoiceEnabled.value)
                         withContext(Dispatchers.IO) {
-                            rootChecker.applyMicBlockState(blockMic = !_myVoiceEnabled.value)
+                            val block = !_myVoiceEnabled.value
+                            rootChecker.applyMicBlockState(blockMic = block)
+                            lastAppliedMicBlock = block
+                            lastMicMixApplyMs = System.currentTimeMillis()
                         }
                         runCatching { audioManager.isMicrophoneMute = false }
                         registerRootUplinkLockCallbacks()
@@ -616,7 +625,10 @@ class SoundEngine(
                     setActiveEngine(rootEngine)
                     rootEngine.updateMyVoice(_myVoiceEnabled.value)
                     withContext(Dispatchers.IO) {
-                        rootChecker.applyMicBlockState(blockMic = !_myVoiceEnabled.value)
+                        val block = !_myVoiceEnabled.value
+                        rootChecker.applyMicBlockState(blockMic = block)
+                        lastAppliedMicBlock = block
+                        lastMicMixApplyMs = System.currentTimeMillis()
                     }
                     try {
                         audioManager.isMicrophoneMute = false
@@ -752,6 +764,7 @@ class SoundEngine(
         engineScope.launch(Dispatchers.IO) {
             when (prevBackend) {
                 AudioBackendType.ROOT -> {
+                    lastAppliedMicBlock = null
                     rootEngine.resetStaleState()
                     stopLoopbackProcessOnly()
                     rootChecker.restoreHardwareMicCleanly()
@@ -825,7 +838,7 @@ class SoundEngine(
     }
 
     fun setMuteMonitorInCall(enabled: Boolean) {
-        setCallMonitorMode(if (enabled) CallMonitorMode.MUTE else CallMonitorMode.FULL)
+        setCallMonitorMode(if (enabled) CallMonitorMode.MUTE else CallMonitorMode.LOW)
     }
 
     /**
@@ -850,9 +863,13 @@ class SoundEngine(
                 activeEngine.updateMyVoice(desired)
                 if (desired && activeEngine.backendType == AudioBackendType.ROOT && activeEngine.isRunning) {
                     rootChecker.applyMicBlockState(blockMic = false)
+                    lastAppliedMicBlock = false
+                    lastMicMixApplyMs = System.currentTimeMillis()
                 }
                 if (!desired && activeEngine.backendType == AudioBackendType.ROOT && activeEngine.isRunning) {
                     rootChecker.applyMicBlockState(blockMic = true)
+                    lastAppliedMicBlock = true
+                    lastMicMixApplyMs = System.currentTimeMillis()
                     // Allow immediate AudioRecord.stop()+release() on Root side to settle before snapshot verification.
                     delay(65L)
                 }
@@ -1454,18 +1471,30 @@ class SoundEngine(
             return false
         }
 
-        // Wait for pre-buffer cushion (480ms for streaming songs, 160ms for short clips) before starting sink.
+        // Wait for pre-buffer cushion (840ms for streaming songs, 160ms for short clips) before starting sink.
         val prebufferMs = if (expectedPreDecode) {
             ClipPcmFormatter.PREBUFFER_DURATION_MS
         } else {
             ClipPcmFormatter.STREAM_PREBUFFER_DURATION_MS
         }
-        val prebufferWaitTimeoutMs = if (expectedPreDecode) 450L else 1200L
+        val prebufferWaitTimeoutMs = if (expectedPreDecode) 450L else 1800L
         val prebufferSamples = ClipPcmFormatter.durationSamples(
             resolvedRate,
             resolvedChannels,
             prebufferMs
         )
+        val prefillPrimeSamples = if (expectedPreDecode) {
+            prebufferSamples
+        } else {
+            minOf(
+                prebufferSamples,
+                ClipPcmFormatter.durationSamples(
+                    resolvedRate,
+                    resolvedChannels,
+                    RootUplinkFlowPolicy.STREAM_INITIAL_PRIME_MS
+                )
+            )
+        }
         ring.waitForPrebufferOrEos(prebufferSamples, timeoutMs = prebufferWaitTimeoutMs, isCancelled = isCancelledNow)
         if (isCancelledNow()) {
             ring.wakeAll()
@@ -1542,10 +1571,14 @@ class SoundEngine(
         // applies UnderrunGuardrail fade recovery, and feeds Root uplink without blocking on UI or My Voice.
         var totalWrittenFrames = 0L
         var totalConsumedSamples = 0L
+        var totalPumpedSamples = 0L
         val expectedTotalSamples = ((totalDurMs * resolvedRate.toLong() * resolvedChannels.toLong()) / 1000L)
             .coerceAtLeast(frameSamples.toLong())
 
         val mixerFrame = ShortArray(frameSamples)
+        val uplinkFrame = ShortArray(frameSamples)
+        val uplinkConditioner = VoipMusicUplinkConditioner(sampleRate = resolvedRate)
+        var wasInVoipConditioning = false
         val monitorStereoFrame = if (OutputDeviceRoutingPolicy.shouldUseStereoMonitor(resolvedChannels)) {
             ShortArray(framesPerChunk * monitorChannels)
         } else {
@@ -1578,6 +1611,7 @@ class SoundEngine(
                     if (read == frameSamples) {
                         guardrail.onValidSamples(mixerFrame, read)
                         totalConsumedSamples += read
+                        totalPumpedSamples += frameSamples
                         hasSamplesToSend = true
                     } else if (read > 0) {
                         guardrail.fillUnderrunFade(
@@ -1587,6 +1621,7 @@ class SoundEngine(
                             countAsUnderrun = !isEos
                         )
                         totalConsumedSamples += read
+                        totalPumpedSamples += frameSamples
                         hasSamplesToSend = true
                         if (isEos && ring.availableSamples == 0) dryAfterEos = true
                     } else if (isEos && ring.availableSamples == 0) {
@@ -1601,6 +1636,7 @@ class SoundEngine(
                             dryAfterEos = true
                             break
                         }
+                        totalPumpedSamples += frameSamples
                         hasSamplesToSend = true
                     } else {
                         // Brief underrun mid-clip/music: smooth 32ms decay instead of hard frame drop.
@@ -1610,19 +1646,43 @@ class SoundEngine(
                             totalSamples = frameSamples,
                             countAsUnderrun = true
                         )
+                        totalPumpedSamples += frameSamples
                         hasSamplesToSend = true
                     }
 
+                    val rawVol = prefs.volume.value
                     val volScalar = steadyVolumeScalar()
                     val elevatedUplinkActive = (activeEngine.backendType == AudioBackendType.ROOT ||
                         activeEngine.backendType == AudioBackendType.SHIZUKU) && activeEngine.isRunning
-                    val uplinkGain = volScalar * OutputDeviceRoutingPolicy.voipUplinkHeadroomScalar(
-                        audioMode = cachedAudioMode.get(),
+                    val audioModeNow = cachedAudioMode.get()
+                    val uplinkVolScalar = if (elevatedUplinkActive) {
+                        OutputDeviceRoutingPolicy.resolveUplinkVolumeScalar(rawVol)
+                    } else {
+                        volScalar
+                    }
+                    val uplinkGain = uplinkVolScalar * OutputDeviceRoutingPolicy.voipUplinkHeadroomScalar(
+                        audioMode = audioModeNow,
                         isElevatedActive = elevatedUplinkActive
                     )
                     if (hasSamplesToSend) {
+                        val inVoipOrGame = elevatedUplinkActive && (
+                            audioModeNow == AudioManager.MODE_IN_COMMUNICATION ||
+                                audioModeNow == AudioManager.MODE_IN_CALL
+                            )
+                        val uplinkSamplesToSend = if (inVoipOrGame) {
+                            if (!wasInVoipConditioning) {
+                                uplinkConditioner.reset()
+                                wasInVoipConditioning = true
+                            }
+                            System.arraycopy(mixerFrame, 0, uplinkFrame, 0, frameSamples)
+                            uplinkConditioner.processFrameInPlace(uplinkFrame, frameSamples)
+                            uplinkFrame
+                        } else {
+                            wasInVoipConditioning = false
+                            mixerFrame
+                        }
                         sendFrameToActiveUplink(
-                            frame = mixerFrame,
+                            frame = uplinkSamplesToSend,
                             sampleCount = frameSamples,
                             srcSampleRate = resolvedRate,
                             srcChannels = resolvedChannels,
@@ -1633,7 +1693,7 @@ class SoundEngine(
                         if (track != null) {
                             try {
                                 val liveMonitorMult = OutputDeviceRoutingPolicy.resolveCallMonitorGain(
-                                    audioMode = cachedAudioMode.get(),
+                                    audioMode = audioModeNow,
                                     isElevatedInjectionActive = elevatedUplinkActive,
                                     mode = prefs.callMonitorMode.value,
                                     hasExternalHeadset = cachedHasHeadset.get()
@@ -1676,21 +1736,26 @@ class SoundEngine(
                             .coerceIn(0f, 1f)
                     }
 
-                        // Prime elevated uplink with initial pre-buffer cushion, then lock pacing via Root buffer telemetry.
+                        // Prime elevated uplink with initial 260ms cushion (leaving ~580ms in host ring),
+                        // then lock pacing via synchronized Root buffer telemetry. Never zero-sleep on underruns.
                         if (elevatedUplinkActive || track == null) {
-                            if (totalConsumedSamples <= prebufferSamples.toLong()) {
+                            if (read == frameSamples && totalPumpedSamples <= prefillPrimeSamples.toLong()) {
                                 nextFrameDeadlineNs = System.nanoTime()
                             } else {
                                 var targetSleepMs = frameMs
-                                if (activeEngine.backendType == AudioBackendType.ROOT && activeEngine.isRunning) {
+                                if (read == frameSamples &&
+                                    activeEngine.backendType == AudioBackendType.ROOT &&
+                                    activeEngine.isRunning
+                                ) {
                                     val nowWallMs = System.currentTimeMillis()
-                                    val reportMs = injectorClient.lastRemoteBufferReportMs
+                                    val remoteSnap = injectorClient.snapshotRemoteBuffer()
+                                    val reportMs = remoteSnap.lastReportMs
                                     val hasFreshReport = reportMs > 0L &&
                                         (nowWallMs - reportMs) <= RootUplinkFlowPolicy.REPORT_STALE_TIMEOUT_MS
                                     if (hasFreshReport) {
                                         val effectiveRemoteMs = RootUplinkFlowPolicy.effectiveRemoteBufferMs(
-                                            reportedBufferSamples = injectorClient.remoteBufferSamples,
-                                            samplesSentSinceReport = injectorClient.getSamplesSentSinceReport(),
+                                            reportedBufferSamples = remoteSnap.reportedSamples,
+                                            samplesSentSinceReport = remoteSnap.samplesSentSinceReport,
                                             sampleRate = injectorClient.activeSampleRate,
                                             elapsedSinceReportMs = nowWallMs - reportMs
                                         )
@@ -2730,9 +2795,17 @@ class SoundEngine(
                 voice
             } ?: return@launch
 
-            // Keep potentially slow su/tinymix shell calls outside routeConfigMutex so rapid
-            // My Voice toggles and clip starts are never stalled during app transitions.
-            rootChecker.applyMicBlockState(blockMic = !desiredVoice)
+            // Avoid spawning repeated su/tinymix subprocesses during live gameplay/calls when mic block state is unchanged.
+            val desiredBlock = !desiredVoice
+            val applyNow = System.currentTimeMillis()
+            if (lastAppliedMicBlock != desiredBlock ||
+                trigger.startsWith("audio_mode_") ||
+                (sourcesChanged && (applyNow - lastMicMixApplyMs) >= 1500L)
+            ) {
+                rootChecker.applyMicBlockState(blockMic = desiredBlock)
+                lastAppliedMicBlock = desiredBlock
+                lastMicMixApplyMs = applyNow
+            }
             if (sourcesChanged) {
                 logActiveRoutingSnapshot(trigger)
             }
