@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.JrsVoiceApp
+import com.example.audio.CallMonitorMode
 import com.example.auth.AuthSession
 import com.example.auth.DynamicLinkResolver
 import com.example.auth.DynamicLinks
@@ -115,6 +116,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val isOverlayRunning = soundEngine.isOverlayRunning
     val volume: StateFlow<Float> = prefs.volume
     val normalizeVolume: StateFlow<Boolean> = prefs.normalizeVolume
+    val callMonitorMode: StateFlow<CallMonitorMode> = prefs.callMonitorMode
     val muteMonitorInCall: StateFlow<Boolean> = prefs.muteMonitorInCall
     val rootHalGuard: StateFlow<Boolean> = prefs.rootHalGuard
 
@@ -618,6 +620,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setNormalizeVolume(enabled: Boolean) {
         soundEngine.setNormalizeVolume(enabled)
+    }
+
+    fun setCallMonitorMode(mode: CallMonitorMode) {
+        soundEngine.setCallMonitorMode(mode)
     }
 
     fun setMuteMonitorInCall(enabled: Boolean) {

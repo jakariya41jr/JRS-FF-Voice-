@@ -79,6 +79,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.BuildConfig
+import com.example.audio.CallMonitorMode
 import com.example.audio.InjectionMode
 import com.example.audio.InjectionStatus
 import com.example.auth.AuthSession
@@ -137,6 +138,7 @@ fun SettingsScreen(
     diagnosticEntries: List<DiagnosticLogEntry> = emptyList(),
     rootHalGuard: Boolean,
     normalizeVolume: Boolean,
+    callMonitorMode: CallMonitorMode = CallMonitorMode.MUTE,
     muteMonitorInCall: Boolean = true,
     totalCardCount: Int,
     isPackBusy: Boolean,
@@ -168,6 +170,7 @@ fun SettingsScreen(
     onClearDiagnosticLogs: () -> Unit = {},
     onRootHalGuardChange: (Boolean) -> Unit,
     onNormalizeVolumeChange: (Boolean) -> Unit,
+    onCallMonitorModeChange: (CallMonitorMode) -> Unit = {},
     onMuteMonitorInCallChange: (Boolean) -> Unit = {},
     onExportVoicePackClick: () -> Unit,
     onImportVoicePackClick: () -> Unit,
@@ -993,34 +996,78 @@ fun SettingsScreen(
                     )
                 }
                 Spacer(modifier = Modifier.height(14.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Call Echo Guard",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = Color.White
-                        )
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Text(
-                            text = "Mutes local speaker preview during live calls & games so echo cancellation cannot chop your song or clip (voice notes & previews stay loud)",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MutedText
-                        )
-                    }
-                    Spacer(modifier = Modifier.width(12.dp))
-                    Switch(
-                        checked = muteMonitorInCall,
-                        onCheckedChange = onMuteMonitorInCallChange,
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = Color(0xFF051A12),
-                            checkedTrackColor = EmeraldActive
-                        ),
-                        modifier = Modifier.testTag("settings_call_echo_guard_switch")
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        text = "Call Speaker Monitor (Hear in Calls / Games)",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = Color.White
                     )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = "Earphones/Bluetooth always play clearly. On phone speaker during live calls, Mute gives cleanest remote quality, Low lets you hear softly, or Full (1 tap on the floating Hear button).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MutedText
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        val effectiveMode = if (!muteMonitorInCall && callMonitorMode == CallMonitorMode.MUTE) {
+                            CallMonitorMode.FULL
+                        } else {
+                            callMonitorMode
+                        }
+                        listOf(
+                            Triple(CallMonitorMode.MUTE, "Mute", "Best Call"),
+                            Triple(CallMonitorMode.LOW, "Low 22%", "Soft Hear"),
+                            Triple(CallMonitorMode.FULL, "Full", "100% Hear")
+                        ).forEach { (option, title, sub) ->
+                            val selected = effectiveMode == option
+                            val accent = when (option) {
+                                CallMonitorMode.MUTE -> EmeraldActive
+                                CallMonitorMode.LOW -> AmberHighlight
+                                CallMonitorMode.FULL -> CyanVoice
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (selected) accent.copy(alpha = 0.16f) else MutedSurface,
+                                border = BorderStroke(
+                                    width = if (selected) 1.5.dp else 1.dp,
+                                    color = if (selected) accent else MutedBorder
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 52.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable {
+                                        onCallMonitorModeChange(option)
+                                        onMuteMonitorInCallChange(option == CallMonitorMode.MUTE)
+                                    }
+                                    .testTag("settings_call_monitor_${option.storageKey}")
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 8.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.Center
+                                ) {
+                                    Text(
+                                        text = title,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (selected) accent else Color.White,
+                                        maxLines = 1
+                                    )
+                                    Text(
+                                        text = sub,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (selected) accent.copy(alpha = 0.9f) else MutedText,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
 

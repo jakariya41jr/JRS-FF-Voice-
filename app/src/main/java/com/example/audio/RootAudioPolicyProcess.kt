@@ -95,25 +95,49 @@ object RootAudioPolicyProcess {
 
         @Synchronized
         fun push(samples: ShortArray, sampleCount: Int) {
-            for (i in 0 until sampleCount) {
-                if (count == capacity) {
-                    // Drop oldest sample to keep latency bounded
-                    head = (head + 1) % capacity
-                    count--
+            val safeCount = sampleCount.coerceIn(0, samples.size)
+            if (safeCount <= 0 || capacity <= 0) return
+            val srcOffset: Int
+            val toWrite: Int
+            if (safeCount >= capacity) {
+                // Keep only the latest `capacity` samples to bound latency cleanly
+                head = 0
+                tail = 0
+                count = 0
+                srcOffset = safeCount - capacity
+                toWrite = capacity
+            } else {
+                srcOffset = 0
+                toWrite = safeCount
+                val free = capacity - count
+                if (toWrite > free) {
+                    val drop = toWrite - free
+                    head = (head + drop) % capacity
+                    count -= drop
                 }
-                buffer[tail] = samples[i]
-                tail = (tail + 1) % capacity
-                count++
             }
+            val firstPart = minOf(toWrite, capacity - tail)
+            System.arraycopy(samples, srcOffset, buffer, tail, firstPart)
+            val secondPart = toWrite - firstPart
+            if (secondPart > 0) {
+                System.arraycopy(samples, srcOffset + firstPart, buffer, 0, secondPart)
+            }
+            tail = (tail + toWrite) % capacity
+            count += toWrite
         }
 
         @Synchronized
         fun popInto(dest: ShortArray, requested: Int): Int {
-            val toRead = minOf(requested, count)
-            for (i in 0 until toRead) {
-                dest[i] = buffer[head]
-                head = (head + 1) % capacity
+            val safeReq = requested.coerceIn(0, dest.size)
+            val toRead = minOf(safeReq, count)
+            if (toRead <= 0) return 0
+            val firstPart = minOf(toRead, capacity - head)
+            System.arraycopy(buffer, head, dest, 0, firstPart)
+            val secondPart = toRead - firstPart
+            if (secondPart > 0) {
+                System.arraycopy(buffer, 0, dest, firstPart, secondPart)
             }
+            head = (head + toRead) % capacity
             count -= toRead
             return toRead
         }

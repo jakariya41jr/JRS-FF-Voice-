@@ -2,6 +2,7 @@ package com.example.data.prefs
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.example.audio.CallMonitorMode
 import com.example.auth.DynamicLinkParser
 import com.example.auth.DynamicLinks
 import com.example.data.repository.FolderTabOrderHelper
@@ -38,8 +39,27 @@ class AppPreferences(context: Context) {
     private val _normalizeVolume = MutableStateFlow(prefs.getBoolean(KEY_NORMALIZE_VOLUME, true))
     val normalizeVolume: StateFlow<Boolean> = _normalizeVolume.asStateFlow()
 
-    private val _muteMonitorInCall = MutableStateFlow(prefs.getBoolean(KEY_MUTE_MONITOR_IN_CALL, true))
+    private val _callMonitorMode = MutableStateFlow(loadInitialCallMonitorMode())
+    val callMonitorMode: StateFlow<CallMonitorMode> = _callMonitorMode.asStateFlow()
+
+    private val _muteMonitorInCall = MutableStateFlow(_callMonitorMode.value == CallMonitorMode.MUTE)
     val muteMonitorInCall: StateFlow<Boolean> = _muteMonitorInCall.asStateFlow()
+
+    private fun loadInitialCallMonitorMode(): CallMonitorMode {
+        val storedMode = prefs.getString(KEY_CALL_MONITOR_MODE, null)
+        if (!storedMode.isNullOrBlank()) {
+            return CallMonitorMode.fromKey(storedMode)
+        }
+        return if (prefs.contains(KEY_MUTE_MONITOR_IN_CALL)) {
+            if (prefs.getBoolean(KEY_MUTE_MONITOR_IN_CALL, true)) {
+                CallMonitorMode.MUTE
+            } else {
+                CallMonitorMode.FULL
+            }
+        } else {
+            CallMonitorMode.MUTE
+        }
+    }
 
     private val _rootHalGuard = MutableStateFlow(prefs.getBoolean(KEY_ROOT_HAL_GUARD, true))
     val rootHalGuard: StateFlow<Boolean> = _rootHalGuard.asStateFlow()
@@ -105,9 +125,24 @@ class AppPreferences(context: Context) {
         _normalizeVolume.value = enabled
     }
 
+    fun setCallMonitorMode(mode: CallMonitorMode) {
+        val isMute = mode == CallMonitorMode.MUTE
+        prefs.edit()
+            .putString(KEY_CALL_MONITOR_MODE, mode.storageKey)
+            .putBoolean(KEY_MUTE_MONITOR_IN_CALL, isMute)
+            .apply()
+        _callMonitorMode.value = mode
+        _muteMonitorInCall.value = isMute
+    }
+
+    fun cycleCallMonitorMode(): CallMonitorMode {
+        val next = _callMonitorMode.value.next()
+        setCallMonitorMode(next)
+        return next
+    }
+
     fun setMuteMonitorInCall(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_MUTE_MONITOR_IN_CALL, enabled).apply()
-        _muteMonitorInCall.value = enabled
+        setCallMonitorMode(if (enabled) CallMonitorMode.MUTE else CallMonitorMode.FULL)
     }
 
     fun setRootHalGuard(enabled: Boolean) {
@@ -212,6 +247,7 @@ class AppPreferences(context: Context) {
     companion object {
         private const val KEY_VOLUME = "soundboard_volume"
         private const val KEY_NORMALIZE_VOLUME = "normalize_volume_enabled"
+        private const val KEY_CALL_MONITOR_MODE = "call_monitor_mode_v1"
         private const val KEY_MUTE_MONITOR_IN_CALL = "mute_monitor_in_call_v1"
         private const val KEY_ROOT_HAL_GUARD = "root_hal_guard_enabled"
         private const val KEY_KEEP_ALIVE_ENABLED = "keep_alive_service_enabled_v1"

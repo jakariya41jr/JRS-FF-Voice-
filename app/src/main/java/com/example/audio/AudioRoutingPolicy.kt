@@ -390,6 +390,50 @@ object AudioserverVerifyParser {
 }
 
 /**
+ * User-selectable local speaker preview behavior during live VoIP calls (Messenger/WhatsApp/IMO)
+ * and in-game voice chat (Free Fire) while Root/Shizuku injection is active.
+ * Wired/USB/Bluetooth headsets always stay unmuted automatically regardless of speaker mode.
+ */
+enum class CallMonitorMode(
+    val storageKey: String,
+    val label: String,
+    val overlayShortLabel: String,
+    val gainMultiplier: Float
+) {
+    MUTE(
+        storageKey = "mute",
+        label = "Mute Speaker (Best Call Clarity)",
+        overlayShortLabel = "Hear: OFF",
+        gainMultiplier = 0f
+    ),
+    LOW(
+        storageKey = "low",
+        label = "Soft Preview (22%)",
+        overlayShortLabel = "Hear: LOW",
+        gainMultiplier = 0.22f
+    ),
+    FULL(
+        storageKey = "full",
+        label = "Full Speaker (100%)",
+        overlayShortLabel = "Hear: FULL",
+        gainMultiplier = 1.0f
+    );
+
+    fun next(): CallMonitorMode = when (this) {
+        MUTE -> LOW
+        LOW -> FULL
+        FULL -> MUTE
+    }
+
+    companion object {
+        fun fromKey(raw: String?): CallMonitorMode {
+            val clean = raw?.trim()?.lowercase().orEmpty()
+            return entries.firstOrNull { it.storageKey == clean } ?: MUTE
+        }
+    }
+}
+
+/**
  * Pure-Kotlin local monitor output routing policy so soundboard/music preview never gets trapped
  * in the earpiece during MODE_IN_COMMUNICATION while respecting wired/USB/Bluetooth headsets
  * and active cellular SIM calls.
@@ -420,25 +464,41 @@ object OutputDeviceRoutingPolicy {
         TYPE_BLE_SPEAKER
     )
 
+    fun hasExternalHeadset(connectedOutputTypes: IntArray): Boolean {
+        return connectedOutputTypes.any { it in externalOutputTypes }
+    }
+
     fun shouldPinToBuiltInSpeaker(
         audioMode: Int,
         connectedOutputTypes: IntArray
     ): Boolean {
         if (audioMode == RootSessionRecoveryPolicy.AUDIO_MODE_IN_CALL) return false
-        if (connectedOutputTypes.any { it in externalOutputTypes }) return false
+        if (hasExternalHeadset(connectedOutputTypes)) return false
         return connectedOutputTypes.any { it == TYPE_BUILTIN_SPEAKER }
     }
 
     fun shouldUseStereoMonitor(sourceChannels: Int): Boolean = sourceChannels <= 1
 
     /**
-     * Prevents Acoustic Echo Cancellation (AEC) self-cancellation during direct VoIP calls
-     * (Messenger/WhatsApp/IMO) and game voice chat (Free Fire): when Root/Shizuku injection is
-     * actively feeding the virtual mic, playing the identical clip/song on the local speaker
-     * creates a 100%-correlated echo reference that AEC subtracts and chops into short bursts.
-     * Always keeps local speaker playback active outside calls (MODE_NORMAL, voice notes, previews)
-     * and when injection is OFF (Speaker Mode).
+     * Resolves the local monitor gain multiplier in [0f, 1f]:
+     * - Outside active calls (`MODE_NORMAL`, `MODE_RINGTONE`) or when Injection is OFF -> `1.0f`.
+     * - Whenever any wired, USB, or Bluetooth headset is connected -> `1.0f` (no speaker-to-mic AEC coupling).
+     * - During live VoIP/game calls (`MODE_IN_COMMUNICATION` / `MODE_IN_CALL`) on speaker -> user's [CallMonitorMode].
      */
+    fun resolveCallMonitorGain(
+        audioMode: Int,
+        isElevatedInjectionActive: Boolean,
+        mode: CallMonitorMode,
+        hasExternalHeadset: Boolean
+    ): Float {
+        if (!isElevatedInjectionActive) return 1.0f
+        val inActiveCall = audioMode == RootSessionRecoveryPolicy.AUDIO_MODE_IN_COMMUNICATION ||
+            audioMode == RootSessionRecoveryPolicy.AUDIO_MODE_IN_CALL
+        if (!inActiveCall) return 1.0f
+        if (hasExternalHeadset) return 1.0f
+        return mode.gainMultiplier.coerceIn(0f, 1f)
+    }
+
     fun shouldMuteLocalMonitorInCall(
         audioMode: Int,
         isElevatedInjectionActive: Boolean,
@@ -447,6 +507,25 @@ object OutputDeviceRoutingPolicy {
         if (!muteInCallEnabled || !isElevatedInjectionActive) return false
         return audioMode == RootSessionRecoveryPolicy.AUDIO_MODE_IN_COMMUNICATION ||
             audioMode == RootSessionRecoveryPolicy.AUDIO_MODE_IN_CALL
+    }
+
+    /**
+     * Applies a gentle -2.0 dB VoIP AGC headroom trim during live calls / in-game VC when
+     * elevated injection is active so Messenger / Free Fire / WhatsApp call AGC never pushes
+     * full-scale music/clips into saturation or pumping, while keeping voice notes at full level.
+     */
+    fun voipUplinkHeadroomScalar(
+        audioMode: Int,
+        isElevatedActive: Boolean
+    ): Float {
+        if (!isElevatedActive) return 1.0f
+        return if (audioMode == RootSessionRecoveryPolicy.AUDIO_MODE_IN_COMMUNICATION ||
+            audioMode == RootSessionRecoveryPolicy.AUDIO_MODE_IN_CALL
+        ) {
+            0.794328f // -2.0 dB headroom for VoIP/Opus/game-VC AGC
+        } else {
+            1.0f
+        }
     }
 
     fun monitorBufferBytes(

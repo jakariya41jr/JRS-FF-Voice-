@@ -81,11 +81,12 @@ object PcmLimiterMath {
     fun applySteadyGainAndLimit(
         samples: ShortArray,
         sampleCount: Int,
-        linearGain: Float
+        linearGain: Float,
+        threshold: Float = 0.85f
     ) {
         for (i in 0 until sampleCount) {
             val normalized = (samples[i].toFloat() / 32768f) * linearGain
-            val limited = softLimitNormalized(normalized, threshold = 0.85f)
+            val limited = softLimitNormalized(normalized, threshold = threshold)
             val scaled = (limited * 32767f).roundToInt().coerceIn(-32768, 32767)
             samples[i] = scaled.toShort()
         }
@@ -401,7 +402,8 @@ class StreamingLoudnessNormalizer(
     sampleRate: Int,
     channels: Int,
     userGainDb: Float = 0f,
-    private val normalizeEnabled: Boolean = true
+    private val normalizeEnabled: Boolean = true,
+    private val softKneeThreshold: Float = 0.85f
 ) {
     private val currentGainDb: Float = if (normalizeEnabled) {
         userGainDb.coerceIn(PcmLoudnessNormalizer.MIN_NORM_GAIN_DB, 6f)
@@ -417,14 +419,14 @@ class StreamingLoudnessNormalizer(
             // Near unity: pass untouched unless sample exceeds soft ceiling so normalized songs stay crisp.
             for (i in 0 until count) {
                 val n = samples[i].toFloat() / 32768f
-                if (abs(n) > 0.85f) {
-                    val limited = PcmLimiterMath.softLimitNormalized(n, 0.85f)
+                if (abs(n) > softKneeThreshold) {
+                    val limited = PcmLimiterMath.softLimitNormalized(n, softKneeThreshold)
                     samples[i] = (limited * 32767f).roundToInt().coerceIn(-32768, 32767).toShort()
                 }
             }
             return
         }
-        PcmLimiterMath.applySteadyGainAndLimit(samples, count, linearGain)
+        PcmLimiterMath.applySteadyGainAndLimit(samples, count, linearGain, threshold = softKneeThreshold)
     }
 
     fun currentAppliedGainDb(): Float = currentGainDb

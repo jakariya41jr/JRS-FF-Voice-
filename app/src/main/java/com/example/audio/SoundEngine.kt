@@ -780,6 +780,8 @@ class SoundEngine(
         return setInjectionEnabled(shouldEnable)
     }
 
+    val callMonitorMode: StateFlow<CallMonitorMode> = prefs.callMonitorMode
+
     /**
      * Independent soundboard volume slider: applies perceptual quadratic curve without
      * altering My Voice or Injection state.
@@ -787,12 +789,14 @@ class SoundEngine(
     fun updateVolume(volume: Float) {
         prefs.setVolume(volume)
         val gain = steadyVolumeScalar()
+        val monitorMult = currentMonitorGainMultiplier()
+        val localGain = (gain * monitorMult).coerceIn(0f, 1f)
         try {
-            activeTrack?.setVolume(gain)
+            activeTrack?.setVolume(localGain)
         } catch (_: Throwable) {
         }
         try {
-            activePlayer?.setVolume(gain, gain)
+            activePlayer?.setVolume(localGain, localGain)
         } catch (_: Throwable) {
         }
     }
@@ -801,8 +805,27 @@ class SoundEngine(
         prefs.setNormalizeVolume(enabled)
     }
 
+    fun setCallMonitorMode(mode: CallMonitorMode) {
+        prefs.setCallMonitorMode(mode)
+        val localGain = (steadyVolumeScalar() * currentMonitorGainMultiplier()).coerceIn(0f, 1f)
+        try {
+            activeTrack?.setVolume(localGain)
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun cycleCallMonitorMode(): CallMonitorMode {
+        val next = prefs.cycleCallMonitorMode()
+        val localGain = (steadyVolumeScalar() * currentMonitorGainMultiplier()).coerceIn(0f, 1f)
+        try {
+            activeTrack?.setVolume(localGain)
+        } catch (_: Throwable) {
+        }
+        return next
+    }
+
     fun setMuteMonitorInCall(enabled: Boolean) {
-        prefs.setMuteMonitorInCall(enabled)
+        setCallMonitorMode(if (enabled) CallMonitorMode.MUTE else CallMonitorMode.FULL)
     }
 
     /**
@@ -1225,7 +1248,12 @@ class SoundEngine(
                             loudness.appliedGainDb
                         )
                     )
-                    PcmLimiterMath.applySteadyGainAndLimit(preDecoded.samples, preDecoded.samples.size, loudness.linearGain)
+                    PcmLimiterMath.applySteadyGainAndLimit(
+                        samples = preDecoded.samples,
+                        sampleCount = preDecoded.samples.size,
+                        linearGain = loudness.linearGain,
+                        threshold = if (isElevatedActive) 0.94f else 0.85f
+                    )
                     val matched = if (targetRate > 0 || srcRate != outRate) {
                         PcmResampler.toMonoAndResample(
                             samples = preDecoded.samples,
@@ -1311,7 +1339,8 @@ class SoundEngine(
                             sampleRate = safeSr,
                             channels = safeCh,
                             userGainDb = streamingGainDb,
-                            normalizeEnabled = prefs.normalizeVolume.value
+                            normalizeEnabled = prefs.normalizeVolume.value,
+                            softKneeThreshold = if (isElevatedActive) 0.94f else 0.85f
                         )
                         val capSamples = ClipPcmFormatter.durationSamples(
                             outRate,
@@ -1342,7 +1371,12 @@ class SoundEngine(
                         if (normalizer != null) {
                             normalizer.applyChunk(samples, count)
                         } else {
-                            PcmLimiterMath.applySteadyGainAndLimit(samples, count, clipLinearGain)
+                            PcmLimiterMath.applySteadyGainAndLimit(
+                                samples = samples,
+                                sampleCount = count,
+                                linearGain = clipLinearGain,
+                                threshold = if (isElevatedActive) 0.94f else 0.85f
+                            )
                         }
                         val prepared = streamResampler?.processChunk(samples, count)
                             ?: if (count == samples.size) samples else samples.copyOf(count)
@@ -1461,15 +1495,19 @@ class SoundEngine(
         )
         val preferredSpeaker = findPreferredSpeakerIfNoHeadset()
         val currentAudioMode = runCatching { audioManager.mode }.getOrDefault(AudioManager.MODE_NORMAL)
-        val muteLocalMonitor = OutputDeviceRoutingPolicy.shouldMuteLocalMonitorInCall(
+        val hasExternalHeadset = isExternalHeadsetConnected()
+        val initialMonitorMode = prefs.callMonitorMode.value
+        val initialMonitorGainMult = OutputDeviceRoutingPolicy.resolveCallMonitorGain(
             audioMode = currentAudioMode,
             isElevatedInjectionActive = isElevatedActive,
-            muteInCallEnabled = prefs.muteMonitorInCall.value
+            mode = initialMonitorMode,
+            hasExternalHeadset = hasExternalHeadset
         )
+        val muteLocalMonitor = initialMonitorGainMult <= 0.001f
 
-        // When Call Echo Guard is active during a live VoIP/game call with elevated injection,
+        // When Call Monitor is MUTE during a live phone speaker call with elevated injection,
         // skip local speaker playback so AEC has zero echo reference to cancel the song/clip.
-        // Outside calls (MODE_NORMAL, voice notes, previews), play stereo on the built-in speaker.
+        // Wired/Bluetooth headsets, LOW/FULL modes, and outside-call voice notes play cleanly.
         val track: AudioTrack? = if (muteLocalMonitor) {
             null
         } else runCatching {
@@ -1494,7 +1532,7 @@ class SoundEngine(
                     if (preferredSpeaker != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                         runCatching { newTrack.setPreferredDevice(preferredSpeaker) }
                     }
-                    newTrack.setVolume(steadyVolumeScalar())
+                    newTrack.setVolume((steadyVolumeScalar() * initialMonitorGainMult).coerceIn(0f, 1f))
                     newTrack.play()
                     activeTrack = newTrack
                 }
@@ -1515,9 +1553,12 @@ class SoundEngine(
         }
         val guardrail = UnderrunGuardrail(sampleRate = resolvedRate, channels = resolvedChannels)
         var dryAfterEos = false
-        var lastTrackVol = steadyVolumeScalar()
+        var lastTrackVol = (steadyVolumeScalar() * initialMonitorGainMult).coerceIn(0f, 1f)
         var lastLoopNs = 0L
         var maxLoopGapMs = 0L
+        var cachedAudioMode = currentAudioMode
+        var cachedHasHeadset = hasExternalHeadset
+        var pumpIter = 0
 
         val mixerThread = Thread {
             runCatching { AndroidProcess.setThreadPriority(AndroidProcess.THREAD_PRIORITY_AUDIO) }
@@ -1525,6 +1566,11 @@ class SoundEngine(
                 try {
                     var nextFrameDeadlineNs = System.nanoTime()
                 while (!isCancelledNow()) {
+                    pumpIter++
+                    if (pumpIter % 25 == 0) {
+                        cachedAudioMode = runCatching { audioManager.mode }.getOrDefault(cachedAudioMode)
+                        cachedHasHeadset = isExternalHeadsetConnected()
+                    }
                     val nowLoopNs = System.nanoTime()
                     if (lastLoopNs > 0L) {
                         val gapMs = (nowLoopNs - lastLoopNs) / 1_000_000L
@@ -1576,6 +1622,10 @@ class SoundEngine(
                     val volScalar = steadyVolumeScalar()
                     val elevatedUplinkActive = (activeEngine.backendType == AudioBackendType.ROOT ||
                         activeEngine.backendType == AudioBackendType.SHIZUKU) && activeEngine.isRunning
+                    val uplinkGain = volScalar * OutputDeviceRoutingPolicy.voipUplinkHeadroomScalar(
+                        audioMode = cachedAudioMode,
+                        isElevatedActive = elevatedUplinkActive
+                    )
                     if (hasSamplesToSend) {
                         sendFrameToActiveUplink(
                             frame = mixerFrame,
@@ -1583,14 +1633,21 @@ class SoundEngine(
                             srcSampleRate = resolvedRate,
                             srcChannels = resolvedChannels,
                             myVoiceEnabled = _myVoiceEnabled.value,
-                            volumeGain = volScalar
+                            volumeGain = uplinkGain
                         )
 
                         if (track != null) {
                             try {
-                                if (kotlin.math.abs(volScalar - lastTrackVol) > 0.002f) {
-                                    track.setVolume(volScalar)
-                                    lastTrackVol = volScalar
+                                val liveMonitorMult = OutputDeviceRoutingPolicy.resolveCallMonitorGain(
+                                    audioMode = cachedAudioMode,
+                                    isElevatedInjectionActive = elevatedUplinkActive,
+                                    mode = prefs.callMonitorMode.value,
+                                    hasExternalHeadset = cachedHasHeadset
+                                )
+                                val targetTrackVol = (volScalar * liveMonitorMult).coerceIn(0f, 1f)
+                                if (kotlin.math.abs(targetTrackVol - lastTrackVol) > 0.002f) {
+                                    track.setVolume(targetTrackVol)
+                                    lastTrackVol = targetTrackVol
                                 }
                                 val outBuf: ShortArray
                                 val outSamples: Int
@@ -1638,8 +1695,8 @@ class SoundEngine(
                                     } catch (_: InterruptedException) {
                                         break
                                     }
-                                } else if (sleepNs < -frameMs * 5_000_000L) {
-                                    // Resync deadline cleanly after heavy system jitter (>100ms) rather than bursting.
+                                } else if (sleepNs < -frameMs * 15_000_000L) {
+                                    // Resync deadline cleanly after sustained system jitter (>300ms) while preserving prebuffer cushion.
                                     nextFrameDeadlineNs = System.nanoTime()
                                 }
                             }
@@ -1779,16 +1836,18 @@ class SoundEngine(
                 ttsLoudness.appliedGainDb
             )
         )
-        PcmLimiterMath.applySteadyGainAndLimit(
-            decoded.samples,
-            decoded.samples.size,
-            if (prefs.normalizeVolume.value) ttsLoudness.linearGain else clipLinearGain
-        )
-
         val backendType = activeEngine.backendType
         val isRootActiveOrRecovering = backendType == AudioBackendType.ROOT &&
             (activeEngine.isRunning || isRecoveringRoot.get())
         val isElevatedActive = isRootActiveOrRecovering || (backendType == AudioBackendType.SHIZUKU && activeEngine.isRunning)
+
+        PcmLimiterMath.applySteadyGainAndLimit(
+            samples = decoded.samples,
+            sampleCount = decoded.samples.size,
+            linearGain = if (prefs.normalizeVolume.value) ttsLoudness.linearGain else clipLinearGain,
+            threshold = if (isElevatedActive) 0.94f else 0.85f
+        )
+
         if (isElevatedActive && !isCancelledNow()) {
             ensureUplinkBoundAtStreamStart("tts_start", generation, isCancelledNow)
         }
@@ -1895,11 +1954,15 @@ class SoundEngine(
         val preferredSpeaker = findPreferredSpeakerIfNoHeadset()
         val ttsElevatedAtStart = (backendType == AudioBackendType.ROOT || backendType == AudioBackendType.SHIZUKU) &&
             activeEngine.isRunning
-        val muteTtsMonitor = OutputDeviceRoutingPolicy.shouldMuteLocalMonitorInCall(
-            audioMode = runCatching { audioManager.mode }.getOrDefault(AudioManager.MODE_NORMAL),
+        val ttsInitialAudioMode = runCatching { audioManager.mode }.getOrDefault(AudioManager.MODE_NORMAL)
+        val ttsHasHeadset = isExternalHeadsetConnected()
+        val ttsMonitorGainMult = OutputDeviceRoutingPolicy.resolveCallMonitorGain(
+            audioMode = ttsInitialAudioMode,
             isElevatedInjectionActive = ttsElevatedAtStart,
-            muteInCallEnabled = prefs.muteMonitorInCall.value
+            mode = prefs.callMonitorMode.value,
+            hasExternalHeadset = ttsHasHeadset
         )
+        val muteTtsMonitor = ttsMonitorGainMult <= 0.001f
 
         val localTrack: AudioTrack? = if (muteTtsMonitor) {
             null
@@ -1931,7 +1994,7 @@ class SoundEngine(
             if (preferredSpeaker != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 runCatching { localTrack.setPreferredDevice(preferredSpeaker) }
             }
-            localTrack.setVolume(steadyVolumeScalar())
+            localTrack.setVolume((steadyVolumeScalar() * ttsMonitorGainMult).coerceIn(0f, 1f))
             localTrack.play()
             activeTrack = localTrack
         }
@@ -1949,10 +2012,16 @@ class SoundEngine(
             null
         }
         var sentSamples = 0L
-        var lastTtsTrackVol = steadyVolumeScalar()
+        var lastTtsTrackVol = (steadyVolumeScalar() * ttsMonitorGainMult).coerceIn(0f, 1f)
+        var cachedTtsAudioMode = ttsInitialAudioMode
+        var cachedTtsHasHeadset = ttsHasHeadset
         withAudioStreamActive {
             try {
                 while (offset < paddedSamples.size && !cancelled.get() && playbackGeneration.get() == generation) {
+                    if (chunkCounter > 0 && chunkCounter % 25 == 0) {
+                        cachedTtsAudioMode = runCatching { audioManager.mode }.getOrDefault(cachedTtsAudioMode)
+                        cachedTtsHasHeadset = isExternalHeadsetConnected()
+                    }
                     if (chunkCounter > 0 && chunkCounter % 100 == 0 && !accessGateCheck()) {
                         cancelled.set(true)
                         engineScope.launch { shutdown() }
@@ -1965,6 +2034,10 @@ class SoundEngine(
                 val rootUplinkActive = activeEngine.backendType == AudioBackendType.ROOT && activeEngine.isRunning
                 val elevatedUplinkActive = rootUplinkActive ||
                     (activeEngine.backendType == AudioBackendType.SHIZUKU && activeEngine.isRunning)
+                val ttsUplinkGain = volScalar * OutputDeviceRoutingPolicy.voipUplinkHeadroomScalar(
+                    audioMode = cachedTtsAudioMode,
+                    isElevatedActive = elevatedUplinkActive
+                )
 
                 val chunk = if (offset == 0 && take == paddedSamples.size) {
                     paddedSamples
@@ -1977,13 +2050,20 @@ class SoundEngine(
                     srcSampleRate = targetRate,
                     srcChannels = targetChannels,
                     myVoiceEnabled = _myVoiceEnabled.value,
-                    volumeGain = volScalar
+                    volumeGain = ttsUplinkGain
                 )
 
                 val written = if (localTrack != null) {
-                    if (kotlin.math.abs(volScalar - lastTtsTrackVol) > 0.002f) {
-                        localTrack.setVolume(volScalar)
-                        lastTtsTrackVol = volScalar
+                    val liveMonitorMult = OutputDeviceRoutingPolicy.resolveCallMonitorGain(
+                        audioMode = cachedTtsAudioMode,
+                        isElevatedInjectionActive = elevatedUplinkActive,
+                        mode = prefs.callMonitorMode.value,
+                        hasExternalHeadset = cachedTtsHasHeadset
+                    )
+                    val targetTtsVol = (volScalar * liveMonitorMult).coerceIn(0f, 1f)
+                    if (kotlin.math.abs(targetTtsVol - lastTtsTrackVol) > 0.002f) {
+                        localTrack.setVolume(targetTtsVol)
+                        lastTtsTrackVol = targetTtsVol
                     }
                     val outBuf: ShortArray
                     val outOff: Int
@@ -2038,7 +2118,7 @@ class SoundEngine(
                             } catch (_: InterruptedException) {
                                 break
                             }
-                        } else if (sleepNs < -chunkDurationNs * 3L) {
+                        } else if (sleepNs < -chunkDurationNs * 15L) {
                             nextFrameDeadlineNs = System.nanoTime()
                         }
                     }
@@ -2466,6 +2546,27 @@ class SoundEngine(
             rootChecker.stopLoopbackPlayback(proc, wav)
             runCatching { wav?.delete() }
         }
+    }
+
+    private fun isExternalHeadsetConnected(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return false
+        return runCatching {
+            val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            val types = IntArray(outputs.size) { outputs[it].type }
+            OutputDeviceRoutingPolicy.hasExternalHeadset(types)
+        }.getOrDefault(false)
+    }
+
+    private fun currentMonitorGainMultiplier(): Float {
+        val elevated = (activeEngine.backendType == AudioBackendType.ROOT ||
+            activeEngine.backendType == AudioBackendType.SHIZUKU) && activeEngine.isRunning
+        val audioMode = runCatching { audioManager.mode }.getOrDefault(AudioManager.MODE_NORMAL)
+        return OutputDeviceRoutingPolicy.resolveCallMonitorGain(
+            audioMode = audioMode,
+            isElevatedInjectionActive = elevated,
+            mode = prefs.callMonitorMode.value,
+            hasExternalHeadset = isExternalHeadsetConnected()
+        )
     }
 
     private fun findPreferredSpeakerIfNoHeadset(): AudioDeviceInfo? {

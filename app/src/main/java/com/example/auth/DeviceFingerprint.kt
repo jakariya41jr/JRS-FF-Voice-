@@ -60,6 +60,9 @@ object DeviceFingerprint {
     }
 
     private fun readWidevineDeviceUniqueIdHex(): String? {
+        if (!runCatching { MediaDrm.isCryptoSchemeSupported(WIDEVINE_UUID) }.getOrDefault(false)) {
+            return null
+        }
         var mediaDrm: MediaDrm? = null
         return try {
             mediaDrm = MediaDrm(WIDEVINE_UUID)

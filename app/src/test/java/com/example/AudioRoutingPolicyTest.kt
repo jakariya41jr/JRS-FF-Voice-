@@ -4,6 +4,7 @@ import com.example.audio.AudioCaptureAttachmentPolicy
 import com.example.audio.AudioCapturePresetPolicy
 import com.example.audio.AudioPolicyStatusDecoder
 import com.example.audio.AudioserverVerifyParser
+import com.example.audio.CallMonitorMode
 import com.example.audio.InjectionMode
 import com.example.audio.OutputDeviceRoutingPolicy
 import com.example.audio.RootSessionRecoveryPolicy
@@ -618,6 +619,126 @@ class AudioRoutingPolicyTest {
                 isElevatedInjectionActive = true,
                 muteInCallEnabled = false
             )
+        )
+    }
+
+    @Test
+    fun callMonitorMode_resolvesHeadsetAutoUnmuteSpeakerLevelsAndHeadroom() {
+        // Cycles deterministically MUTE -> LOW -> FULL -> MUTE
+        assertEquals(CallMonitorMode.LOW, CallMonitorMode.MUTE.next())
+        assertEquals(CallMonitorMode.FULL, CallMonitorMode.LOW.next())
+        assertEquals(CallMonitorMode.MUTE, CallMonitorMode.FULL.next())
+        assertEquals(CallMonitorMode.MUTE, CallMonitorMode.fromKey("unknown"))
+        assertEquals(CallMonitorMode.LOW, CallMonitorMode.fromKey("low"))
+
+        // Wired/USB/BT headsets always hear at 1.0f even when Call Monitor is MUTE
+        assertTrue(
+            OutputDeviceRoutingPolicy.hasExternalHeadset(
+                intArrayOf(OutputDeviceRoutingPolicy.TYPE_BUILTIN_SPEAKER, OutputDeviceRoutingPolicy.TYPE_WIRED_HEADSET)
+            )
+        )
+        assertFalse(
+            OutputDeviceRoutingPolicy.hasExternalHeadset(
+                intArrayOf(OutputDeviceRoutingPolicy.TYPE_BUILTIN_SPEAKER, OutputDeviceRoutingPolicy.TYPE_BUILTIN_EARPIECE)
+            )
+        )
+        assertEquals(
+            1.0f,
+            OutputDeviceRoutingPolicy.resolveCallMonitorGain(
+                audioMode = RootSessionRecoveryPolicy.AUDIO_MODE_IN_COMMUNICATION,
+                isElevatedInjectionActive = true,
+                mode = CallMonitorMode.MUTE,
+                hasExternalHeadset = true
+            ),
+            1e-5f
+        )
+
+        // Phone speaker during live VoIP/game call respects MUTE (0f), LOW (0.22f), FULL (1f)
+        assertEquals(
+            0f,
+            OutputDeviceRoutingPolicy.resolveCallMonitorGain(
+                audioMode = RootSessionRecoveryPolicy.AUDIO_MODE_IN_COMMUNICATION,
+                isElevatedInjectionActive = true,
+                mode = CallMonitorMode.MUTE,
+                hasExternalHeadset = false
+            ),
+            1e-5f
+        )
+        assertEquals(
+            0.22f,
+            OutputDeviceRoutingPolicy.resolveCallMonitorGain(
+                audioMode = RootSessionRecoveryPolicy.AUDIO_MODE_IN_COMMUNICATION,
+                isElevatedInjectionActive = true,
+                mode = CallMonitorMode.LOW,
+                hasExternalHeadset = false
+            ),
+            1e-5f
+        )
+        assertEquals(
+            1.0f,
+            OutputDeviceRoutingPolicy.resolveCallMonitorGain(
+                audioMode = RootSessionRecoveryPolicy.AUDIO_MODE_IN_CALL,
+                isElevatedInjectionActive = true,
+                mode = CallMonitorMode.FULL,
+                hasExternalHeadset = false
+            ),
+            1e-5f
+        )
+
+        // Outside calls or in Speaker Mode, always 1.0f
+        assertEquals(
+            1.0f,
+            OutputDeviceRoutingPolicy.resolveCallMonitorGain(
+                audioMode = RootSessionRecoveryPolicy.AUDIO_MODE_NORMAL,
+                isElevatedInjectionActive = true,
+                mode = CallMonitorMode.MUTE,
+                hasExternalHeadset = false
+            ),
+            1e-5f
+        )
+        assertEquals(
+            1.0f,
+            OutputDeviceRoutingPolicy.resolveCallMonitorGain(
+                audioMode = RootSessionRecoveryPolicy.AUDIO_MODE_IN_COMMUNICATION,
+                isElevatedInjectionActive = false,
+                mode = CallMonitorMode.MUTE,
+                hasExternalHeadset = false
+            ),
+            1e-5f
+        )
+
+        // VoIP uplink -2 dB AGC headroom applies only during live calls with elevated injection
+        assertEquals(
+            0.794328f,
+            OutputDeviceRoutingPolicy.voipUplinkHeadroomScalar(
+                audioMode = RootSessionRecoveryPolicy.AUDIO_MODE_IN_COMMUNICATION,
+                isElevatedActive = true
+            ),
+            1e-5f
+        )
+        assertEquals(
+            0.794328f,
+            OutputDeviceRoutingPolicy.voipUplinkHeadroomScalar(
+                audioMode = RootSessionRecoveryPolicy.AUDIO_MODE_IN_CALL,
+                isElevatedActive = true
+            ),
+            1e-5f
+        )
+        assertEquals(
+            1.0f,
+            OutputDeviceRoutingPolicy.voipUplinkHeadroomScalar(
+                audioMode = RootSessionRecoveryPolicy.AUDIO_MODE_NORMAL,
+                isElevatedActive = true
+            ),
+            1e-5f
+        )
+        assertEquals(
+            1.0f,
+            OutputDeviceRoutingPolicy.voipUplinkHeadroomScalar(
+                audioMode = RootSessionRecoveryPolicy.AUDIO_MODE_IN_COMMUNICATION,
+                isElevatedActive = false
+            ),
+            1e-5f
         )
     }
 }
