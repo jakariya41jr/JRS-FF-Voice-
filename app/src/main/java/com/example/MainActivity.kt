@@ -118,6 +118,7 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
     val playbackProgress by viewModel.playbackProgress.collectAsStateWithLifecycle()
     val volume by viewModel.volume.collectAsStateWithLifecycle()
     val normalizeVolume by viewModel.normalizeVolume.collectAsStateWithLifecycle()
+    val muteMonitorInCall by viewModel.muteMonitorInCall.collectAsStateWithLifecycle()
     val rootHalGuard by viewModel.rootHalGuard.collectAsStateWithLifecycle()
     val isImporting by viewModel.isImporting.collectAsStateWithLifecycle()
     val importState by viewModel.importState.collectAsStateWithLifecycle()
@@ -453,6 +454,7 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
                             diagnosticEntries = diagnosticEntries,
                             rootHalGuard = rootHalGuard,
                             normalizeVolume = normalizeVolume,
+                            muteMonitorInCall = muteMonitorInCall,
                             totalCardCount = allCards.size,
                             isPackBusy = isPackBusy,
                             pendingVoicePack = pendingVoicePack,
@@ -489,6 +491,7 @@ private fun JrsFfVoiceRoot(viewModel: MainViewModel) {
                             onClearDiagnosticLogs = viewModel::clearDiagnosticLogs,
                             onRootHalGuardChange = viewModel::setRootHalGuard,
                             onNormalizeVolumeChange = viewModel::setNormalizeVolume,
+                            onMuteMonitorInCallChange = viewModel::setMuteMonitorInCall,
                             onExportVoicePackClick = {
                                 exportPackLauncher.launch("jrs_ff_voice_pack.jrsff")
                             },

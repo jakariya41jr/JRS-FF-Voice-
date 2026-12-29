@@ -38,6 +38,9 @@ class AppPreferences(context: Context) {
     private val _normalizeVolume = MutableStateFlow(prefs.getBoolean(KEY_NORMALIZE_VOLUME, true))
     val normalizeVolume: StateFlow<Boolean> = _normalizeVolume.asStateFlow()
 
+    private val _muteMonitorInCall = MutableStateFlow(prefs.getBoolean(KEY_MUTE_MONITOR_IN_CALL, true))
+    val muteMonitorInCall: StateFlow<Boolean> = _muteMonitorInCall.asStateFlow()
+
     private val _rootHalGuard = MutableStateFlow(prefs.getBoolean(KEY_ROOT_HAL_GUARD, true))
     val rootHalGuard: StateFlow<Boolean> = _rootHalGuard.asStateFlow()
 
@@ -100,6 +103,11 @@ class AppPreferences(context: Context) {
     fun setNormalizeVolume(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_NORMALIZE_VOLUME, enabled).apply()
         _normalizeVolume.value = enabled
+    }
+
+    fun setMuteMonitorInCall(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_MUTE_MONITOR_IN_CALL, enabled).apply()
+        _muteMonitorInCall.value = enabled
     }
 
     fun setRootHalGuard(enabled: Boolean) {
@@ -204,6 +212,7 @@ class AppPreferences(context: Context) {
     companion object {
         private const val KEY_VOLUME = "soundboard_volume"
         private const val KEY_NORMALIZE_VOLUME = "normalize_volume_enabled"
+        private const val KEY_MUTE_MONITOR_IN_CALL = "mute_monitor_in_call_v1"
         private const val KEY_ROOT_HAL_GUARD = "root_hal_guard_enabled"
         private const val KEY_KEEP_ALIVE_ENABLED = "keep_alive_service_enabled_v1"
         private const val KEY_PRIVILEGE_MODE = "privilege_execution_mode"

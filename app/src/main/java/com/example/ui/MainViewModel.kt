@@ -115,6 +115,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val isOverlayRunning = soundEngine.isOverlayRunning
     val volume: StateFlow<Float> = prefs.volume
     val normalizeVolume: StateFlow<Boolean> = prefs.normalizeVolume
+    val muteMonitorInCall: StateFlow<Boolean> = prefs.muteMonitorInCall
     val rootHalGuard: StateFlow<Boolean> = prefs.rootHalGuard
 
     // BYOK Gemini AI Voice (TTS) state
@@ -617,6 +618,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setNormalizeVolume(enabled: Boolean) {
         soundEngine.setNormalizeVolume(enabled)
+    }
+
+    fun setMuteMonitorInCall(enabled: Boolean) {
+        soundEngine.setMuteMonitorInCall(enabled)
     }
 
     fun setRootHalGuard(enabled: Boolean) {

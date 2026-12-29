@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -136,6 +137,7 @@ fun SettingsScreen(
     diagnosticEntries: List<DiagnosticLogEntry> = emptyList(),
     rootHalGuard: Boolean,
     normalizeVolume: Boolean,
+    muteMonitorInCall: Boolean = true,
     totalCardCount: Int,
     isPackBusy: Boolean,
     pendingVoicePack: ParsedVoicePack?,
@@ -166,6 +168,7 @@ fun SettingsScreen(
     onClearDiagnosticLogs: () -> Unit = {},
     onRootHalGuardChange: (Boolean) -> Unit,
     onNormalizeVolumeChange: (Boolean) -> Unit,
+    onMuteMonitorInCallChange: (Boolean) -> Unit = {},
     onExportVoicePackClick: () -> Unit,
     onImportVoicePackClick: () -> Unit,
     onConfirmMergePack: (DuplicateImportMode) -> Unit,
@@ -987,6 +990,36 @@ fun SettingsScreen(
                             checkedTrackColor = EmeraldActive
                         ),
                         modifier = Modifier.testTag("settings_normalize_switch")
+                    )
+                }
+                Spacer(modifier = Modifier.height(14.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Call Echo Guard",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = Color.White
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = "Mutes local speaker preview during live calls & games so echo cancellation cannot chop your song or clip (voice notes & previews stay loud)",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MutedText
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Switch(
+                        checked = muteMonitorInCall,
+                        onCheckedChange = onMuteMonitorInCallChange,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color(0xFF051A12),
+                            checkedTrackColor = EmeraldActive
+                        ),
+                        modifier = Modifier.testTag("settings_call_echo_guard_switch")
                     )
                 }
             }

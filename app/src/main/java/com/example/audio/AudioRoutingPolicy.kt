@@ -431,6 +431,24 @@ object OutputDeviceRoutingPolicy {
 
     fun shouldUseStereoMonitor(sourceChannels: Int): Boolean = sourceChannels <= 1
 
+    /**
+     * Prevents Acoustic Echo Cancellation (AEC) self-cancellation during direct VoIP calls
+     * (Messenger/WhatsApp/IMO) and game voice chat (Free Fire): when Root/Shizuku injection is
+     * actively feeding the virtual mic, playing the identical clip/song on the local speaker
+     * creates a 100%-correlated echo reference that AEC subtracts and chops into short bursts.
+     * Always keeps local speaker playback active outside calls (MODE_NORMAL, voice notes, previews)
+     * and when injection is OFF (Speaker Mode).
+     */
+    fun shouldMuteLocalMonitorInCall(
+        audioMode: Int,
+        isElevatedInjectionActive: Boolean,
+        muteInCallEnabled: Boolean
+    ): Boolean {
+        if (!muteInCallEnabled || !isElevatedInjectionActive) return false
+        return audioMode == RootSessionRecoveryPolicy.AUDIO_MODE_IN_COMMUNICATION ||
+            audioMode == RootSessionRecoveryPolicy.AUDIO_MODE_IN_CALL
+    }
+
     fun monitorBufferBytes(
         minBufferBytes: Int,
         prebufferFrames: Int,

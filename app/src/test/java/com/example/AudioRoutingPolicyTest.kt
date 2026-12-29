@@ -574,5 +574,51 @@ class AudioRoutingPolicyTest {
         )
         assertTrue(bufBytes >= (23040 + 960 * 4) * 2 * 2)
     }
+
+    @Test
+    fun outputDeviceRoutingPolicy_mutesLocalMonitorOnlyInCallsWithElevatedInjection() {
+        assertTrue(
+            OutputDeviceRoutingPolicy.shouldMuteLocalMonitorInCall(
+                audioMode = RootSessionRecoveryPolicy.AUDIO_MODE_IN_COMMUNICATION,
+                isElevatedInjectionActive = true,
+                muteInCallEnabled = true
+            )
+        )
+        assertTrue(
+            OutputDeviceRoutingPolicy.shouldMuteLocalMonitorInCall(
+                audioMode = RootSessionRecoveryPolicy.AUDIO_MODE_IN_CALL,
+                isElevatedInjectionActive = true,
+                muteInCallEnabled = true
+            )
+        )
+        assertFalse(
+            OutputDeviceRoutingPolicy.shouldMuteLocalMonitorInCall(
+                audioMode = RootSessionRecoveryPolicy.AUDIO_MODE_NORMAL,
+                isElevatedInjectionActive = true,
+                muteInCallEnabled = true
+            )
+        )
+        assertFalse(
+            OutputDeviceRoutingPolicy.shouldMuteLocalMonitorInCall(
+                audioMode = RootSessionRecoveryPolicy.AUDIO_MODE_RINGTONE,
+                isElevatedInjectionActive = true,
+                muteInCallEnabled = true
+            )
+        )
+        assertFalse(
+            OutputDeviceRoutingPolicy.shouldMuteLocalMonitorInCall(
+                audioMode = RootSessionRecoveryPolicy.AUDIO_MODE_IN_COMMUNICATION,
+                isElevatedInjectionActive = false,
+                muteInCallEnabled = true
+            )
+        )
+        assertFalse(
+            OutputDeviceRoutingPolicy.shouldMuteLocalMonitorInCall(
+                audioMode = RootSessionRecoveryPolicy.AUDIO_MODE_IN_COMMUNICATION,
+                isElevatedInjectionActive = true,
+                muteInCallEnabled = false
+            )
+        )
+    }
 }
 

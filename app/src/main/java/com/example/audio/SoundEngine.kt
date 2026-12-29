@@ -801,6 +801,10 @@ class SoundEngine(
         prefs.setNormalizeVolume(enabled)
     }
 
+    fun setMuteMonitorInCall(enabled: Boolean) {
+        prefs.setMuteMonitorInCall(enabled)
+    }
+
     /**
      * Toggles live microphone pass-through. Keeps soundboard volume steady and stays responsive
      * in Temp Root / Shizuku / Fallback modes even when deep VC injection is unavailable.
@@ -1456,10 +1460,19 @@ class SoundEngine(
             monitorChannels = monitorChannels
         )
         val preferredSpeaker = findPreferredSpeakerIfNoHeadset()
+        val currentAudioMode = runCatching { audioManager.mode }.getOrDefault(AudioManager.MODE_NORMAL)
+        val muteLocalMonitor = OutputDeviceRoutingPolicy.shouldMuteLocalMonitorInCall(
+            audioMode = currentAudioMode,
+            isElevatedInjectionActive = isElevatedActive,
+            muteInCallEnabled = prefs.muteMonitorInCall.value
+        )
 
-        // Local monitor plays stereo on USAGE_MEDIA pinned to built-in speaker (when no headset/BT is
-        // connected and not in a cellular call) so OEM HALs never route mono previews to the earpiece.
-        val track: AudioTrack? = runCatching {
+        // When Call Echo Guard is active during a live VoIP/game call with elevated injection,
+        // skip local speaker playback so AEC has zero echo reference to cancel the song/clip.
+        // Outside calls (MODE_NORMAL, voice notes, previews), play stereo on the built-in speaker.
+        val track: AudioTrack? = if (muteLocalMonitor) {
+            null
+        } else runCatching {
             AudioTrack.Builder()
                 .setAudioAttributes(
                     AudioAttributes.Builder()
@@ -1713,6 +1726,7 @@ class SoundEngine(
             "ClipSummary title=${card.title.take(24)} path=${actualStreamPath.get()} " +
                 "rate=${resolvedRate}Hz ch=$resolvedChannels dur=${System.currentTimeMillis() - playbackStartMs}ms " +
                 "underruns=${guardrail.underrunEvents} drops=${ring.droppedSamplesTotal} maxGapMs=$maxLoopGapMs " +
+                "mode=$currentAudioMode monitorMuted=$muteLocalMonitor " +
                 "rootRunning=${activeEngine.backendType == AudioBackendType.ROOT && activeEngine.isRunning} " +
                 "completed=$completedNormally"
         )
@@ -1879,35 +1893,48 @@ class SoundEngine(
             monitorChannels = monitorChannels
         )
         val preferredSpeaker = findPreferredSpeakerIfNoHeadset()
+        val ttsElevatedAtStart = (backendType == AudioBackendType.ROOT || backendType == AudioBackendType.SHIZUKU) &&
+            activeEngine.isRunning
+        val muteTtsMonitor = OutputDeviceRoutingPolicy.shouldMuteLocalMonitorInCall(
+            audioMode = runCatching { audioManager.mode }.getOrDefault(AudioManager.MODE_NORMAL),
+            isElevatedInjectionActive = ttsElevatedAtStart,
+            muteInCallEnabled = prefs.muteMonitorInCall.value
+        )
 
-        val localTrack = try {
-            AudioTrack.Builder()
-                .setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                        .build()
-                )
-                .setAudioFormat(
-                    AudioFormat.Builder()
-                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                        .setSampleRate(targetRate)
-                        .setChannelMask(monitorChConfig)
-                        .build()
-                )
-                .setBufferSizeInBytes(ttsBufBytes)
-                .setTransferMode(AudioTrack.MODE_STREAM)
-                .build()
-        } catch (_: Throwable) {
-            return false
+        val localTrack: AudioTrack? = if (muteTtsMonitor) {
+            null
+        } else {
+            try {
+                AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .build()
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(targetRate)
+                            .setChannelMask(monitorChConfig)
+                            .build()
+                    )
+                    .setBufferSizeInBytes(ttsBufBytes)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build()
+            } catch (_: Throwable) {
+                return false
+            }
         }
 
-        if (preferredSpeaker != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            runCatching { localTrack.setPreferredDevice(preferredSpeaker) }
+        if (localTrack != null) {
+            if (preferredSpeaker != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                runCatching { localTrack.setPreferredDevice(preferredSpeaker) }
+            }
+            localTrack.setVolume(steadyVolumeScalar())
+            localTrack.play()
+            activeTrack = localTrack
         }
-        localTrack.setVolume(steadyVolumeScalar())
-        localTrack.play()
-        activeTrack = localTrack
 
         var offset = 0
         var totalWrittenFrames = 0L
@@ -1953,41 +1980,43 @@ class SoundEngine(
                     volumeGain = volScalar
                 )
 
-                if (kotlin.math.abs(volScalar - lastTtsTrackVol) > 0.002f) {
-                    localTrack.setVolume(volScalar)
-                    lastTtsTrackVol = volScalar
-                }
-                val outBuf: ShortArray
-                val outOff: Int
-                val outLen: Int
-                if (ttsStereoFrame != null) {
-                    val copyFrames = minOf(take, ttsStereoFrame.size / 2)
-                    var d = 0
-                    for (i in 0 until copyFrames) {
-                        val s = paddedSamples[offset + i]
-                        ttsStereoFrame[d++] = s
-                        ttsStereoFrame[d++] = s
+                val written = if (localTrack != null) {
+                    if (kotlin.math.abs(volScalar - lastTtsTrackVol) > 0.002f) {
+                        localTrack.setVolume(volScalar)
+                        lastTtsTrackVol = volScalar
                     }
-                    outBuf = ttsStereoFrame
-                    outOff = 0
-                    outLen = d
-                } else {
-                    outBuf = paddedSamples
-                    outOff = offset
-                    outLen = take
-                }
-                val written = if (elevatedUplinkActive) {
-                    // Never block or abort elevated TTS uplink if the local speaker monitor route stalls
-                    // during a cellular/SIM call, VoIP call, or voice-note recording.
-                    runCatching {
-                        localTrack.write(outBuf, outOff, outLen, AudioTrack.WRITE_NON_BLOCKING).coerceAtLeast(0)
-                    }.getOrDefault(0)
-                } else {
-                    writeAllBlocking(localTrack, outBuf, outOff, outLen) {
-                        cancelled.get() || playbackGeneration.get() != generation
+                    val outBuf: ShortArray
+                    val outOff: Int
+                    val outLen: Int
+                    if (ttsStereoFrame != null) {
+                        val copyFrames = minOf(take, ttsStereoFrame.size / 2)
+                        var d = 0
+                        for (i in 0 until copyFrames) {
+                            val s = paddedSamples[offset + i]
+                            ttsStereoFrame[d++] = s
+                            ttsStereoFrame[d++] = s
+                        }
+                        outBuf = ttsStereoFrame
+                        outOff = 0
+                        outLen = d
+                    } else {
+                        outBuf = paddedSamples
+                        outOff = offset
+                        outLen = take
                     }
+                    if (elevatedUplinkActive) {
+                        runCatching {
+                            localTrack.write(outBuf, outOff, outLen, AudioTrack.WRITE_NON_BLOCKING).coerceAtLeast(0)
+                        }.getOrDefault(0)
+                    } else {
+                        writeAllBlocking(localTrack, outBuf, outOff, outLen) {
+                            cancelled.get() || playbackGeneration.get() != generation
+                        }
+                    }
+                } else {
+                    0
                 }
-                if (!elevatedUplinkActive && written <= 0) break
+                if (localTrack != null && !elevatedUplinkActive && written <= 0) break
                 offset += take
                 sentSamples += take
                 totalWrittenFrames += (written / monitorChannels)
@@ -2025,14 +2054,21 @@ class SoundEngine(
                         TtsAudioBufferingHelper.SHIZUKU_EXTRA_DRAIN_MS
                     else -> 160L
                 }
-                waitForTrackDrain(
-                    track = localTrack,
-                    totalWrittenFrames = totalWrittenFrames,
-                    sampleRate = targetRate,
-                    extraDrainMs = extraDrainMs,
-                    cancelled = cancelled,
-                    generation = generation
-                )
+                if (localTrack != null) {
+                    waitForTrackDrain(
+                        track = localTrack,
+                        totalWrittenFrames = totalWrittenFrames,
+                        sampleRate = targetRate,
+                        extraDrainMs = extraDrainMs,
+                        cancelled = cancelled,
+                        generation = generation
+                    )
+                } else if (backendType == AudioBackendType.ROOT && activeEngine.isRunning) {
+                    try {
+                        Thread.sleep(TtsAudioBufferingHelper.ROOT_RING_DRAIN_MS)
+                    } catch (_: InterruptedException) {
+                    }
+                }
                 if (backendType == AudioBackendType.SHIZUKU && activeEngine.isRunning) {
                     val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
                     val remainingShizuku = (totalDurMs - elapsed + TtsAudioBufferingHelper.SHIZUKU_EXTRA_DRAIN_MS)
@@ -2057,10 +2093,12 @@ class SoundEngine(
                     _playbackProgress.value = 1f
                 }
             }
-            if (activeTrack === localTrack) {
-                activeTrack = null
+            if (localTrack != null) {
+                if (activeTrack === localTrack) {
+                    activeTrack = null
+                }
+                releaseTrack(localTrack, flushPending = !completedNormally)
             }
-            releaseTrack(localTrack, flushPending = !completedNormally)
             if (shizukuTempWav != null) {
                 val target = shizukuTempWav
                 engineScope.launch(Dispatchers.IO) {
