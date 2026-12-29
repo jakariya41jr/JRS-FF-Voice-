@@ -2,9 +2,7 @@ package com.example.audio
 
 import kotlin.math.PI
 import kotlin.math.cos
-import kotlin.math.exp
 import kotlin.math.roundToInt
-import kotlin.math.sqrt
 
 /**
  * Fixed-capacity, pre-allocated circular PCM16 ring buffer decoupling audio decode/resampling
@@ -532,9 +530,9 @@ object ClipPcmFormatter {
  * actual AudioTrack hardware drain rate, eliminating clock-drift underruns on long music tracks.
  */
 object RootUplinkFlowPolicy {
-    const val TARGET_CUSHION_STREAM_MS: Long = 320L
-    const val TARGET_CUSHION_CLIP_MS: Long = 200L
-    const val STREAM_INITIAL_PRIME_MS: Long = 260L
+    const val TARGET_CUSHION_STREAM_MS: Long = 400L
+    const val TARGET_CUSHION_CLIP_MS: Long = 220L
+    const val STREAM_INITIAL_PRIME_MS: Long = 280L
     const val REPORT_STALE_TIMEOUT_MS: Long = 1_500L
 
     fun effectiveRemoteBufferMs(
@@ -551,7 +549,7 @@ object RootUplinkFlowPolicy {
 
     /**
      * Computes target sleep duration in milliseconds for the next 20ms frame given the current
-     * estimated remote ring-buffer cushion. Uses gentle +/-2..6ms adjustments instead of burst/stall
+     * estimated remote ring-buffer cushion. Uses gentle +/-2..4ms adjustments instead of burst/stall
      * oscillation so local monitor playback and remote AudioTrack stay glitch-free.
      */
     fun computeFrameSleepMs(
@@ -564,121 +562,13 @@ object RootUplinkFlowPolicy {
         if (!hasFreshReport) return base
         val target = targetCushionMs.coerceIn(120L, 1_500L)
         return when {
-            effectiveRemoteMs < target - 160L -> 0L
-            effectiveRemoteMs < target - 60L -> (base - 6L).coerceAtLeast(10L)
-            effectiveRemoteMs < target - 25L -> (base - 2L).coerceAtLeast(14L)
-            effectiveRemoteMs > target + 220L -> base + 4L
-            effectiveRemoteMs > target + 120L -> base + 2L
+            effectiveRemoteMs < target - 220L -> 0L
+            effectiveRemoteMs < target - 80L -> (base - 4L).coerceAtLeast(12L)
+            effectiveRemoteMs < target - 30L -> (base - 2L).coerceAtLeast(14L)
+            effectiveRemoteMs > target + 280L -> base + 4L
+            effectiveRemoteMs > target + 140L -> base + 2L
             else -> base
         }
-    }
-}
-
-/**
- * Uplink-only speech/music conditioner applied exclusively while actively routing into VoIP or
- * game voice chat (`MODE_IN_COMMUNICATION` / `MODE_IN_CALL`) over an elevated virtual mic:
- * 1. Gentle 1st-order 95 Hz high-pass filter clears heavy sub-bass rumble that 16 kHz game/VoIP
- *    encoders discard anyway, freeing headroom without thinning vocals/melody.
- * 2. Pump-free broadcast RMS leveler smoothly lifts quiet verses and synth/instrumental breaks
- *    toward -14.5 dBFS (capped at +8.5 dB boost and gated below -52 dBFS silence) so Free Fire's
- *    GVoice VAD/noise-gate stays continuously open without hard clipping (`-1.0 dBFS` soft ceiling).
- *
- * Never modifies the local speaker/headphone monitor buffer.
- */
-class VoipMusicUplinkConditioner(
-    sampleRate: Int = 48000
-) {
-    private val safeRate = sampleRate.coerceIn(8000, 192000)
-    private val hpfAlpha: Float
-
-    private var prevX = 0f
-    private var prevY = 0f
-    private var envRms = 0f
-    private var currentGain = 1.0f
-    private var hasActiveEnvelope = false
-
-    init {
-        val rc = 1.0 / (2.0 * PI * HIGHPASS_CUTOFF_HZ)
-        val dt = 1.0 / safeRate.toDouble()
-        hpfAlpha = (rc / (rc + dt)).toFloat().coerceIn(0.85f, 0.999f)
-    }
-
-    fun reset() {
-        prevX = 0f
-        prevY = 0f
-        envRms = 0f
-        currentGain = 1.0f
-        hasActiveEnvelope = false
-    }
-
-    fun processFrameInPlace(samples: ShortArray, sampleCount: Int = samples.size) {
-        val count = sampleCount.coerceIn(0, samples.size)
-        if (count <= 0) return
-
-        val filtered = FloatArray(count)
-        var sumSq = 0.0
-        for (i in 0 until count) {
-            val x = samples[i].toFloat() / 32768f
-            val y = hpfAlpha * (prevY + x - prevX)
-            prevX = x
-            prevY = y
-            filtered[i] = y
-            sumSq += y.toDouble() * y.toDouble()
-        }
-
-        val frameRms = sqrt(sumSq / count.toDouble()).toFloat()
-        val frameDurationSec = count.toFloat() / safeRate.toFloat()
-
-        val desiredGain = if (frameRms < SILENCE_GATE_RMS) {
-            hasActiveEnvelope = false
-            envRms = 0f
-            1.0f
-        } else {
-            if (!hasActiveEnvelope) {
-                envRms = frameRms
-                hasActiveEnvelope = true
-            } else {
-                val rmsTauSec = if (frameRms > envRms) RMS_ATTACK_SEC else RMS_RELEASE_SEC
-                val rmsCoef = 1f - exp((-frameDurationSec / rmsTauSec).toDouble()).toFloat()
-                envRms += (frameRms - envRms) * rmsCoef
-            }
-            (TARGET_ACTIVE_RMS / envRms.coerceAtLeast(SILENCE_GATE_RMS))
-                .coerceIn(MIN_LEVEL_GAIN, MAX_LEVEL_GAIN)
-        }
-
-        val prevGain = currentGain
-        val gainTauSec = if (desiredGain < currentGain) GAIN_ATTACK_SEC else GAIN_RELEASE_SEC
-        val gainCoef = 1f - exp((-frameDurationSec / gainTauSec).toDouble()).toFloat()
-        val nextGain = (currentGain + (desiredGain - currentGain) * gainCoef)
-            .coerceIn(MIN_LEVEL_GAIN, MAX_LEVEL_GAIN)
-        currentGain = nextGain
-
-        val gainDelta = nextGain - prevGain
-        val invCount = 1f / count.toFloat()
-        for (i in 0 until count) {
-            val g = prevGain + gainDelta * (i * invCount)
-            val driven = filtered[i] * g
-            val limited = PcmLimiterMath.softLimitWithCeiling(
-                normalized = driven,
-                threshold = LIMITER_THRESHOLD_LINEAR,
-                ceiling = LIMITER_CEILING_LINEAR
-            )
-            samples[i] = (limited * 32767f).roundToInt().coerceIn(-32768, 32767).toShort()
-        }
-    }
-
-    companion object {
-        const val HIGHPASS_CUTOFF_HZ: Double = 95.0
-        const val SILENCE_GATE_RMS: Float = 0.00251f // ~ -52 dBFS
-        const val TARGET_ACTIVE_RMS: Float = 0.18836f // ~ -14.5 dBFS
-        const val MIN_LEVEL_GAIN: Float = 0.65f // ~ -3.7 dB
-        const val MAX_LEVEL_GAIN: Float = 2.6607f // ~ +8.5 dB
-        const val RMS_ATTACK_SEC: Float = 0.120f
-        const val RMS_RELEASE_SEC: Float = 0.280f
-        const val GAIN_ATTACK_SEC: Float = 0.035f
-        const val GAIN_RELEASE_SEC: Float = 0.260f
-        const val LIMITER_THRESHOLD_LINEAR: Float = 0.74989f // -2.5 dBFS soft knee
-        const val LIMITER_CEILING_LINEAR: Float = 0.89125f // -1.0 dBFS ceiling
     }
 }
 

@@ -1335,7 +1335,7 @@ class SoundEngine(
                 var fadeInFramePos = 0
 
                 val streamingGainDb = if (prefs.normalizeVolume.value) {
-                    card.normalizedGainDb.coerceIn(PcmLoudnessNormalizer.MIN_NORM_GAIN_DB, 6.0f)
+                    card.normalizedGainDb.coerceIn(-3.0f, 3.0f)
                 } else {
                     0f
                 }
@@ -1576,9 +1576,6 @@ class SoundEngine(
             .coerceAtLeast(frameSamples.toLong())
 
         val mixerFrame = ShortArray(frameSamples)
-        val uplinkFrame = ShortArray(frameSamples)
-        val uplinkConditioner = VoipMusicUplinkConditioner(sampleRate = resolvedRate)
-        var wasInVoipConditioning = false
         val monitorStereoFrame = if (OutputDeviceRoutingPolicy.shouldUseStereoMonitor(resolvedChannels)) {
             ShortArray(framesPerChunk * monitorChannels)
         } else {
@@ -1665,24 +1662,8 @@ class SoundEngine(
                         isElevatedActive = elevatedUplinkActive
                     )
                     if (hasSamplesToSend) {
-                        val inVoipOrGame = elevatedUplinkActive && (
-                            audioModeNow == AudioManager.MODE_IN_COMMUNICATION ||
-                                audioModeNow == AudioManager.MODE_IN_CALL
-                            )
-                        val uplinkSamplesToSend = if (inVoipOrGame) {
-                            if (!wasInVoipConditioning) {
-                                uplinkConditioner.reset()
-                                wasInVoipConditioning = true
-                            }
-                            System.arraycopy(mixerFrame, 0, uplinkFrame, 0, frameSamples)
-                            uplinkConditioner.processFrameInPlace(uplinkFrame, frameSamples)
-                            uplinkFrame
-                        } else {
-                            wasInVoipConditioning = false
-                            mixerFrame
-                        }
                         sendFrameToActiveUplink(
-                            frame = uplinkSamplesToSend,
+                            frame = mixerFrame,
                             sampleCount = frameSamples,
                             srcSampleRate = resolvedRate,
                             srcChannels = resolvedChannels,
@@ -2797,14 +2778,10 @@ class SoundEngine(
 
             // Avoid spawning repeated su/tinymix subprocesses during live gameplay/calls when mic block state is unchanged.
             val desiredBlock = !desiredVoice
-            val applyNow = System.currentTimeMillis()
-            if (lastAppliedMicBlock != desiredBlock ||
-                trigger.startsWith("audio_mode_") ||
-                (sourcesChanged && (applyNow - lastMicMixApplyMs) >= 1500L)
-            ) {
+            if (lastAppliedMicBlock != desiredBlock) {
                 rootChecker.applyMicBlockState(blockMic = desiredBlock)
                 lastAppliedMicBlock = desiredBlock
-                lastMicMixApplyMs = applyNow
+                lastMicMixApplyMs = System.currentTimeMillis()
             }
             if (sourcesChanged) {
                 logActiveRoutingSnapshot(trigger)

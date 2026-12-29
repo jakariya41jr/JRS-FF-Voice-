@@ -357,24 +357,25 @@ class ClipPcmPipelineTest {
         assertEquals(320L, eff)
 
         val target = com.example.audio.RootUplinkFlowPolicy.TARGET_CUSHION_STREAM_MS
-        // Critically low cushion (< target - 160ms) triggers instant refill (0ms sleep)
+        assertEquals(400L, target)
+        // Critically low cushion (< target - 220ms) triggers instant refill (0ms sleep)
         assertEquals(
             0L,
             com.example.audio.RootUplinkFlowPolicy.computeFrameSleepMs(
                 frameMs = 20L,
                 targetCushionMs = target,
                 hasFreshReport = true,
-                effectiveRemoteMs = target - 180L
+                effectiveRemoteMs = target - 240L
             )
         )
-        // Mildly low cushion uses smooth 14ms / 18ms pacing without zero-sleep bursts
+        // Mildly low cushion uses smooth 16ms / 18ms pacing without zero-sleep bursts
         assertEquals(
-            14L,
+            16L,
             com.example.audio.RootUplinkFlowPolicy.computeFrameSleepMs(
                 frameMs = 20L,
                 targetCushionMs = target,
                 hasFreshReport = true,
-                effectiveRemoteMs = target - 80L
+                effectiveRemoteMs = target - 100L
             )
         )
         assertEquals(
@@ -383,7 +384,7 @@ class ClipPcmPipelineTest {
                 frameMs = 20L,
                 targetCushionMs = target,
                 hasFreshReport = true,
-                effectiveRemoteMs = target - 40L
+                effectiveRemoteMs = target - 50L
             )
         )
         // Healthy cushion paces steadily at nominal 20ms
@@ -403,7 +404,7 @@ class ClipPcmPipelineTest {
                 frameMs = 20L,
                 targetCushionMs = target,
                 hasFreshReport = true,
-                effectiveRemoteMs = target + 150L
+                effectiveRemoteMs = target + 160L
             )
         )
         assertEquals(
@@ -412,7 +413,7 @@ class ClipPcmPipelineTest {
                 frameMs = 20L,
                 targetCushionMs = target,
                 hasFreshReport = true,
-                effectiveRemoteMs = target + 260L
+                effectiveRemoteMs = target + 300L
             )
         )
         // Missing/stale report falls back to nominal 20ms pacing
@@ -425,48 +426,6 @@ class ClipPcmPipelineTest {
                 effectiveRemoteMs = 0L
             )
         )
-    }
-
-    @Test
-    fun voipMusicUplinkConditioner_cleansSubBassLiftsQuietPassagesAndKeepsSilenceClean() {
-        val rate = 48000
-        val frameSamples = 960
-        val conditioner = com.example.audio.VoipMusicUplinkConditioner(sampleRate = rate)
-
-        // 1. 40 Hz sub-bass at moderate level is attenuated by the ~95 Hz HPF
-        val subOut = ShortArray(frameSamples)
-        var phaseIdx = 0
-        repeat(10) {
-            for (i in 0 until frameSamples) {
-                subOut[i] = (sin(2.0 * PI * 40.0 * phaseIdx / rate) * 18000.0).toInt().toShort()
-                phaseIdx++
-            }
-            conditioner.processFrameInPlace(subOut, frameSamples)
-        }
-        val subPeak = subOut.maxOf { abs(it.toInt()) }
-        assertTrue("Expected 40Hz sub-bass attenuated noticeably below quiet-boosted full scale, got peak=$subPeak", subPeak < 22000)
-
-        // 2. Quiet -26 dBFS vocal/synth melody (800 Hz, ~1640 amp) gets lifted well above GVoice VAD gate without clipping
-        conditioner.reset()
-        val quietOut = ShortArray(frameSamples)
-        phaseIdx = 0
-        repeat(20) {
-            for (i in 0 until frameSamples) {
-                quietOut[i] = (sin(2.0 * PI * 800.0 * phaseIdx / rate) * 1640.0).toInt().toShort()
-                phaseIdx++
-            }
-            conditioner.processFrameInPlace(quietOut, frameSamples)
-        }
-        val quietPeak = quietOut.maxOf { abs(it.toInt()) }
-        val ceilingShort = (com.example.audio.VoipMusicUplinkConditioner.LIMITER_CEILING_LINEAR * 32767f).toInt() + 2
-        assertTrue("Expected quiet -26 dBFS passage lifted from 1640 to >= 3200, got $quietPeak", quietPeak >= 3200)
-        assertTrue("Expected peak ($quietPeak) <= -1.0 dBFS ceiling ($ceilingShort)", quietPeak <= ceilingShort)
-
-        // 3. True digital silence stays digital zero (never lifts noise floor)
-        conditioner.reset()
-        val silence = ShortArray(frameSamples)
-        conditioner.processFrameInPlace(silence, frameSamples)
-        assertEquals(0, silence.maxOf { abs(it.toInt()) })
     }
 }
 

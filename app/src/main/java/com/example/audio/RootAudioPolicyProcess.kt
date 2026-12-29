@@ -951,16 +951,18 @@ object RootAudioPolicyProcess {
                 if (curResetSeq != lastSeenResetSeq) {
                     lastSeenResetSeq = curResetSeq
                     wasClipGap = true
+                    clipHadAudio = false
+                    silentFramesAfterClip = 0
                     transitionClipPhase(PumpStreamPhase.IDLE, ringBuffer.available())
                 }
 
-                // Wait briefly when transitioning from IDLE so initial burst frames settle before consuming frame 1.
-                if (clipPhase == PumpStreamPhase.IDLE && ringBuffer.available() in 1 until (frameSamples * 3)) {
+                // Wait briefly ONLY on fresh clip start (never mid-stream) so the first 2 frames settle cleanly.
+                if (clipPhase == PumpStreamPhase.IDLE && !clipHadAudio && ringBuffer.available() in 1 until (frameSamples * 2)) {
                     var spins = 0
-                    while (running.get() && spins < 5 && ringBuffer.available() < frameSamples * 3) {
+                    while (running.get() && spins < 3 && ringBuffer.available() < frameSamples * 2) {
                         spins++
                         try {
-                            Thread.sleep(6L)
+                            Thread.sleep(5L)
                         } catch (_: InterruptedException) {
                             break
                         }
@@ -977,10 +979,10 @@ object RootAudioPolicyProcess {
                 val clipCount = ringBuffer.popInto(clipFrame, frameSamples)
                 if (clipCount > 0) {
                     if (wasClipGap) {
-                        if (clipHadAudio) {
+                        if (clipHadAudio && silentFramesAfterClip >= 2) {
                             midClipUnderruns++
                         }
-                        val fadeInLen = minOf(64, clipCount)
+                        val fadeInLen = minOf(48, clipCount)
                         for (i in 0 until fadeInLen) {
                             val t = (i + 1).toFloat() / fadeInLen.toFloat()
                             val gain = (0.5 * (1.0 - kotlin.math.cos(kotlin.math.PI * t))).toFloat()
@@ -989,7 +991,7 @@ object RootAudioPolicyProcess {
                     }
                     clipHadAudio = true
                     silentFramesAfterClip = 0
-                    wasClipGap = clipCount < frameSamples
+                    wasClipGap = false
                     val availAfterPop = ringBuffer.available()
                     transitionClipPhase(PumpStreamPhase.ACTIVE, availAfterPop)
                     if (pumpFrameCounter % 4L == 0L) {
@@ -1001,6 +1003,9 @@ object RootAudioPolicyProcess {
                         if (silentFramesAfterClip == 1) {
                             emitLine("BUF:0")
                         }
+                        if (silentFramesAfterClip >= 2) {
+                            wasClipGap = true
+                        }
                         if (silentFramesAfterClip >= 25) {
                             if (midClipUnderruns > 0L || maxPumpGapMs > 45L) {
                                 emitLine("LOG:UnderrunTelemetry midClipUnderruns=$midClipUnderruns maxPumpGapMs=$maxPumpGapMs")
@@ -1010,8 +1015,9 @@ object RootAudioPolicyProcess {
                             maxPumpGapMs = 0L
                             silentFramesAfterClip = 0
                         }
+                    } else {
+                        wasClipGap = true
                     }
-                    wasClipGap = true
                     transitionClipPhase(PumpStreamPhase.IDLE, 0)
                 }
 
@@ -1053,7 +1059,7 @@ object RootAudioPolicyProcess {
                     }
                     clipCount > 0 -> {
                         if (clipCount < frameSamples) {
-                            val tailLen = minOf(128, frameSamples - clipCount)
+                            val tailLen = minOf(32, frameSamples - clipCount)
                             val startSample = clipFrame[clipCount - 1].toFloat()
                             for (i in 0 until tailLen) {
                                 val fade = 1f - ((i + 1).toFloat() / tailLen.toFloat())
