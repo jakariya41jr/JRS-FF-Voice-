@@ -1488,7 +1488,6 @@ class SoundEngine(
         // applies UnderrunGuardrail fade recovery, and feeds Root uplink without blocking on UI or My Voice.
         var totalWrittenFrames = 0L
         var totalConsumedSamples = 0L
-        var chunkCounter = 0
         val expectedTotalSamples = ((totalDurMs * resolvedRate.toLong() * resolvedChannels.toLong()) / 1000L)
             .coerceAtLeast(frameSamples.toLong())
 
@@ -1508,13 +1507,6 @@ class SoundEngine(
                 try {
                     var nextFrameDeadlineNs = System.nanoTime()
                 while (!isCancelledNow()) {
-                    if (chunkCounter > 0 && chunkCounter % 100 == 0 && !accessGateCheck()) {
-                        cancelled.set(true)
-                        engineScope.launch { shutdown() }
-                        break
-                    }
-                    chunkCounter++
-
                     val read = ring.readInto(mixerFrame, 0, frameSamples)
                     val isEos = ring.isEndOfStream
                     val hasSamplesToSend: Boolean
@@ -1637,8 +1629,18 @@ class SoundEngine(
             start()
         }
 
-        // Wait until mixer thread finishes (or cancels).
+        // Wait until mixer thread finishes (or cancels), running security gate checks off the audio thread.
+        var lastGateCheckMs = System.currentTimeMillis()
         while (mixerThread.isAlive && !isCancelledNow()) {
+            val nowMs = System.currentTimeMillis()
+            if (nowMs - lastGateCheckMs >= 2000L) {
+                lastGateCheckMs = nowMs
+                if (!accessGateCheck()) {
+                    cancelled.set(true)
+                    engineScope.launch { shutdown() }
+                    break
+                }
+            }
             try {
                 mixerThread.join(40L)
             } catch (_: InterruptedException) {

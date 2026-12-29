@@ -899,6 +899,7 @@ object RootAudioPolicyProcess {
         var micPhase = PumpStreamPhase.IDLE
         var lastSeenResetSeq = clipResetSeq.get()
         var pumpFrameCounter = 0L
+        var wasClipGap = true
 
         fun transitionClipPhase(next: PumpStreamPhase, @Suppress("UNUSED_PARAMETER") clipAvail: Int) {
             clipPhase = next
@@ -925,13 +926,24 @@ object RootAudioPolicyProcess {
                 val curResetSeq = clipResetSeq.get()
                 if (curResetSeq != lastSeenResetSeq) {
                     lastSeenResetSeq = curResetSeq
+                    wasClipGap = true
                     transitionClipPhase(PumpStreamPhase.IDLE, ringBuffer.available())
                 }
 
                 val clipCount = ringBuffer.popInto(clipFrame, frameSamples)
                 if (clipCount > 0) {
+                    if (wasClipGap) {
+                        val fadeInLen = minOf(64, clipCount)
+                        for (i in 0 until fadeInLen) {
+                            val t = (i + 1).toFloat() / fadeInLen.toFloat()
+                            val gain = (0.5 * (1.0 - kotlin.math.cos(kotlin.math.PI * t))).toFloat()
+                            clipFrame[i] = (clipFrame[i].toFloat() * gain).roundToInt().toShort()
+                        }
+                    }
+                    wasClipGap = clipCount < frameSamples
                     transitionClipPhase(PumpStreamPhase.ACTIVE, ringBuffer.available())
                 } else {
+                    wasClipGap = true
                     transitionClipPhase(PumpStreamPhase.IDLE, 0)
                 }
 

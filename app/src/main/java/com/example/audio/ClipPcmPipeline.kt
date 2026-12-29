@@ -317,11 +317,13 @@ class StreamingLinearResampler(
 
     private var hasPrevSample = false
     private var prevSample = 0f
+    private var prevSample2 = 0f
     private var nextSrcPos = 0.0
 
     fun reset() {
         hasPrevSample = false
         prevSample = 0f
+        prevSample2 = 0f
         nextSrcPos = 0.0
     }
 
@@ -359,22 +361,41 @@ class StreamingLinearResampler(
         val out = ShortArray(estimatedOut)
         var outCount = 0
 
-        // Treat index -1 as prevSample from the preceding chunk to maintain seamless phase.
+        // Treat index -1 as prevSample and -2 as prevSample2 to maintain seamless cubic phase.
         val lastAvailableIndex = (monoFrames - 1).toDouble()
+        fun sampleAt(idx: Int): Float = when {
+            idx >= monoFrames -> mono[monoFrames - 1].toFloat()
+            idx >= 0 -> mono[idx].toFloat()
+            idx == -1 -> if (hasPrevSample) prevSample else mono[0].toFloat()
+            else -> if (hasPrevSample) prevSample2 else mono[0].toFloat()
+        }
+
         var pos = nextSrcPos
         while (pos <= lastAvailableIndex && outCount < out.size) {
-            val idx0 = kotlin.math.floor(pos).toInt()
-            val frac = (pos - idx0).toFloat()
-            val s0 = when {
-                idx0 < 0 -> if (hasPrevSample) prevSample else mono[0].toFloat()
-                else -> mono[idx0].toFloat()
+            val idx1 = kotlin.math.floor(pos).toInt()
+            val frac = (pos - idx1).toFloat()
+            val interpolated = if (monoFrames < 2 || idx1 + 2 >= monoFrames) {
+                val s0 = sampleAt(idx1)
+                val s1 = sampleAt(idx1 + 1)
+                s0 + (s1 - s0) * frac
+            } else {
+                val p0 = sampleAt(idx1 - 1)
+                val p1 = sampleAt(idx1)
+                val p2 = sampleAt(idx1 + 1)
+                val p3 = sampleAt(idx1 + 2)
+                PcmResampler.cubicCatmullRom(p0, p1, p2, p3, frac)
             }
-            val idx1 = (idx0 + 1).coerceIn(0, monoFrames - 1)
-            val s1 = mono[idx1].toFloat()
-            out[outCount++] = (s0 + (s1 - s0) * frac).roundToInt().coerceIn(-32768, 32767).toShort()
+            out[outCount++] = interpolated.roundToInt().coerceIn(-32768, 32767).toShort()
             pos += step
         }
 
+        prevSample2 = if (monoFrames >= 2) {
+            mono[monoFrames - 2].toFloat()
+        } else if (hasPrevSample) {
+            prevSample
+        } else {
+            mono[0].toFloat()
+        }
         prevSample = mono[monoFrames - 1].toFloat()
         hasPrevSample = true
         // Shift fractional position relative to the start of the next chunk.

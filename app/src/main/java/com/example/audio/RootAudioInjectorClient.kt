@@ -59,16 +59,40 @@ object PcmResampler {
             .coerceAtLeast(1)
         val out = ShortArray(outCount)
         val ratio = srcRate.toDouble() / dstRate.toDouble()
+        val lastIdx = monoCount - 1
         for (i in 0 until outCount) {
             val srcPos = i * ratio
-            val idx0 = srcPos.toInt().coerceIn(0, monoCount - 1)
-            val idx1 = (idx0 + 1).coerceAtMost(monoCount - 1)
-            val frac = (srcPos - idx0).toFloat()
-            val s0 = mono[idx0].toFloat()
-            val s1 = mono[idx1].toFloat()
-            out[i] = (s0 + (s1 - s0) * frac).roundToInt().coerceIn(-32768, 32767).toShort()
+            val idx1 = srcPos.toInt().coerceIn(0, lastIdx)
+            val frac = (srcPos - idx1).toFloat()
+            val interpolated = if (monoCount < 4 || idx1 == 0 || idx1 >= lastIdx) {
+                val s0 = mono[idx1].toFloat()
+                val s1 = mono[(idx1 + 1).coerceAtMost(lastIdx)].toFloat()
+                s0 + (s1 - s0) * frac
+            } else {
+                val p0 = mono[idx1 - 1].toFloat()
+                val p1 = mono[idx1].toFloat()
+                val p2 = mono[idx1 + 1].toFloat()
+                val p3 = mono[(idx1 + 2).coerceAtMost(lastIdx)].toFloat()
+                cubicCatmullRom(p0, p1, p2, p3, frac)
+            }
+            out[i] = interpolated.roundToInt().coerceIn(-32768, 32767).toShort()
         }
         return out
+    }
+
+    /**
+     * 4-point Catmull-Rom cubic interpolation (exact at t=0 -> p1 and t=1 -> p2) to eliminate
+     * linear-interpolation aliasing and high-frequency dulling when resampling 44.1kHz -> 48kHz.
+     */
+    internal fun cubicCatmullRom(p0: Float, p1: Float, p2: Float, p3: Float, t: Float): Float {
+        if (t <= 0f) return p1
+        if (t >= 1f) return p2
+        val t2 = t * t
+        val t3 = t2 * t
+        val a0 = -0.5f * p0 + 1.5f * p1 - 1.5f * p2 + 0.5f * p3
+        val a1 = p0 - 2.5f * p1 + 2.0f * p2 - 0.5f * p3
+        val a2 = -0.5f * p0 + 0.5f * p2
+        return a0 * t3 + a1 * t2 + a2 * t + p1
     }
 }
 

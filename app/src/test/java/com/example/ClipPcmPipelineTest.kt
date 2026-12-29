@@ -321,5 +321,28 @@ class ClipPcmPipelineTest {
             tempFile.delete()
         }
     }
+
+    @Test
+    fun pcmResampler_cubicInterpolationMatchesHighFreqSineAccurately() {
+        val srcRate = 44100
+        val dstRate = 48000
+        val freq = 4000.0
+        val srcFrames = 4410
+        val src = ShortArray(srcFrames) { i ->
+            (sin(2.0 * PI * freq * i / srcRate) * 16000.0).toInt().toShort()
+        }
+        val resampled = PcmResampler.toMonoAndResample(src, src.size, srcRate, 1, dstRate)
+        // Skip small boundary window and verify RMS error against ideal 4kHz sine at 48kHz is tiny
+        var errSq = 0.0
+        var refSq = 0.0
+        for (i in 16 until resampled.size - 16) {
+            val expected = sin(2.0 * PI * freq * i / dstRate) * 16000.0
+            val diff = resampled[i].toDouble() - expected
+            errSq += diff * diff
+            refSq += expected * expected
+        }
+        val snrDb = 10.0 * kotlin.math.log10(refSq / errSq.coerceAtLeast(1e-9))
+        assertTrue("Expected cubic resampler SNR > 45 dB at 4kHz (44.1->48kHz), got $snrDb dB", snrDb > 45.0)
+    }
 }
 

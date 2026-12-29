@@ -127,7 +127,7 @@ object PcmLimiterMath {
 object PcmLoudnessNormalizer {
     const val TARGET_RMS_DBFS: Float = -16.0f
     const val TARGET_PEAK_CEILING_DBFS: Float = -1.5f
-    const val MIN_NORM_GAIN_DB: Float = -12.0f
+    const val MIN_NORM_GAIN_DB: Float = -9.0f
     const val MAX_NORM_GAIN_DB: Float = 12.0f
 
     data class LoudnessAnalysis(
