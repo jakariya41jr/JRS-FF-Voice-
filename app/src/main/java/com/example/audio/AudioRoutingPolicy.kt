@@ -428,7 +428,7 @@ enum class CallMonitorMode(
     companion object {
         fun fromKey(raw: String?): CallMonitorMode {
             val clean = raw?.trim()?.lowercase().orEmpty()
-            return entries.firstOrNull { it.storageKey == clean } ?: FULL
+            return entries.firstOrNull { it.storageKey == clean } ?: LOW
         }
     }
 }

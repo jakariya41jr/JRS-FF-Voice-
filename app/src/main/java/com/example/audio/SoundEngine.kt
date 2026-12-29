@@ -1556,9 +1556,8 @@ class SoundEngine(
         var lastTrackVol = (steadyVolumeScalar() * initialMonitorGainMult).coerceIn(0f, 1f)
         var lastLoopNs = 0L
         var maxLoopGapMs = 0L
-        var cachedAudioMode = currentAudioMode
-        var cachedHasHeadset = hasExternalHeadset
-        var pumpIter = 0
+        val cachedAudioMode = java.util.concurrent.atomic.AtomicInteger(currentAudioMode)
+        val cachedHasHeadset = AtomicBoolean(hasExternalHeadset)
 
         val mixerThread = Thread {
             runCatching { AndroidProcess.setThreadPriority(AndroidProcess.THREAD_PRIORITY_AUDIO) }
@@ -1566,11 +1565,6 @@ class SoundEngine(
                 try {
                     var nextFrameDeadlineNs = System.nanoTime()
                 while (!isCancelledNow()) {
-                    pumpIter++
-                    if (pumpIter % 25 == 0) {
-                        cachedAudioMode = runCatching { audioManager.mode }.getOrDefault(cachedAudioMode)
-                        cachedHasHeadset = isExternalHeadsetConnected()
-                    }
                     val nowLoopNs = System.nanoTime()
                     if (lastLoopNs > 0L) {
                         val gapMs = (nowLoopNs - lastLoopNs) / 1_000_000L
@@ -1623,7 +1617,7 @@ class SoundEngine(
                     val elevatedUplinkActive = (activeEngine.backendType == AudioBackendType.ROOT ||
                         activeEngine.backendType == AudioBackendType.SHIZUKU) && activeEngine.isRunning
                     val uplinkGain = volScalar * OutputDeviceRoutingPolicy.voipUplinkHeadroomScalar(
-                        audioMode = cachedAudioMode,
+                        audioMode = cachedAudioMode.get(),
                         isElevatedActive = elevatedUplinkActive
                     )
                     if (hasSamplesToSend) {
@@ -1639,10 +1633,10 @@ class SoundEngine(
                         if (track != null) {
                             try {
                                 val liveMonitorMult = OutputDeviceRoutingPolicy.resolveCallMonitorGain(
-                                    audioMode = cachedAudioMode,
+                                    audioMode = cachedAudioMode.get(),
                                     isElevatedInjectionActive = elevatedUplinkActive,
                                     mode = prefs.callMonitorMode.value,
-                                    hasExternalHeadset = cachedHasHeadset
+                                    hasExternalHeadset = cachedHasHeadset.get()
                                 )
                                 val targetTrackVol = (volScalar * liveMonitorMult).coerceIn(0f, 1f)
                                 if (kotlin.math.abs(targetTrackVol - lastTrackVol) > 0.002f) {
@@ -1682,22 +1676,51 @@ class SoundEngine(
                             .coerceIn(0f, 1f)
                     }
 
-                        // Prime elevated uplink with the initial pre-buffer cushion before engaging steady 20ms pacing.
+                        // Prime elevated uplink with initial pre-buffer cushion, then lock pacing via Root buffer telemetry.
                         if (elevatedUplinkActive || track == null) {
                             if (totalConsumedSamples <= prebufferSamples.toLong()) {
                                 nextFrameDeadlineNs = System.nanoTime()
                             } else {
-                                nextFrameDeadlineNs += frameMs * 1_000_000L
-                                val sleepNs = nextFrameDeadlineNs - System.nanoTime()
-                                if (sleepNs > 1_000_000L) {
-                                    try {
-                                        Thread.sleep(sleepNs / 1_000_000L, (sleepNs % 1_000_000L).toInt())
-                                    } catch (_: InterruptedException) {
-                                        break
+                                var targetSleepMs = frameMs
+                                if (activeEngine.backendType == AudioBackendType.ROOT && activeEngine.isRunning) {
+                                    val nowWallMs = System.currentTimeMillis()
+                                    val reportMs = injectorClient.lastRemoteBufferReportMs
+                                    val hasFreshReport = reportMs > 0L &&
+                                        (nowWallMs - reportMs) <= RootUplinkFlowPolicy.REPORT_STALE_TIMEOUT_MS
+                                    if (hasFreshReport) {
+                                        val effectiveRemoteMs = RootUplinkFlowPolicy.effectiveRemoteBufferMs(
+                                            reportedBufferSamples = injectorClient.remoteBufferSamples,
+                                            samplesSentSinceReport = injectorClient.getSamplesSentSinceReport(),
+                                            sampleRate = injectorClient.activeSampleRate,
+                                            elapsedSinceReportMs = nowWallMs - reportMs
+                                        )
+                                        val targetCushionMs = if (actualStreamPath.get() == "streaming") {
+                                            RootUplinkFlowPolicy.TARGET_CUSHION_STREAM_MS
+                                        } else {
+                                            RootUplinkFlowPolicy.TARGET_CUSHION_CLIP_MS
+                                        }
+                                        targetSleepMs = RootUplinkFlowPolicy.computeFrameSleepMs(
+                                            frameMs = frameMs,
+                                            targetCushionMs = targetCushionMs,
+                                            hasFreshReport = true,
+                                            effectiveRemoteMs = effectiveRemoteMs
+                                        )
                                     }
-                                } else if (sleepNs < -frameMs * 15_000_000L) {
-                                    // Resync deadline cleanly after sustained system jitter (>300ms) while preserving prebuffer cushion.
+                                }
+                                if (targetSleepMs <= 0L) {
                                     nextFrameDeadlineNs = System.nanoTime()
+                                } else {
+                                    nextFrameDeadlineNs += targetSleepMs * 1_000_000L
+                                    val sleepNs = nextFrameDeadlineNs - System.nanoTime()
+                                    if (sleepNs > 1_000_000L) {
+                                        try {
+                                            Thread.sleep(sleepNs / 1_000_000L, (sleepNs % 1_000_000L).toInt())
+                                        } catch (_: InterruptedException) {
+                                            break
+                                        }
+                                    } else if (sleepNs < -frameMs * 15_000_000L) {
+                                        nextFrameDeadlineNs = System.nanoTime()
+                                    }
                                 }
                             }
                         }
@@ -1710,10 +1733,16 @@ class SoundEngine(
             start()
         }
 
-        // Wait until mixer thread finishes (or cancels), running security gate checks off the audio thread.
+        // Wait until mixer thread finishes (or cancels), refreshing audio mode/headset & security gate off the audio thread.
         var lastGateCheckMs = System.currentTimeMillis()
+        var lastRoutePollMs = lastGateCheckMs
         while (mixerThread.isAlive && !isCancelledNow()) {
             val nowMs = System.currentTimeMillis()
+            if (nowMs - lastRoutePollMs >= 500L) {
+                lastRoutePollMs = nowMs
+                cachedAudioMode.set(runCatching { audioManager.mode }.getOrDefault(cachedAudioMode.get()))
+                cachedHasHeadset.set(isExternalHeadsetConnected())
+            }
             if (nowMs - lastGateCheckMs >= 2000L) {
                 lastGateCheckMs = nowMs
                 if (!accessGateCheck()) {
@@ -2849,12 +2878,6 @@ class SoundEngine(
                         }
                     }
                     break
-                }
-                if (activeEngine.backendType == AudioBackendType.ROOT && activeEngine.isRunning) {
-                    runCatching { audioManager.isMicrophoneMute = false }
-                    routeConfigMutex.withLock {
-                        activeEngine.resumeUplink(_myVoiceEnabled.value)
-                    }
                 }
                 if (!AudioCaptureAttachmentPolicy.shouldRetryCaptureAttachment(elevatedActive, elapsed, polled)) {
                     break

@@ -57,7 +57,7 @@ class AppPreferences(context: Context) {
                 CallMonitorMode.FULL
             }
         } else {
-            CallMonitorMode.FULL
+            CallMonitorMode.LOW
         }
     }
 

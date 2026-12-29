@@ -628,7 +628,7 @@ class AudioRoutingPolicyTest {
         assertEquals(CallMonitorMode.LOW, CallMonitorMode.MUTE.next())
         assertEquals(CallMonitorMode.FULL, CallMonitorMode.LOW.next())
         assertEquals(CallMonitorMode.MUTE, CallMonitorMode.FULL.next())
-        assertEquals(CallMonitorMode.FULL, CallMonitorMode.fromKey("unknown"))
+        assertEquals(CallMonitorMode.LOW, CallMonitorMode.fromKey("unknown"))
         assertEquals(CallMonitorMode.LOW, CallMonitorMode.fromKey("low"))
 
         // Wired/USB/BT headsets always hear at 1.0f even when Call Monitor is MUTE

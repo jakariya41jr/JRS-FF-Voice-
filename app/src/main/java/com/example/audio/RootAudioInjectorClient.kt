@@ -11,6 +11,7 @@ import java.nio.ByteOrder
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
 
 /**
@@ -144,6 +145,16 @@ class RootAudioInjectorClient(context: android.content.Context? = null) {
     var excludeUidApplied: Boolean = false
         private set
 
+    @Volatile
+    var remoteBufferSamples: Int = 0
+        private set
+
+    @Volatile
+    var lastRemoteBufferReportMs: Long = 0L
+        private set
+
+    private val samplesSentSinceReport = AtomicLong(0L)
+
     val isRunning: Boolean
         get() = running.get() && process?.isAlive == true
 
@@ -152,6 +163,8 @@ class RootAudioInjectorClient(context: android.content.Context? = null) {
 
     val resolvedAppPackage: String
         get() = contextRef?.get()?.packageName.orEmpty()
+
+    fun getSamplesSentSinceReport(): Long = samplesSentSinceReport.get()
 
     /**
      * Clears any stale process, pipe, reader thread, and cached status before a retry/rebind.
@@ -162,6 +175,9 @@ class RootAudioInjectorClient(context: android.content.Context? = null) {
         lastFailureReason = null
         excludeUidApplied = false
         activeSampleRate = 48000
+        remoteBufferSamples = 0
+        lastRemoteBufferReportMs = 0L
+        samplesSentSinceReport.set(0L)
     }
 
     fun start(
@@ -229,6 +245,13 @@ class RootAudioInjectorClient(context: android.content.Context? = null) {
                             }
                         } else if (trimmed == "PONG") {
                             lastPongAtMs = System.currentTimeMillis()
+                        } else if (trimmed.startsWith("BUF:")) {
+                            val avail = trimmed.removePrefix("BUF:").trim().toIntOrNull()
+                            if (avail != null) {
+                                remoteBufferSamples = avail.coerceAtLeast(0)
+                                samplesSentSinceReport.set(0L)
+                                lastRemoteBufferReportMs = System.currentTimeMillis()
+                            }
                         } else if (trimmed.startsWith("ATTACH_OK")) {
                             attachVerifyOk = true
                             attachLatch?.countDown()
@@ -319,6 +342,9 @@ class RootAudioInjectorClient(context: android.content.Context? = null) {
     }
 
     fun stopClip(myVoiceEnabled: Boolean) {
+        remoteBufferSamples = 0
+        lastRemoteBufferReportMs = 0L
+        samplesSentSinceReport.set(0L)
         if (!isRunning) return
         sendControlPacket(RootAudioPolicyProcess.CMD_STOP_CLIP, myVoiceEnabled)
     }
@@ -419,6 +445,7 @@ class RootAudioInjectorClient(context: android.content.Context? = null) {
                     out.writeByte(voiceByte)
                     out.writeInt(byteLen)
                     out.write(pcmPayloadBytes, 0, byteLen)
+                    samplesSentSinceReport.addAndGet(chunkCount.toLong())
                     offset += chunkCount
                     if (offset >= sampleCount) {
                         out.flush()

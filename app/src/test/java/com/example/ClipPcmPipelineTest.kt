@@ -344,5 +344,58 @@ class ClipPcmPipelineTest {
         val snrDb = 10.0 * kotlin.math.log10(refSq / errSq.coerceAtLeast(1e-9))
         assertTrue("Expected cubic resampler SNR > 45 dB at 4kHz (44.1->48kHz), got $snrDb dB", snrDb > 45.0)
     }
+
+    @Test
+    fun rootUplinkFlowPolicy_locksPacingToRemoteBufferWithoutClockDrift() {
+        // 48kHz: 24,000 samples reported = 500ms; +4800 sent since report (+100ms); -80ms elapsed -> 520ms effective
+        val eff = com.example.audio.RootUplinkFlowPolicy.effectiveRemoteBufferMs(
+            reportedBufferSamples = 24_000,
+            samplesSentSinceReport = 4_800L,
+            sampleRate = 48_000,
+            elapsedSinceReportMs = 80L
+        )
+        assertEquals(520L, eff)
+
+        // Critically low cushion triggers instant refill (0ms sleep)
+        assertEquals(
+            0L,
+            com.example.audio.RootUplinkFlowPolicy.computeFrameSleepMs(
+                frameMs = 20L,
+                targetCushionMs = 600L,
+                hasFreshReport = true,
+                effectiveRemoteMs = 250L
+            )
+        )
+        // Healthy cushion paces steadily at nominal 20ms
+        assertEquals(
+            20L,
+            com.example.audio.RootUplinkFlowPolicy.computeFrameSleepMs(
+                frameMs = 20L,
+                targetCushionMs = 600L,
+                hasFreshReport = true,
+                effectiveRemoteMs = 600L
+            )
+        )
+        // Excess cushion applies gentle backoff so 4s ring buffer never overflows
+        assertTrue(
+            com.example.audio.RootUplinkFlowPolicy.computeFrameSleepMs(
+                frameMs = 20L,
+                targetCushionMs = 600L,
+                hasFreshReport = true,
+                effectiveRemoteMs = 950L
+            ) > 20L
+        )
+        // Missing/stale report falls back to nominal 20ms pacing
+        assertEquals(
+            20L,
+            com.example.audio.RootUplinkFlowPolicy.computeFrameSleepMs(
+                frameMs = 20L,
+                targetCushionMs = 600L,
+                hasFreshReport = false,
+                effectiveRemoteMs = 0L
+            )
+        )
+    }
 }
+
 

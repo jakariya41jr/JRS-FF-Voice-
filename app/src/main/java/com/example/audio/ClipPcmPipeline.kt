@@ -524,3 +524,49 @@ object ClipPcmFormatter {
         return out
     }
 }
+
+/**
+ * Pure-Kotlin flow-control pacing helper locking SoundEngine's mixer pump to RootAudioPolicyProcess's
+ * actual AudioTrack hardware drain rate, eliminating clock-drift underruns on long music tracks.
+ */
+object RootUplinkFlowPolicy {
+    const val TARGET_CUSHION_STREAM_MS: Long = 600L
+    const val TARGET_CUSHION_CLIP_MS: Long = 240L
+    const val REPORT_STALE_TIMEOUT_MS: Long = 1_500L
+
+    fun effectiveRemoteBufferMs(
+        reportedBufferSamples: Int,
+        samplesSentSinceReport: Long,
+        sampleRate: Int,
+        elapsedSinceReportMs: Long
+    ): Long {
+        val safeRate = sampleRate.coerceAtLeast(8000)
+        val reportedMs = (reportedBufferSamples.coerceAtLeast(0).toLong() * 1000L) / safeRate
+        val sentMs = (samplesSentSinceReport.coerceAtLeast(0L) * 1000L) / safeRate
+        return (reportedMs + sentMs - elapsedSinceReportMs.coerceAtLeast(0L)).coerceAtLeast(0L)
+    }
+
+    /**
+     * Computes target sleep duration in milliseconds for the next 20ms frame given the current
+     * estimated remote ring-buffer cushion. Returns 0 when refilling a low cushion, nominal [frameMs]
+     * when healthy, and gently backs off when well above [targetCushionMs].
+     */
+    fun computeFrameSleepMs(
+        frameMs: Long,
+        targetCushionMs: Long,
+        hasFreshReport: Boolean,
+        effectiveRemoteMs: Long
+    ): Long {
+        val base = frameMs.coerceIn(10L, 40L)
+        if (!hasFreshReport) return base
+        val target = targetCushionMs.coerceIn(120L, 1_500L)
+        return when {
+            effectiveRemoteMs < target - 180L -> 0L
+            effectiveRemoteMs < target - 60L -> base / 3L
+            effectiveRemoteMs > target + 260L -> base + 8L
+            effectiveRemoteMs > target + 140L -> base + 3L
+            else -> base
+        }
+    }
+}
+

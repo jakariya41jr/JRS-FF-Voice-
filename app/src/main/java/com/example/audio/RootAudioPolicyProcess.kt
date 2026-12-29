@@ -626,13 +626,15 @@ object RootAudioPolicyProcess {
                             myVoiceEnabled.set(newVoice)
                             synchronized(micWakeLock) { micWakeLock.notifyAll() }
                             if (len > 0 && len <= 1024) dis.skipBytes(len)
-                            runCatching { session.audioManager.isMicrophoneMute = false }
                             val prevState = runCatching { session.virtualMicTrack.playState }.getOrDefault(-1)
                             if (prevState != AudioTrack.PLAYSTATE_PLAYING) {
-                                runCatching { session.virtualMicTrack.play() }
+                                runCatching {
+                                    session.audioManager.isMicrophoneMute = false
+                                    session.virtualMicTrack.play()
+                                }
+                                val nowState = runCatching { session.virtualMicTrack.playState }.getOrDefault(-1)
+                                emitLine("LOG:StreamState component=TRACK event=UPLINK_REBIND prevPlayState=$prevState nowPlayState=$nowState myVoice=$newVoice")
                             }
-                            val nowState = runCatching { session.virtualMicTrack.playState }.getOrDefault(-1)
-                            emitLine("LOG:StreamState component=TRACK event=UPLINK_REBIND prevPlayState=$prevState nowPlayState=$nowState myVoice=$newVoice")
                         }
                         CMD_VERIFY_ATTACH -> {
                             val newVoice = voiceFlag.toInt() != 0
@@ -944,19 +946,25 @@ object RootAudioPolicyProcess {
 
             while (running.get()) {
                 pumpFrameCounter++
-                if (pumpFrameCounter % 50L == 0L) {
-                    runCatching {
-                        if (session.audioManager.isMicrophoneMute) {
-                            session.audioManager.isMicrophoneMute = false
-                        }
-                    }
-                }
 
                 val curResetSeq = clipResetSeq.get()
                 if (curResetSeq != lastSeenResetSeq) {
                     lastSeenResetSeq = curResetSeq
                     wasClipGap = true
                     transitionClipPhase(PumpStreamPhase.IDLE, ringBuffer.available())
+                }
+
+                // Wait briefly when transitioning from IDLE so initial burst frames settle before consuming frame 1.
+                if (clipPhase == PumpStreamPhase.IDLE && ringBuffer.available() in 1 until (frameSamples * 3)) {
+                    var spins = 0
+                    while (running.get() && spins < 5 && ringBuffer.available() < frameSamples * 3) {
+                        spins++
+                        try {
+                            Thread.sleep(6L)
+                        } catch (_: InterruptedException) {
+                            break
+                        }
+                    }
                 }
 
                 val nowPumpNs = System.nanoTime()
@@ -982,10 +990,17 @@ object RootAudioPolicyProcess {
                     clipHadAudio = true
                     silentFramesAfterClip = 0
                     wasClipGap = clipCount < frameSamples
-                    transitionClipPhase(PumpStreamPhase.ACTIVE, ringBuffer.available())
+                    val availAfterPop = ringBuffer.available()
+                    transitionClipPhase(PumpStreamPhase.ACTIVE, availAfterPop)
+                    if (pumpFrameCounter % 4L == 0L) {
+                        emitLine("BUF:$availAfterPop")
+                    }
                 } else {
                     if (clipHadAudio) {
                         silentFramesAfterClip++
+                        if (silentFramesAfterClip == 1) {
+                            emitLine("BUF:0")
+                        }
                         if (silentFramesAfterClip >= 25) {
                             if (midClipUnderruns > 0L || maxPumpGapMs > 45L) {
                                 emitLine("LOG:UnderrunTelemetry midClipUnderruns=$midClipUnderruns maxPumpGapMs=$maxPumpGapMs")
