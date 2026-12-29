@@ -428,7 +428,7 @@ enum class CallMonitorMode(
     companion object {
         fun fromKey(raw: String?): CallMonitorMode {
             val clean = raw?.trim()?.lowercase().orEmpty()
-            return entries.firstOrNull { it.storageKey == clean } ?: MUTE
+            return entries.firstOrNull { it.storageKey == clean } ?: FULL
         }
     }
 }
@@ -510,23 +510,13 @@ object OutputDeviceRoutingPolicy {
     }
 
     /**
-     * Applies a gentle -2.0 dB VoIP AGC headroom trim during live calls / in-game VC when
-     * elevated injection is active so Messenger / Free Fire / WhatsApp call AGC never pushes
-     * full-scale music/clips into saturation or pumping, while keeping voice notes at full level.
+     * Keeps VoIP/game-VC uplink gain at full 1.0f parity with voice notes so direct calls
+     * and Free Fire receive unattenuated, full-clarity audio.
      */
     fun voipUplinkHeadroomScalar(
-        audioMode: Int,
-        isElevatedActive: Boolean
-    ): Float {
-        if (!isElevatedActive) return 1.0f
-        return if (audioMode == RootSessionRecoveryPolicy.AUDIO_MODE_IN_COMMUNICATION ||
-            audioMode == RootSessionRecoveryPolicy.AUDIO_MODE_IN_CALL
-        ) {
-            0.794328f // -2.0 dB headroom for VoIP/Opus/game-VC AGC
-        } else {
-            1.0f
-        }
-    }
+        @Suppress("UNUSED_PARAMETER") audioMode: Int,
+        @Suppress("UNUSED_PARAMETER") isElevatedActive: Boolean
+    ): Float = 1.0f
 
     fun monitorBufferBytes(
         minBufferBytes: Int,

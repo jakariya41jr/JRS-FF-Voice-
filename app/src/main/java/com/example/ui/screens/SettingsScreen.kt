@@ -1004,7 +1004,7 @@ fun SettingsScreen(
                     )
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
-                        text = "Earphones/Bluetooth always play clearly. On phone speaker during live calls, Mute gives cleanest remote quality, Low lets you hear softly, or Full (1 tap on the floating Hear button).",
+                        text = "Earphones/Bluetooth always play clearly. On phone speaker during live calls, Full lets you hear normally, Low softens speaker volume (22%), or Mute stops speaker echo.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MutedText
                     )

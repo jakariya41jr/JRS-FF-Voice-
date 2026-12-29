@@ -1252,7 +1252,7 @@ class SoundEngine(
                         samples = preDecoded.samples,
                         sampleCount = preDecoded.samples.size,
                         linearGain = loudness.linearGain,
-                        threshold = if (isElevatedActive) 0.94f else 0.85f
+                        threshold = 0.85f
                     )
                     val matched = if (targetRate > 0 || srcRate != outRate) {
                         PcmResampler.toMonoAndResample(
@@ -1340,7 +1340,7 @@ class SoundEngine(
                             channels = safeCh,
                             userGainDb = streamingGainDb,
                             normalizeEnabled = prefs.normalizeVolume.value,
-                            softKneeThreshold = if (isElevatedActive) 0.94f else 0.85f
+                            softKneeThreshold = 0.85f
                         )
                         val capSamples = ClipPcmFormatter.durationSamples(
                             outRate,
@@ -1375,7 +1375,7 @@ class SoundEngine(
                                 samples = samples,
                                 sampleCount = count,
                                 linearGain = clipLinearGain,
-                                threshold = if (isElevatedActive) 0.94f else 0.85f
+                                threshold = 0.85f
                             )
                         }
                         val prepared = streamResampler?.processChunk(samples, count)
@@ -1845,7 +1845,7 @@ class SoundEngine(
             samples = decoded.samples,
             sampleCount = decoded.samples.size,
             linearGain = if (prefs.normalizeVolume.value) ttsLoudness.linearGain else clipLinearGain,
-            threshold = if (isElevatedActive) 0.94f else 0.85f
+            threshold = 0.85f
         )
 
         if (isElevatedActive && !isCancelledNow()) {

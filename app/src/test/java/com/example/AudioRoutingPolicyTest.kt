@@ -628,7 +628,7 @@ class AudioRoutingPolicyTest {
         assertEquals(CallMonitorMode.LOW, CallMonitorMode.MUTE.next())
         assertEquals(CallMonitorMode.FULL, CallMonitorMode.LOW.next())
         assertEquals(CallMonitorMode.MUTE, CallMonitorMode.FULL.next())
-        assertEquals(CallMonitorMode.MUTE, CallMonitorMode.fromKey("unknown"))
+        assertEquals(CallMonitorMode.FULL, CallMonitorMode.fromKey("unknown"))
         assertEquals(CallMonitorMode.LOW, CallMonitorMode.fromKey("low"))
 
         // Wired/USB/BT headsets always hear at 1.0f even when Call Monitor is MUTE
@@ -707,9 +707,9 @@ class AudioRoutingPolicyTest {
             1e-5f
         )
 
-        // VoIP uplink -2 dB AGC headroom applies only during live calls with elevated injection
+        // VoIP/game uplink keeps full 1.0f parity with voice notes across all audio modes
         assertEquals(
-            0.794328f,
+            1.0f,
             OutputDeviceRoutingPolicy.voipUplinkHeadroomScalar(
                 audioMode = RootSessionRecoveryPolicy.AUDIO_MODE_IN_COMMUNICATION,
                 isElevatedActive = true
@@ -717,7 +717,7 @@ class AudioRoutingPolicyTest {
             1e-5f
         )
         assertEquals(
-            0.794328f,
+            1.0f,
             OutputDeviceRoutingPolicy.voipUplinkHeadroomScalar(
                 audioMode = RootSessionRecoveryPolicy.AUDIO_MODE_IN_CALL,
                 isElevatedActive = true

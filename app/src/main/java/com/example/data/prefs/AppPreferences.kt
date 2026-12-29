@@ -51,13 +51,13 @@ class AppPreferences(context: Context) {
             return CallMonitorMode.fromKey(storedMode)
         }
         return if (prefs.contains(KEY_MUTE_MONITOR_IN_CALL)) {
-            if (prefs.getBoolean(KEY_MUTE_MONITOR_IN_CALL, true)) {
+            if (prefs.getBoolean(KEY_MUTE_MONITOR_IN_CALL, false)) {
                 CallMonitorMode.MUTE
             } else {
                 CallMonitorMode.FULL
             }
         } else {
-            CallMonitorMode.MUTE
+            CallMonitorMode.FULL
         }
     }
 
