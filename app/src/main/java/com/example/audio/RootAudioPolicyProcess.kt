@@ -587,9 +587,12 @@ object RootAudioPolicyProcess {
                                 if (shortCount > pcmReadShorts.size) {
                                     pcmReadShorts = ShortArray(shortCount)
                                 }
-                                ByteBuffer.wrap(pcmReadBytes, 0, shortCount * 2).order(ByteOrder.LITTLE_ENDIAN)
-                                    .asShortBuffer()
-                                    .get(pcmReadShorts, 0, shortCount)
+                                var bIdx = 0
+                                for (i in 0 until shortCount) {
+                                    val lo = pcmReadBytes[bIdx++].toInt() and 0xFF
+                                    val hi = pcmReadBytes[bIdx++].toInt()
+                                    pcmReadShorts[i] = ((hi shl 8) or lo).toShort()
+                                }
                                 ringBuffer.push(pcmReadShorts, shortCount)
                             } else if (len > 0) {
                                 dis.skipBytes(len)
@@ -956,10 +959,10 @@ object RootAudioPolicyProcess {
                     transitionClipPhase(PumpStreamPhase.IDLE, ringBuffer.available())
                 }
 
-                // Wait briefly ONLY on fresh clip start (never mid-stream) so the first 2 frames settle cleanly.
-                if (clipPhase == PumpStreamPhase.IDLE && !clipHadAudio && ringBuffer.available() in 1 until (frameSamples * 2)) {
+                // Wait briefly ONLY on fresh clip start (never mid-stream) so the first 4 frames (80ms) settle cleanly.
+                if (clipPhase == PumpStreamPhase.IDLE && !clipHadAudio && ringBuffer.available() in 1 until (frameSamples * 4)) {
                     var spins = 0
-                    while (running.get() && spins < 3 && ringBuffer.available() < frameSamples * 2) {
+                    while (running.get() && spins < 4 && ringBuffer.available() < frameSamples * 4) {
                         spins++
                         try {
                             Thread.sleep(5L)
@@ -994,7 +997,7 @@ object RootAudioPolicyProcess {
                     wasClipGap = false
                     val availAfterPop = ringBuffer.available()
                     transitionClipPhase(PumpStreamPhase.ACTIVE, availAfterPop)
-                    if (pumpFrameCounter % 4L == 0L) {
+                    if (pumpFrameCounter % 2L == 0L) {
                         emitLine("BUF:$availAfterPop")
                     }
                 } else {

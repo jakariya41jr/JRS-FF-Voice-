@@ -138,7 +138,7 @@ fun SettingsScreen(
     diagnosticEntries: List<DiagnosticLogEntry> = emptyList(),
     rootHalGuard: Boolean,
     normalizeVolume: Boolean,
-    callMonitorMode: CallMonitorMode = CallMonitorMode.FULL,
+    callMonitorMode: CallMonitorMode = CallMonitorMode.LOW,
     muteMonitorInCall: Boolean = false,
     totalCardCount: Int,
     isPackBusy: Boolean,

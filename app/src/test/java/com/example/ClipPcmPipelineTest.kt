@@ -426,6 +426,18 @@ class ClipPcmPipelineTest {
                 effectiveRemoteMs = 0L
             )
         )
+        // Voice clip cushion matches stream cushion and low/empty remote buffer always fast-refills (0ms sleep)
+        assertEquals(320L, ClipPcmFormatter.PREBUFFER_DURATION_MS)
+        assertEquals(400L, com.example.audio.RootUplinkFlowPolicy.TARGET_CUSHION_CLIP_MS)
+        assertEquals(
+            0L,
+            com.example.audio.RootUplinkFlowPolicy.computeFrameSleepMs(
+                frameMs = 20L,
+                targetCushionMs = 220L,
+                hasFreshReport = true,
+                effectiveRemoteMs = 0L
+            )
+        )
     }
 }
 

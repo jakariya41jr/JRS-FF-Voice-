@@ -414,7 +414,7 @@ object ClipPcmFormatter {
     const val CLIP_TAIL_PADDING_MS: Long = 280L
     const val CLIP_FADE_IN_MS: Long = 6L
     const val CLIP_FADE_OUT_MS: Long = 16L
-    const val PREBUFFER_DURATION_MS: Long = 160L
+    const val PREBUFFER_DURATION_MS: Long = 320L
     const val STREAM_PREBUFFER_DURATION_MS: Long = 840L
     const val ROOT_PREBUFFER_DURATION_MS: Long = 100L
     const val RING_BUFFER_DURATION_MS: Long = 8000L
@@ -531,8 +531,8 @@ object ClipPcmFormatter {
  */
 object RootUplinkFlowPolicy {
     const val TARGET_CUSHION_STREAM_MS: Long = 400L
-    const val TARGET_CUSHION_CLIP_MS: Long = 220L
-    const val STREAM_INITIAL_PRIME_MS: Long = 280L
+    const val TARGET_CUSHION_CLIP_MS: Long = 400L
+    const val STREAM_INITIAL_PRIME_MS: Long = 320L
     const val REPORT_STALE_TIMEOUT_MS: Long = 1_500L
 
     fun effectiveRemoteBufferMs(
@@ -561,8 +561,9 @@ object RootUplinkFlowPolicy {
         val base = frameMs.coerceIn(10L, 40L)
         if (!hasFreshReport) return base
         val target = targetCushionMs.coerceIn(120L, 1_500L)
+        val criticalThresholdMs = maxOf(80L, target - 220L)
         return when {
-            effectiveRemoteMs < target - 220L -> 0L
+            effectiveRemoteMs < criticalThresholdMs -> 0L
             effectiveRemoteMs < target - 80L -> (base - 4L).coerceAtLeast(12L)
             effectiveRemoteMs < target - 30L -> (base - 2L).coerceAtLeast(14L)
             effectiveRemoteMs > target + 280L -> base + 4L

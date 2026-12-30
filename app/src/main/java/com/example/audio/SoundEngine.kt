@@ -1663,10 +1663,11 @@ class SoundEngine(
                     }
 
                     val volScalar = steadyVolumeScalar()
+                    val uplinkVolScalar = OutputDeviceRoutingPolicy.resolveUplinkVolumeScalar(prefs.volume.value)
                     val elevatedUplinkActive = (activeEngine.backendType == AudioBackendType.ROOT ||
                         activeEngine.backendType == AudioBackendType.SHIZUKU) && activeEngine.isRunning
                     val audioModeNow = cachedAudioMode.get()
-                    val uplinkGain = volScalar * OutputDeviceRoutingPolicy.voipUplinkHeadroomScalar(
+                    val uplinkGain = uplinkVolScalar * OutputDeviceRoutingPolicy.voipUplinkHeadroomScalar(
                         audioMode = audioModeNow,
                         isElevatedActive = elevatedUplinkActive
                     )
@@ -2115,10 +2116,11 @@ class SoundEngine(
 
                 val take = minOf(chunkSamples, paddedSamples.size - offset)
                 val volScalar = steadyVolumeScalar()
+                val uplinkVolScalar = OutputDeviceRoutingPolicy.resolveUplinkVolumeScalar(prefs.volume.value)
                 val rootUplinkActive = activeEngine.backendType == AudioBackendType.ROOT && activeEngine.isRunning
                 val elevatedUplinkActive = rootUplinkActive ||
                     (activeEngine.backendType == AudioBackendType.SHIZUKU && activeEngine.isRunning)
-                val ttsUplinkGain = volScalar * OutputDeviceRoutingPolicy.voipUplinkHeadroomScalar(
+                val ttsUplinkGain = uplinkVolScalar * OutputDeviceRoutingPolicy.voipUplinkHeadroomScalar(
                     audioMode = cachedTtsAudioMode,
                     isElevatedActive = elevatedUplinkActive
                 )
