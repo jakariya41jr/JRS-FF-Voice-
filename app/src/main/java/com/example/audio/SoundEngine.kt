@@ -1604,6 +1604,65 @@ class SoundEngine(
         val cachedAudioMode = java.util.concurrent.atomic.AtomicInteger(currentAudioMode)
         val cachedHasHeadset = AtomicBoolean(hasExternalHeadset)
 
+        val writeMonitorFrameBlocking: (AudioTrack, ShortArray, Int, () -> Boolean) -> Int = { t, frame, count, cancelCheck ->
+            val audioModeNow = cachedAudioMode.get()
+            val elevatedNow = (activeEngine.backendType == AudioBackendType.ROOT ||
+                activeEngine.backendType == AudioBackendType.SHIZUKU) && activeEngine.isRunning
+            val liveMonitorMult = OutputDeviceRoutingPolicy.resolveCallMonitorGain(
+                audioMode = audioModeNow,
+                isElevatedInjectionActive = elevatedNow,
+                mode = prefs.callMonitorMode.value,
+                hasExternalHeadset = cachedHasHeadset.get()
+            )
+            val targetTrackVol = (steadyVolumeScalar() * liveMonitorMult).coerceIn(0f, 1f)
+            if (kotlin.math.abs(targetTrackVol - lastTrackVol) > 0.002f) {
+                t.setVolume(targetTrackVol)
+                lastTrackVol = targetTrackVol
+            }
+            val outBuf: ShortArray
+            val outSamples: Int
+            if (monitorStereoFrame != null) {
+                val copyFrames = minOf(count, monitorStereoFrame.size / 2)
+                var d = 0
+                for (i in 0 until copyFrames) {
+                    val s = frame[i]
+                    monitorStereoFrame[d++] = s
+                    monitorStereoFrame[d++] = s
+                }
+                outBuf = monitorStereoFrame
+                outSamples = d
+            } else {
+                outBuf = frame
+                outSamples = count
+            }
+            val written = writeAllBlocking(t, outBuf, 0, outSamples, cancelCheck)
+            written / monitorChannels
+        }
+
+        // When elevated injection (Root/Shizuku) is active, isolate the local speaker AudioTrack onto
+        // its own blocking writer thread with a 6s ring cushion so burst priming, Root BUF: pacing,
+        // and IPC pipe stalls never drop samples via WRITE_NON_BLOCKING or stutter local playback.
+        val monitorPump: LocalMonitorBufferPump? = if (track != null && isElevatedActive) {
+            LocalMonitorBufferPump(
+                sampleRate = resolvedRate,
+                channels = resolvedChannels,
+                frameSamples = frameSamples
+            ).also { pump ->
+                pump.start(
+                    threadName = "JrsLocalMonitorWriter",
+                    onBeforeStart = {
+                        runCatching { AndroidProcess.setThreadPriority(AndroidProcess.THREAD_PRIORITY_AUDIO) }
+                    },
+                    isCancelled = isCancelledNow,
+                    writeBlockingFrame = { frame, count, cancelCheck ->
+                        writeMonitorFrameBlocking(track, frame, count, cancelCheck)
+                    }
+                )
+            }
+        } else {
+            null
+        }
+
         val mixerThread = Thread {
             runCatching { AndroidProcess.setThreadPriority(AndroidProcess.THREAD_PRIORITY_AUDIO) }
             withAudioStreamActive {
@@ -1662,7 +1721,6 @@ class SoundEngine(
                         hasSamplesToSend = true
                     }
 
-                    val volScalar = steadyVolumeScalar()
                     val uplinkVolScalar = OutputDeviceRoutingPolicy.resolveUplinkVolumeScalar(prefs.volume.value)
                     val elevatedUplinkActive = (activeEngine.backendType == AudioBackendType.ROOT ||
                         activeEngine.backendType == AudioBackendType.SHIZUKU) && activeEngine.isRunning
@@ -1683,40 +1741,17 @@ class SoundEngine(
 
                         if (track != null) {
                             try {
-                                val liveMonitorMult = OutputDeviceRoutingPolicy.resolveCallMonitorGain(
-                                    audioMode = audioModeNow,
-                                    isElevatedInjectionActive = elevatedUplinkActive,
-                                    mode = prefs.callMonitorMode.value,
-                                    hasExternalHeadset = cachedHasHeadset.get()
-                                )
-                                val targetTrackVol = (volScalar * liveMonitorMult).coerceIn(0f, 1f)
-                                if (kotlin.math.abs(targetTrackVol - lastTrackVol) > 0.002f) {
-                                    track.setVolume(targetTrackVol)
-                                    lastTrackVol = targetTrackVol
-                                }
-                                val outBuf: ShortArray
-                                val outSamples: Int
-                                if (monitorStereoFrame != null) {
-                                    val copyFrames = minOf(frameSamples, monitorStereoFrame.size / 2)
-                                    var d = 0
-                                    for (i in 0 until copyFrames) {
-                                        val s = mixerFrame[i]
-                                        monitorStereoFrame[d++] = s
-                                        monitorStereoFrame[d++] = s
-                                    }
-                                    outBuf = monitorStereoFrame
-                                    outSamples = d
+                                if (monitorPump != null) {
+                                    monitorPump.enqueue(mixerFrame, 0, frameSamples)
                                 } else {
-                                    outBuf = mixerFrame
-                                    outSamples = frameSamples
+                                    val framesWritten = writeMonitorFrameBlocking(
+                                        track,
+                                        mixerFrame,
+                                        frameSamples,
+                                        isCancelledNow
+                                    )
+                                    totalWrittenFrames += framesWritten
                                 }
-                                val written = if (elevatedUplinkActive) {
-                                    // Non-blocking monitor write prevents a stalled VoIP/speaker route from starving Root or Shizuku uplink.
-                                    track.write(outBuf, 0, outSamples, AudioTrack.WRITE_NON_BLOCKING).coerceAtLeast(0)
-                                } else {
-                                    writeAllBlocking(track, outBuf, 0, outSamples, isCancelledNow)
-                                }
-                                totalWrittenFrames += (written / monitorChannels)
                             } catch (_: Throwable) {
                             }
                         }
@@ -1824,9 +1859,11 @@ class SoundEngine(
         val completedNormally = !isCancelledNow()
         if (track != null) {
             if (completedNormally) {
+                monitorPump?.finishAndJoin(cancelled = false)
+                val finalWrittenFrames = monitorPump?.writtenFrames() ?: totalWrittenFrames
                 waitForTrackDrain(
                     track = track,
-                    totalWrittenFrames = totalWrittenFrames,
+                    totalWrittenFrames = finalWrittenFrames,
                     sampleRate = resolvedRate,
                     extraDrainMs = if (activeEngine.backendType == AudioBackendType.ROOT && activeEngine.isRunning) {
                         TtsAudioBufferingHelper.ROOT_RING_DRAIN_MS
@@ -1836,11 +1873,15 @@ class SoundEngine(
                     cancelled = cancelled,
                     generation = generation
                 )
+            } else {
+                // Stop/flush AudioTrack first so any blocking write on monitorThread unblocks immediately.
+                interruptTrack(track)
+                monitorPump?.finishAndJoin(cancelled = true)
             }
             if (activeTrack === track) {
                 activeTrack = null
             }
-            releaseTrack(track, flushPending = !completedNormally)
+            releaseTrack(track, flushPending = false)
         } else if (completedNormally && activeEngine.backendType == AudioBackendType.ROOT && activeEngine.isRunning) {
             try {
                 Thread.sleep(TtsAudioBufferingHelper.ROOT_RING_DRAIN_MS)
@@ -1867,7 +1908,7 @@ class SoundEngine(
             "AUDIO",
             "ClipSummary title=${card.title.take(24)} path=${actualStreamPath.get()} " +
                 "rate=${resolvedRate}Hz ch=$resolvedChannels dur=${System.currentTimeMillis() - playbackStartMs}ms " +
-                "underruns=${guardrail.underrunEvents} drops=${ring.droppedSamplesTotal} maxGapMs=$maxLoopGapMs " +
+                "underruns=${guardrail.underrunEvents} drops=${ring.droppedSamplesTotal} monDrops=${monitorPump?.droppedSamples ?: 0L} maxGapMs=$maxLoopGapMs " +
                 "mode=$currentAudioMode monitorMuted=$muteLocalMonitor " +
                 "rootRunning=${activeEngine.backendType == AudioBackendType.ROOT && activeEngine.isRunning} " +
                 "completed=$completedNormally"
@@ -2098,14 +2139,74 @@ class SoundEngine(
         }
         var sentSamples = 0L
         var lastTtsTrackVol = (steadyVolumeScalar() * ttsMonitorGainMult).coerceIn(0f, 1f)
-        var cachedTtsAudioMode = ttsInitialAudioMode
-        var cachedTtsHasHeadset = ttsHasHeadset
+        val cachedTtsAudioMode = java.util.concurrent.atomic.AtomicInteger(ttsInitialAudioMode)
+        val cachedTtsHasHeadset = AtomicBoolean(ttsHasHeadset)
+        val isTtsCancelledNow: () -> Boolean = { cancelled.get() || playbackGeneration.get() != generation }
+
+        val writeTtsMonitorFrameBlocking: (AudioTrack, ShortArray, Int, Int, () -> Boolean) -> Int = { t, buf, off, len, cancelCheck ->
+            val elevatedNow = (activeEngine.backendType == AudioBackendType.ROOT ||
+                activeEngine.backendType == AudioBackendType.SHIZUKU) && activeEngine.isRunning
+            val liveMonitorMult = OutputDeviceRoutingPolicy.resolveCallMonitorGain(
+                audioMode = cachedTtsAudioMode.get(),
+                isElevatedInjectionActive = elevatedNow,
+                mode = prefs.callMonitorMode.value,
+                hasExternalHeadset = cachedTtsHasHeadset.get()
+            )
+            val targetTtsVol = (steadyVolumeScalar() * liveMonitorMult).coerceIn(0f, 1f)
+            if (kotlin.math.abs(targetTtsVol - lastTtsTrackVol) > 0.002f) {
+                t.setVolume(targetTtsVol)
+                lastTtsTrackVol = targetTtsVol
+            }
+            val outBuf: ShortArray
+            val outOff: Int
+            val outLen: Int
+            if (ttsStereoFrame != null) {
+                val copyFrames = minOf(len, ttsStereoFrame.size / 2)
+                var d = 0
+                for (i in 0 until copyFrames) {
+                    val s = buf[off + i]
+                    ttsStereoFrame[d++] = s
+                    ttsStereoFrame[d++] = s
+                }
+                outBuf = ttsStereoFrame
+                outOff = 0
+                outLen = d
+            } else {
+                outBuf = buf
+                outOff = off
+                outLen = len
+            }
+            val written = writeAllBlocking(t, outBuf, outOff, outLen, cancelCheck)
+            written / monitorChannels
+        }
+
+        val ttsMonitorPump: LocalMonitorBufferPump? = if (localTrack != null && ttsElevatedAtStart) {
+            LocalMonitorBufferPump(
+                sampleRate = targetRate,
+                channels = targetChannels,
+                frameSamples = chunkSamples
+            ).also { pump ->
+                pump.start(
+                    threadName = "JrsTtsMonitorWriter",
+                    onBeforeStart = {
+                        runCatching { AndroidProcess.setThreadPriority(AndroidProcess.THREAD_PRIORITY_AUDIO) }
+                    },
+                    isCancelled = isTtsCancelledNow,
+                    writeBlockingFrame = { frame, count, cancelCheck ->
+                        writeTtsMonitorFrameBlocking(localTrack, frame, 0, count, cancelCheck)
+                    }
+                )
+            }
+        } else {
+            null
+        }
+
         withAudioStreamActive {
             try {
-                while (offset < paddedSamples.size && !cancelled.get() && playbackGeneration.get() == generation) {
+                while (offset < paddedSamples.size && !isTtsCancelledNow()) {
                     if (chunkCounter > 0 && chunkCounter % 25 == 0) {
-                        cachedTtsAudioMode = runCatching { audioManager.mode }.getOrDefault(cachedTtsAudioMode)
-                        cachedTtsHasHeadset = isExternalHeadsetConnected()
+                        cachedTtsAudioMode.set(runCatching { audioManager.mode }.getOrDefault(cachedTtsAudioMode.get()))
+                        cachedTtsHasHeadset.set(isExternalHeadsetConnected())
                     }
                     if (chunkCounter > 0 && chunkCounter % 100 == 0 && !accessGateCheck()) {
                         cancelled.set(true)
@@ -2115,13 +2216,12 @@ class SoundEngine(
                     chunkCounter++
 
                 val take = minOf(chunkSamples, paddedSamples.size - offset)
-                val volScalar = steadyVolumeScalar()
                 val uplinkVolScalar = OutputDeviceRoutingPolicy.resolveUplinkVolumeScalar(prefs.volume.value)
                 val rootUplinkActive = activeEngine.backendType == AudioBackendType.ROOT && activeEngine.isRunning
                 val elevatedUplinkActive = rootUplinkActive ||
                     (activeEngine.backendType == AudioBackendType.SHIZUKU && activeEngine.isRunning)
                 val ttsUplinkGain = uplinkVolScalar * OutputDeviceRoutingPolicy.voipUplinkHeadroomScalar(
-                    audioMode = cachedTtsAudioMode,
+                    audioMode = cachedTtsAudioMode.get(),
                     isElevatedActive = elevatedUplinkActive
                 )
 
@@ -2139,53 +2239,23 @@ class SoundEngine(
                     volumeGain = ttsUplinkGain
                 )
 
-                val written = if (localTrack != null) {
-                    val liveMonitorMult = OutputDeviceRoutingPolicy.resolveCallMonitorGain(
-                        audioMode = cachedTtsAudioMode,
-                        isElevatedInjectionActive = elevatedUplinkActive,
-                        mode = prefs.callMonitorMode.value,
-                        hasExternalHeadset = cachedTtsHasHeadset
-                    )
-                    val targetTtsVol = (volScalar * liveMonitorMult).coerceIn(0f, 1f)
-                    if (kotlin.math.abs(targetTtsVol - lastTtsTrackVol) > 0.002f) {
-                        localTrack.setVolume(targetTtsVol)
-                        lastTtsTrackVol = targetTtsVol
-                    }
-                    val outBuf: ShortArray
-                    val outOff: Int
-                    val outLen: Int
-                    if (ttsStereoFrame != null) {
-                        val copyFrames = minOf(take, ttsStereoFrame.size / 2)
-                        var d = 0
-                        for (i in 0 until copyFrames) {
-                            val s = paddedSamples[offset + i]
-                            ttsStereoFrame[d++] = s
-                            ttsStereoFrame[d++] = s
-                        }
-                        outBuf = ttsStereoFrame
-                        outOff = 0
-                        outLen = d
+                if (localTrack != null) {
+                    if (ttsMonitorPump != null) {
+                        ttsMonitorPump.enqueue(paddedSamples, offset, take)
                     } else {
-                        outBuf = paddedSamples
-                        outOff = offset
-                        outLen = take
+                        val writtenFrames = writeTtsMonitorFrameBlocking(
+                            localTrack,
+                            paddedSamples,
+                            offset,
+                            take,
+                            isTtsCancelledNow
+                        )
+                        if (writtenFrames <= 0) break
+                        totalWrittenFrames += writtenFrames
                     }
-                    if (elevatedUplinkActive) {
-                        runCatching {
-                            localTrack.write(outBuf, outOff, outLen, AudioTrack.WRITE_NON_BLOCKING).coerceAtLeast(0)
-                        }.getOrDefault(0)
-                    } else {
-                        writeAllBlocking(localTrack, outBuf, outOff, outLen) {
-                            cancelled.get() || playbackGeneration.get() != generation
-                        }
-                    }
-                } else {
-                    0
                 }
-                if (localTrack != null && !elevatedUplinkActive && written <= 0) break
                 offset += take
                 sentSamples += take
-                totalWrittenFrames += (written / monitorChannels)
 
                 if (playbackGeneration.get() == generation && paddedSamples.isNotEmpty()) {
                     _playbackProgress.value = (offset.toFloat() / paddedSamples.size.toFloat()).coerceIn(0f, 1f)
@@ -2221,9 +2291,11 @@ class SoundEngine(
                     else -> 160L
                 }
                 if (localTrack != null) {
+                    ttsMonitorPump?.finishAndJoin(cancelled = false)
+                    val finalTtsWrittenFrames = ttsMonitorPump?.writtenFrames() ?: totalWrittenFrames
                     waitForTrackDrain(
                         track = localTrack,
-                        totalWrittenFrames = totalWrittenFrames,
+                        totalWrittenFrames = finalTtsWrittenFrames,
                         sampleRate = targetRate,
                         extraDrainMs = extraDrainMs,
                         cancelled = cancelled,
@@ -2260,10 +2332,14 @@ class SoundEngine(
                 }
             }
             if (localTrack != null) {
+                if (!completedNormally) {
+                    interruptTrack(localTrack)
+                    ttsMonitorPump?.finishAndJoin(cancelled = true)
+                }
                 if (activeTrack === localTrack) {
                     activeTrack = null
                 }
-                releaseTrack(localTrack, flushPending = !completedNormally)
+                releaseTrack(localTrack, flushPending = false)
             }
             if (shizukuTempWav != null) {
                 val target = shizukuTempWav

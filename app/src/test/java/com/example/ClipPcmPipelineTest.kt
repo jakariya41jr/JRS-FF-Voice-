@@ -439,6 +439,84 @@ class ClipPcmPipelineTest {
             )
         )
     }
+
+    @Test
+    fun localMonitorBufferPump_preservesAllSamplesAcrossBurstsAndJitter() {
+        val sampleRate = 48_000
+        val frameSamples = ClipPcmFormatter.frameSamples(sampleRate, 1, 20) // 960 mono samples
+        val totalFrames = 30 // 600ms clip: 16 burst frames + 14 jittered frames
+        val expected = ShortArray(totalFrames * frameSamples) { idx ->
+            ((idx * 31) % 30_000 - 15_000).toShort()
+        }
+        val received = ArrayList<Short>(expected.size)
+        val pump = com.example.audio.LocalMonitorBufferPump(
+            sampleRate = sampleRate,
+            channels = 1,
+            frameSamples = frameSamples,
+            bufferDurationMs = 2_000L
+        )
+        val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+        pump.start(
+            threadName = "TestMonitorWriter",
+            prebufferMs = 120L,
+            isCancelled = { cancelled.get() },
+            writeBlockingFrame = { frame, count, _ ->
+                // Simulate hardware AudioTrack blocking pace (~5ms per frame for fast test)
+                Thread.sleep(5L)
+                for (i in 0 until count) {
+                    received.add(frame[i])
+                }
+                count
+            }
+        )
+
+        // Burst-prime first 16 frames (320ms) with 0ms sleep — previously dropped via WRITE_NON_BLOCKING
+        for (f in 0 until 16) {
+            pump.enqueue(expected, f * frameSamples, frameSamples)
+        }
+        // Then push remaining frames with jitter mimicking Root BUF: pacing
+        for (f in 16 until totalFrames) {
+            if (f % 3 == 0) Thread.sleep(10L)
+            pump.enqueue(expected, f * frameSamples, frameSamples)
+        }
+
+        pump.finishAndJoin(cancelled = false, normalTimeoutMs = 5_000L)
+
+        assertEquals("Monitor pump must not drop any samples during bursts/jitter", 0L, pump.droppedSamples)
+        assertEquals("All pushed frames must be reported as written", expected.size.toLong(), pump.writtenFrames())
+        assertArrayEquals(expected, received.toShortArray())
+    }
+
+    @Test
+    fun localMonitorBufferPump_cancelsPromptly() {
+        val sampleRate = 48_000
+        val frameSamples = ClipPcmFormatter.frameSamples(sampleRate, 1, 20)
+        val pump = com.example.audio.LocalMonitorBufferPump(
+            sampleRate = sampleRate,
+            channels = 1,
+            frameSamples = frameSamples
+        )
+        val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+        pump.start(
+            threadName = "TestMonitorCancel",
+            prebufferMs = 160L,
+            isCancelled = { cancelled.get() },
+            writeBlockingFrame = { _, count, cancelCheck ->
+                var waited = 0
+                while (!cancelCheck() && waited < 200) {
+                    Thread.sleep(5L)
+                    waited += 5
+                }
+                if (cancelCheck()) 0 else count
+            }
+        )
+        pump.enqueue(ShortArray(frameSamples) { 1234 }, 0, frameSamples)
+        val startMs = System.currentTimeMillis()
+        cancelled.set(true)
+        pump.finishAndJoin(cancelled = true, cancelTimeoutMs = 400L)
+        val elapsedMs = System.currentTimeMillis() - startMs
+        assertTrue("Expected prompt cancel (< 500ms), took ${elapsedMs}ms", elapsedMs < 500L)
+    }
 }
 
 

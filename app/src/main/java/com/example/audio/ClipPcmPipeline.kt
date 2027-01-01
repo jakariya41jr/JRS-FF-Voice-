@@ -573,4 +573,125 @@ object RootUplinkFlowPolicy {
     }
 }
 
+/**
+ * Pure-Kotlin helper that drains a dedicated [ReservedPcmRingBuffer] frame-by-frame to a blocking
+ * local sink (e.g., AudioTrack.write with WRITE_BLOCKING) on an isolated thread.
+ *
+ * This prevents burst priming, Root BUF: clock-drift pacing, or su/Shizuku pipe stalls from
+ * dropping samples via WRITE_NON_BLOCKING or stuttering the local speaker monitor.
+ */
+class LocalMonitorBufferPump(
+    private val sampleRate: Int,
+    private val channels: Int,
+    private val frameSamples: Int,
+    bufferDurationMs: Long = MONITOR_BUFFER_DURATION_MS
+) {
+    private val safeRate = sampleRate.coerceAtLeast(8000)
+    private val safeChannels = channels.coerceIn(1, 2)
+    private val safeFrameSamples = frameSamples.coerceAtLeast(safeChannels * 16)
+        .let { it - (it % safeChannels) }
+    private val ring = ReservedPcmRingBuffer(
+        requestedCapacitySamples = ClipPcmFormatter.durationSamples(safeRate, safeChannels, bufferDurationMs),
+        channels = safeChannels
+    )
+    private val totalWrittenFrames = java.util.concurrent.atomic.AtomicLong(0L)
+    private val closed = java.util.concurrent.atomic.AtomicBoolean(false)
 
+    @Volatile
+    private var workerThread: Thread? = null
+
+    val droppedSamples: Long
+        get() = ring.droppedSamplesTotal
+
+    fun writtenFrames(): Long = totalWrittenFrames.get()
+
+    /**
+     * Starts the isolated local monitor writer thread.
+     * [writeBlockingFrame] must return the number of audio **frames** written (<= 0 stops pump).
+     */
+    fun start(
+        threadName: String = "JrsLocalMonitorWriter",
+        prebufferMs: Long = DEFAULT_PREBUFFER_MS,
+        onBeforeStart: () -> Unit = {},
+        isCancelled: () -> Boolean,
+        writeBlockingFrame: (frame: ShortArray, sampleCount: Int, isCancelled: () -> Boolean) -> Int
+    ) {
+        if (workerThread != null) return
+        val prebufferSamples = minOf(
+            ring.capacitySamples,
+            maxOf(
+                safeFrameSamples,
+                ClipPcmFormatter.durationSamples(safeRate, safeChannels, prebufferMs)
+            )
+        )
+        val thread = Thread {
+            onBeforeStart()
+            val frame = ShortArray(safeFrameSamples)
+            // Briefly gather initial cushion so burst priming settles cleanly before speaker write begins.
+            ring.waitForPrebufferOrEos(prebufferSamples, timeoutMs = 400L, isCancelled = isCancelled)
+            while (!isCancelled()) {
+                val read = ring.readInto(frame, 0, safeFrameSamples)
+                if (read > 0) {
+                    val writtenFrames = try {
+                        writeBlockingFrame(frame, read, isCancelled)
+                    } catch (_: Throwable) {
+                        0
+                    }
+                    if (writtenFrames <= 0) {
+                        break
+                    }
+                    totalWrittenFrames.addAndGet(writtenFrames.toLong())
+                    continue
+                }
+                if (ring.isEndOfStream) {
+                    break
+                }
+                ring.waitForPrebufferOrEos(safeFrameSamples, timeoutMs = 20L, isCancelled = isCancelled)
+            }
+        }.apply {
+            name = threadName
+            isDaemon = true
+            start()
+        }
+        workerThread = thread
+    }
+
+    /**
+     * Non-blocking enqueue into the generous monitor ring buffer so a stalled speaker/BT route
+     * can never block Root or Shizuku uplink injection while bursts/jitter drop zero samples.
+     */
+    fun enqueue(
+        samples: ShortArray,
+        offset: Int = 0,
+        sampleCount: Int = samples.size - offset
+    ): Int {
+        if (closed.get() || sampleCount <= 0) return 0
+        return ring.write(samples, offset, sampleCount, blockUntilSpaceMs = 0L)
+    }
+
+    fun finishAndJoin(
+        cancelled: Boolean,
+        normalTimeoutMs: Long = DEFAULT_DRAIN_JOIN_TIMEOUT_MS,
+        cancelTimeoutMs: Long = 250L
+    ) {
+        closed.set(true)
+        ring.markEndOfStream()
+        ring.wakeAll()
+        val t = workerThread ?: return
+        val timeout = if (cancelled) cancelTimeoutMs else normalTimeoutMs
+        if (cancelled) {
+            t.interrupt()
+        }
+        try {
+            t.join(timeout)
+        } catch (_: InterruptedException) {
+            t.interrupt()
+        }
+    }
+
+    companion object {
+        const val MONITOR_BUFFER_DURATION_MS: Long = 6_000L
+        const val DEFAULT_PREBUFFER_MS: Long = 160L
+        const val DEFAULT_DRAIN_JOIN_TIMEOUT_MS: Long = 8_000L
+    }
+}
