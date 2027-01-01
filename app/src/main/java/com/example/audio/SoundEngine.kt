@@ -1219,11 +1219,25 @@ class SoundEngine(
         var totalDurMs = card.durationMs.coerceAtLeast(1L)
         val playbackStartMs = System.currentTimeMillis()
         var ringRef: ReservedPcmRingBuffer? = null
+        var monitorRingRef: ReservedPcmRingBuffer? = null
+        var predecodedMonitorRef: ShortArray? = null
         var resolvedRate = if (targetRate > 0) targetRate else 48000
         var resolvedChannels = if (targetRate > 0) 1 else 1
         var formatError = false
         var decodeSucceeded = false
         val formatReadyLatch = java.util.concurrent.CountDownLatch(1)
+
+        val initialAudioMode = runCatching { audioManager.mode }.getOrDefault(AudioManager.MODE_NORMAL)
+        val initialHasHeadset = isExternalHeadsetConnected()
+        val initialMonitorMode = prefs.callMonitorMode.value
+        val initialMonitorGainMult = OutputDeviceRoutingPolicy.resolveCallMonitorGain(
+            audioMode = initialAudioMode,
+            isElevatedInjectionActive = isElevatedActive,
+            mode = initialMonitorMode,
+            hasExternalHeadset = initialHasHeadset
+        )
+        val muteLocalMonitor = initialMonitorGainMult <= 0.001f
+        val wantIndependentMonitor = isElevatedActive && !muteLocalMonitor
 
         val expectedPreDecode = card.durationMs in 1L..18_000L && file.length() in 1L..1_500_000L
         val actualStreamPath = java.util.concurrent.atomic.AtomicReference(
@@ -1307,6 +1321,9 @@ class SoundEngine(
                             totalDurMs,
                             ((padded.size / outCh) * 1000L) / outRate.coerceAtLeast(1)
                         )
+                        if (wantIndependentMonitor) {
+                            predecodedMonitorRef = padded
+                        }
                         ringRef = ring
                         formatReadyLatch.countDown()
 
@@ -1335,6 +1352,7 @@ class SoundEngine(
                 var streamResampler: StreamingLinearResampler? = null
                 var streamNormalizer: StreamingLoudnessNormalizer? = null
                 var streamRing: ReservedPcmRingBuffer? = null
+                var streamMonitorRing: ReservedPcmRingBuffer? = null
                 var outRate = 48000
                 var outCh = 1
                 var fadeInFramePos = 0
@@ -1380,10 +1398,22 @@ class SoundEngine(
                             ClipPcmFormatter.RING_BUFFER_DURATION_MS
                         )
                         val ring = ReservedPcmRingBuffer(capSamples, outCh)
+                        val mRing = if (wantIndependentMonitor) {
+                            val monCapSamples = ClipPcmFormatter.durationSamples(
+                                outRate,
+                                outCh,
+                                ClipPcmFormatter.MONITOR_RING_BUFFER_DURATION_MS
+                            )
+                            ReservedPcmRingBuffer(monCapSamples, outCh)
+                        } else {
+                            null
+                        }
                         resolvedRate = outRate
                         resolvedChannels = outCh
                         streamRing = ring
+                        streamMonitorRing = mRing
                         ringRef = ring
+                        monitorRingRef = mRing
                         formatReadyLatch.countDown()
 
                         // Prepend brief lead-in silence so uplink gates open cleanly on the first beat.
@@ -1393,7 +1423,9 @@ class SoundEngine(
                             ClipPcmFormatter.CLIP_LEAD_IN_MS
                         )
                         if (leadSamples > 0) {
-                            ring.write(ShortArray(leadSamples), 0, leadSamples, 500L, isCancelledNow)
+                            val leadBuf = ShortArray(leadSamples)
+                            mRing?.write(leadBuf, 0, leadSamples, 0L, isCancelledNow)
+                            ring.write(leadBuf, 0, leadSamples, 500L, isCancelledNow)
                         }
                     },
                     onPcmChunk = { samples, count, _ ->
@@ -1420,6 +1452,15 @@ class SoundEngine(
                                 channels = outCh,
                                 startOffsetFrames = fadeInFramePos
                             )
+                            // Feed independent local speaker monitor ring first (non-blocking) so Root BUF pacing
+                            // and su pipe backpressure can never starve, stall, or stutter local speaker playback.
+                            streamMonitorRing?.write(
+                                src = prepared,
+                                offset = 0,
+                                sampleCount = prepared.size,
+                                blockUntilSpaceMs = 0L,
+                                isCancelled = isCancelledNow
+                            )
                             ring.write(
                                 src = prepared,
                                 offset = 0,
@@ -1432,6 +1473,7 @@ class SoundEngine(
                 )
 
                 val activeRing = streamRing
+                val activeMonitorRing = streamMonitorRing
                 if (activeRing != null && decodedInfo != null && decodedInfo.totalFrames > 0L) {
                     if (!isCancelledNow()) {
                         val tailSamples = ClipPcmFormatter.durationSamples(
@@ -1440,17 +1482,22 @@ class SoundEngine(
                             ClipPcmFormatter.CLIP_TAIL_PADDING_MS
                         )
                         if (tailSamples > 0) {
-                            activeRing.write(ShortArray(tailSamples), 0, tailSamples, 1500L, isCancelledNow)
+                            val tailBuf = ShortArray(tailSamples)
+                            activeMonitorRing?.write(tailBuf, 0, tailSamples, 0L, isCancelledNow)
+                            activeRing.write(tailBuf, 0, tailSamples, 1500L, isCancelledNow)
                         }
                     }
+                    activeMonitorRing?.markEndOfStream()
                     activeRing.markEndOfStream()
                     decodeSucceeded = true
                 } else {
                     formatError = true
+                    activeMonitorRing?.markEndOfStream()
                     activeRing?.markEndOfStream()
                 }
             } catch (_: Throwable) {
                 formatError = true
+                monitorRingRef?.markEndOfStream()
                 ringRef?.markEndOfStream()
             } finally {
                 formatReadyLatch.countDown()
@@ -1538,16 +1585,8 @@ class SoundEngine(
             monitorChannels = monitorChannels
         )
         val preferredSpeaker = findPreferredSpeakerIfNoHeadset()
-        val currentAudioMode = runCatching { audioManager.mode }.getOrDefault(AudioManager.MODE_NORMAL)
-        val hasExternalHeadset = isExternalHeadsetConnected()
-        val initialMonitorMode = prefs.callMonitorMode.value
-        val initialMonitorGainMult = OutputDeviceRoutingPolicy.resolveCallMonitorGain(
-            audioMode = currentAudioMode,
-            isElevatedInjectionActive = isElevatedActive,
-            mode = initialMonitorMode,
-            hasExternalHeadset = hasExternalHeadset
-        )
-        val muteLocalMonitor = initialMonitorGainMult <= 0.001f
+        val currentAudioMode = initialAudioMode
+        val hasExternalHeadset = initialHasHeadset
 
         // When Call Monitor is MUTE during a live phone speaker call with elevated injection,
         // skip local speaker playback so AEC has zero echo reference to cancel the song/clip.
@@ -1604,7 +1643,7 @@ class SoundEngine(
         val cachedAudioMode = java.util.concurrent.atomic.AtomicInteger(currentAudioMode)
         val cachedHasHeadset = AtomicBoolean(hasExternalHeadset)
 
-        val writeMonitorFrameBlocking: (AudioTrack, ShortArray, Int, () -> Boolean) -> Int = { t, frame, count, cancelCheck ->
+        val writeMonitorFrameBlocking: (AudioTrack, ShortArray, Int, Int, () -> Boolean) -> Int = { t, frame, offset, count, cancelCheck ->
             val audioModeNow = cachedAudioMode.get()
             val elevatedNow = (activeEngine.backendType == AudioBackendType.ROOT ||
                 activeEngine.backendType == AudioBackendType.SHIZUKU) && activeEngine.isRunning
@@ -1620,44 +1659,105 @@ class SoundEngine(
                 lastTrackVol = targetTrackVol
             }
             val outBuf: ShortArray
+            val outOff: Int
             val outSamples: Int
             if (monitorStereoFrame != null) {
                 val copyFrames = minOf(count, monitorStereoFrame.size / 2)
                 var d = 0
                 for (i in 0 until copyFrames) {
-                    val s = frame[i]
+                    val s = frame[offset + i]
                     monitorStereoFrame[d++] = s
                     monitorStereoFrame[d++] = s
                 }
                 outBuf = monitorStereoFrame
+                outOff = 0
                 outSamples = d
             } else {
                 outBuf = frame
+                outOff = offset
                 outSamples = count
             }
-            val written = writeAllBlocking(t, outBuf, 0, outSamples, cancelCheck)
+            val written = writeAllBlocking(t, outBuf, outOff, outSamples, cancelCheck)
             written / monitorChannels
         }
 
-        // When elevated injection (Root/Shizuku) is active, isolate the local speaker AudioTrack onto
-        // its own blocking writer thread with a 6s ring cushion so burst priming, Root BUF: pacing,
-        // and IPC pipe stalls never drop samples via WRITE_NON_BLOCKING or stutter local playback.
-        val monitorPump: LocalMonitorBufferPump? = if (track != null && isElevatedActive) {
-            LocalMonitorBufferPump(
-                sampleRate = resolvedRate,
-                channels = resolvedChannels,
-                frameSamples = frameSamples
-            ).also { pump ->
-                pump.start(
-                    threadName = "JrsLocalMonitorWriter",
-                    onBeforeStart = {
-                        runCatching { AndroidProcess.setThreadPriority(AndroidProcess.THREAD_PRIORITY_AUDIO) }
-                    },
-                    isCancelled = isCancelledNow,
-                    writeBlockingFrame = { frame, count, cancelCheck ->
-                        writeMonitorFrameBlocking(track, frame, count, cancelCheck)
+        // Completely decouple local speaker AudioTrack playback from mixerThread, su pipe I/O,
+        // and Root BUF: flow-control pacing:
+        // - Predecoded clips (<=18s): play the immutable PCM array directly with WRITE_BLOCKING.
+        // - Streaming songs (>18s): drain a dedicated 10s monitorRing fed directly by producerThread.
+        val independentPredecoded = predecodedMonitorRef
+        val independentMonitorRing = monitorRingRef
+        val monitorWrittenFrames = java.util.concurrent.atomic.AtomicLong(0L)
+        val monitorGuardrail = UnderrunGuardrail(sampleRate = resolvedRate, channels = resolvedChannels)
+        val hasIndependentMonitor = track != null && wantIndependentMonitor &&
+            (independentPredecoded != null || independentMonitorRing != null)
+
+        val monitorThread: Thread? = if (hasIndependentMonitor && track != null) {
+            Thread {
+                runCatching { AndroidProcess.setThreadPriority(AndroidProcess.THREAD_PRIORITY_AUDIO) }
+                try {
+                    if (independentPredecoded != null) {
+                        var off = 0
+                        while (off < independentPredecoded.size && !isCancelledNow()) {
+                            val take = minOf(frameSamples, independentPredecoded.size - off)
+                            val writtenFrames = writeMonitorFrameBlocking(
+                                track,
+                                independentPredecoded,
+                                off,
+                                take,
+                                isCancelledNow
+                            )
+                            if (writtenFrames <= 0) break
+                            monitorWrittenFrames.addAndGet(writtenFrames.toLong())
+                            off += take
+                        }
+                    } else if (independentMonitorRing != null) {
+                        val monFrame = ShortArray(frameSamples)
+                        val monPrebuffer = minOf(independentMonitorRing.capacitySamples, prebufferSamples)
+                        independentMonitorRing.waitForPrebufferOrEos(
+                            targetSamples = monPrebuffer,
+                            timeoutMs = 1500L,
+                            isCancelled = isCancelledNow
+                        )
+                        while (!isCancelledNow()) {
+                            val read = independentMonitorRing.readInto(monFrame, 0, frameSamples)
+                            val isMonEos = independentMonitorRing.isEndOfStream
+                            val samplesToWrite: Int
+                            if (read == frameSamples) {
+                                monitorGuardrail.onValidSamples(monFrame, read)
+                                samplesToWrite = read
+                            } else if (read > 0) {
+                                if (isMonEos) {
+                                    monitorGuardrail.onValidSamples(monFrame, read)
+                                    samplesToWrite = read
+                                } else {
+                                    monitorGuardrail.fillUnderrunFade(monFrame, read, frameSamples, countAsUnderrun = true)
+                                    samplesToWrite = frameSamples
+                                }
+                            } else if (isMonEos && independentMonitorRing.availableSamples == 0) {
+                                break
+                            } else {
+                                // Brief decoder stall: smooth fade instead of hard silence gap.
+                                monitorGuardrail.fillUnderrunFade(monFrame, 0, frameSamples, countAsUnderrun = true)
+                                samplesToWrite = frameSamples
+                            }
+                            val writtenFrames = writeMonitorFrameBlocking(
+                                track,
+                                monFrame,
+                                0,
+                                samplesToWrite,
+                                isCancelledNow
+                            )
+                            if (writtenFrames <= 0) break
+                            monitorWrittenFrames.addAndGet(writtenFrames.toLong())
+                        }
                     }
-                )
+                } catch (_: Throwable) {
+                }
+            }.apply {
+                name = "JrsLocalMonitorWriter"
+                isDaemon = true
+                start()
             }
         } else {
             null
@@ -1739,19 +1839,16 @@ class SoundEngine(
                             volumeGain = uplinkGain
                         )
 
-                        if (track != null) {
+                        if (track != null && !hasIndependentMonitor) {
                             try {
-                                if (monitorPump != null) {
-                                    monitorPump.enqueue(mixerFrame, 0, frameSamples)
-                                } else {
-                                    val framesWritten = writeMonitorFrameBlocking(
-                                        track,
-                                        mixerFrame,
-                                        frameSamples,
-                                        isCancelledNow
-                                    )
-                                    totalWrittenFrames += framesWritten
-                                }
+                                val framesWritten = writeMonitorFrameBlocking(
+                                    track,
+                                    mixerFrame,
+                                    0,
+                                    frameSamples,
+                                    isCancelledNow
+                                )
+                                totalWrittenFrames += framesWritten
                             } catch (_: Throwable) {
                             }
                         }
@@ -1848,10 +1945,40 @@ class SoundEngine(
                 break
             }
         }
+        // If mixerThread finished before the independent local speaker monitor, keep polling route & security gate until it completes.
+        if (monitorThread != null) {
+            while (monitorThread.isAlive && !isCancelledNow()) {
+                val nowMs = System.currentTimeMillis()
+                if (nowMs - lastRoutePollMs >= 500L) {
+                    lastRoutePollMs = nowMs
+                    cachedAudioMode.set(runCatching { audioManager.mode }.getOrDefault(cachedAudioMode.get()))
+                    cachedHasHeadset.set(isExternalHeadsetConnected())
+                }
+                if (nowMs - lastGateCheckMs >= 2000L) {
+                    lastGateCheckMs = nowMs
+                    if (!accessGateCheck()) {
+                        cancelled.set(true)
+                        engineScope.launch { shutdown() }
+                        break
+                    }
+                }
+                try {
+                    monitorThread.join(40L)
+                } catch (_: InterruptedException) {
+                    break
+                }
+            }
+        }
         ring.wakeAll()
+        independentMonitorRing?.wakeAll()
         if (isCancelledNow()) {
+            if (track != null) {
+                interruptTrack(track)
+            }
+            monitorThread?.interrupt()
             runCatching { producerThread.join(200L) }
             runCatching { mixerThread.join(200L) }
+            runCatching { monitorThread?.join(250L) }
         } else {
             runCatching { producerThread.join(500L) }
         }
@@ -1859,8 +1986,12 @@ class SoundEngine(
         val completedNormally = !isCancelledNow()
         if (track != null) {
             if (completedNormally) {
-                monitorPump?.finishAndJoin(cancelled = false)
-                val finalWrittenFrames = monitorPump?.writtenFrames() ?: totalWrittenFrames
+                runCatching { monitorThread?.join(1500L) }
+                val finalWrittenFrames = if (hasIndependentMonitor) {
+                    monitorWrittenFrames.get()
+                } else {
+                    totalWrittenFrames
+                }
                 waitForTrackDrain(
                     track = track,
                     totalWrittenFrames = finalWrittenFrames,
@@ -1873,10 +2004,6 @@ class SoundEngine(
                     cancelled = cancelled,
                     generation = generation
                 )
-            } else {
-                // Stop/flush AudioTrack first so any blocking write on monitorThread unblocks immediately.
-                interruptTrack(track)
-                monitorPump?.finishAndJoin(cancelled = true)
             }
             if (activeTrack === track) {
                 activeTrack = null
@@ -1908,8 +2035,10 @@ class SoundEngine(
             "AUDIO",
             "ClipSummary title=${card.title.take(24)} path=${actualStreamPath.get()} " +
                 "rate=${resolvedRate}Hz ch=$resolvedChannels dur=${System.currentTimeMillis() - playbackStartMs}ms " +
-                "underruns=${guardrail.underrunEvents} drops=${ring.droppedSamplesTotal} monDrops=${monitorPump?.droppedSamples ?: 0L} maxGapMs=$maxLoopGapMs " +
-                "mode=$currentAudioMode monitorMuted=$muteLocalMonitor " +
+                "underruns=${guardrail.underrunEvents} drops=${ring.droppedSamplesTotal} " +
+                "monUnderruns=${monitorGuardrail.underrunEvents} monDrops=${independentMonitorRing?.droppedSamplesTotal ?: 0L} " +
+                "maxGapMs=$maxLoopGapMs mode=$currentAudioMode monitorMuted=$muteLocalMonitor " +
+                "indepMon=$hasIndependentMonitor " +
                 "rootRunning=${activeEngine.backendType == AudioBackendType.ROOT && activeEngine.isRunning} " +
                 "completed=$completedNormally"
         )
@@ -2180,22 +2309,31 @@ class SoundEngine(
             written / monitorChannels
         }
 
-        val ttsMonitorPump: LocalMonitorBufferPump? = if (localTrack != null && ttsElevatedAtStart) {
-            LocalMonitorBufferPump(
-                sampleRate = targetRate,
-                channels = targetChannels,
-                frameSamples = chunkSamples
-            ).also { pump ->
-                pump.start(
-                    threadName = "JrsTtsMonitorWriter",
-                    onBeforeStart = {
-                        runCatching { AndroidProcess.setThreadPriority(AndroidProcess.THREAD_PRIORITY_AUDIO) }
-                    },
-                    isCancelled = isTtsCancelledNow,
-                    writeBlockingFrame = { frame, count, cancelCheck ->
-                        writeTtsMonitorFrameBlocking(localTrack, frame, 0, count, cancelCheck)
+        val ttsMonitorWrittenFrames = java.util.concurrent.atomic.AtomicLong(0L)
+        val ttsMonitorThread: Thread? = if (localTrack != null && ttsElevatedAtStart) {
+            Thread {
+                runCatching { AndroidProcess.setThreadPriority(AndroidProcess.THREAD_PRIORITY_AUDIO) }
+                try {
+                    var monOff = 0
+                    while (monOff < paddedSamples.size && !isTtsCancelledNow()) {
+                        val take = minOf(chunkSamples, paddedSamples.size - monOff)
+                        val writtenFrames = writeTtsMonitorFrameBlocking(
+                            localTrack,
+                            paddedSamples,
+                            monOff,
+                            take,
+                            isTtsCancelledNow
+                        )
+                        if (writtenFrames <= 0) break
+                        ttsMonitorWrittenFrames.addAndGet(writtenFrames.toLong())
+                        monOff += take
                     }
-                )
+                } catch (_: Throwable) {
+                }
+            }.apply {
+                name = "JrsTtsMonitorWriter"
+                isDaemon = true
+                start()
             }
         } else {
             null
@@ -2239,20 +2377,16 @@ class SoundEngine(
                     volumeGain = ttsUplinkGain
                 )
 
-                if (localTrack != null) {
-                    if (ttsMonitorPump != null) {
-                        ttsMonitorPump.enqueue(paddedSamples, offset, take)
-                    } else {
-                        val writtenFrames = writeTtsMonitorFrameBlocking(
-                            localTrack,
-                            paddedSamples,
-                            offset,
-                            take,
-                            isTtsCancelledNow
-                        )
-                        if (writtenFrames <= 0) break
-                        totalWrittenFrames += writtenFrames
-                    }
+                if (localTrack != null && ttsMonitorThread == null) {
+                    val writtenFrames = writeTtsMonitorFrameBlocking(
+                        localTrack,
+                        paddedSamples,
+                        offset,
+                        take,
+                        isTtsCancelledNow
+                    )
+                    if (writtenFrames <= 0) break
+                    totalWrittenFrames += writtenFrames
                 }
                 offset += take
                 sentSamples += take
@@ -2291,8 +2425,18 @@ class SoundEngine(
                     else -> 160L
                 }
                 if (localTrack != null) {
-                    ttsMonitorPump?.finishAndJoin(cancelled = false)
-                    val finalTtsWrittenFrames = ttsMonitorPump?.writtenFrames() ?: totalWrittenFrames
+                    while (ttsMonitorThread != null && ttsMonitorThread.isAlive && !isTtsCancelledNow()) {
+                        try {
+                            ttsMonitorThread.join(40L)
+                        } catch (_: InterruptedException) {
+                            break
+                        }
+                    }
+                    val finalTtsWrittenFrames = if (ttsMonitorThread != null) {
+                        ttsMonitorWrittenFrames.get()
+                    } else {
+                        totalWrittenFrames
+                    }
                     waitForTrackDrain(
                         track = localTrack,
                         totalWrittenFrames = finalTtsWrittenFrames,
@@ -2334,7 +2478,8 @@ class SoundEngine(
             if (localTrack != null) {
                 if (!completedNormally) {
                     interruptTrack(localTrack)
-                    ttsMonitorPump?.finishAndJoin(cancelled = true)
+                    ttsMonitorThread?.interrupt()
+                    runCatching { ttsMonitorThread?.join(250L) }
                 }
                 if (activeTrack === localTrack) {
                     activeTrack = null

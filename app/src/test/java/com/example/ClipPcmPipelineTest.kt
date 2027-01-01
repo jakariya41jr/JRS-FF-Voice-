@@ -517,6 +517,74 @@ class ClipPcmPipelineTest {
         val elapsedMs = System.currentTimeMillis() - startMs
         assertTrue("Expected prompt cancel (< 500ms), took ${elapsedMs}ms", elapsedMs < 500L)
     }
+
+    @Test
+    fun independentMonitorRing_hasHeadroomOverUplinkAndStaysSmoothDuringUplinkJitter() {
+        assertTrue(
+            "Monitor ring buffer must have >= uplink ring buffer headroom",
+            ClipPcmFormatter.MONITOR_RING_BUFFER_DURATION_MS >= ClipPcmFormatter.RING_BUFFER_DURATION_MS
+        )
+        val rate = 48_000
+        val frameSamples = ClipPcmFormatter.frameSamples(rate, 1, 20) // 960
+        val totalFrames = 40 // 800ms
+        val expected = ShortArray(totalFrames * frameSamples) { i ->
+            ((i * 19) % 24_000 - 12_000).toShort()
+        }
+
+        val uplinkRing = ReservedPcmRingBuffer(ClipPcmFormatter.durationSamples(rate, 1, 400L), channels = 1)
+        val monitorRing = ReservedPcmRingBuffer(ClipPcmFormatter.durationSamples(rate, 1, 1000L), channels = 1)
+
+        val producer = Thread {
+            for (f in 0 until totalFrames) {
+                val chunk = expected.copyOfRange(f * frameSamples, (f + 1) * frameSamples)
+                monitorRing.write(chunk, 0, frameSamples, blockUntilSpaceMs = 0L)
+                uplinkRing.write(chunk, 0, frameSamples, blockUntilSpaceMs = 200L)
+            }
+            monitorRing.markEndOfStream()
+            uplinkRing.markEndOfStream()
+        }
+        val received = ArrayList<Short>(expected.size)
+        val monitorConsumer = Thread {
+            val buf = ShortArray(frameSamples)
+            monitorRing.waitForPrebufferOrEos(frameSamples * 4, timeoutMs = 400L)
+            while (true) {
+                val r = monitorRing.readInto(buf, 0, frameSamples)
+                if (r > 0) {
+                    for (i in 0 until r) received.add(buf[i])
+                    Thread.sleep(3L)
+                } else if (monitorRing.isEndOfStream) {
+                    break
+                } else {
+                    Thread.sleep(2L)
+                }
+            }
+        }
+        val slowUplinkConsumer = Thread {
+            val buf = ShortArray(frameSamples)
+            while (true) {
+                val r = uplinkRing.readInto(buf, 0, frameSamples)
+                if (r > 0) {
+                    // Simulate Root BUF: slowdown + su pipe stall
+                    Thread.sleep(8L)
+                } else if (uplinkRing.isEndOfStream) {
+                    break
+                } else {
+                    Thread.sleep(2L)
+                }
+            }
+        }
+
+        producer.start()
+        monitorConsumer.start()
+        slowUplinkConsumer.start()
+
+        producer.join(5_000L)
+        monitorConsumer.join(5_000L)
+        slowUplinkConsumer.join(5_000L)
+
+        assertEquals("Independent monitor ring must drop zero samples", 0L, monitorRing.droppedSamplesTotal)
+        assertArrayEquals(expected, received.toShortArray())
+    }
 }
 
 
